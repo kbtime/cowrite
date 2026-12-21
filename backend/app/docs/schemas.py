@@ -178,6 +178,7 @@ class AnnotationPatch(Version):
     quote_text: str | None = Field(default=None, max_length=MAX_BYTES)
     partial_text: str | None = Field(default=None, max_length=MAX_BYTES)
     remaining_proposal_text: str | None = Field(default=None, max_length=MAX_BYTES)
+    expected_version: int | None = Field(default=None, ge=1)
 
     @field_validator("partial_text", "remaining_proposal_text")
     @classmethod
@@ -294,6 +295,19 @@ class TagCount(BaseModel):
 class Batch(Version):
     annotation_ids: list[str] = Field(min_length=1, max_length=100)
     action: Literal["accept", "reject"]
+    expected_versions: dict[str, int] | None = None
+
+    @field_validator("expected_versions")
+    @classmethod
+    def check_expected_versions(cls, value):
+        if value is None:
+            return None
+        for key, ver in value.items():
+            if not isinstance(key, str) or not key:
+                raise ValueError("expected_versions 键须为有效批注 ID")
+            if isinstance(ver, bool) or not isinstance(ver, int) or ver < 1:
+                raise ValueError("expected_versions 值须为正整数")
+        return value
 
 
 class AnnotationOut(BaseModel):

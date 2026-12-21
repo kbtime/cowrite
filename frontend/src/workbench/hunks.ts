@@ -146,8 +146,13 @@ export function splitMarkdownBlocks(text: string): MarkdownBlock[] {
   return result
 }
 
+export type DiffParagraphOptions = {
+  timeout?: number
+  maxEditLength?: number
+}
+
 /** Group block-level differences into collapsible unchanged context runs and actionable hunks. */
-export function diffParagraphHunks(before: string, after: string): DiffSegment[] {
+export function diffParagraphHunks(before: string, after: string, options: DiffParagraphOptions = {}): DiffSegment[] {
   const oldBlocks = splitMarkdownBlocks(before)
   if (before === after) {
     if (!before) return []
@@ -166,10 +171,47 @@ export function diffParagraphHunks(before: string, after: string): DiffSegment[]
   const eol = before.includes('\r\n') ? '\r\n' : '\n'
   const blankSep = eol + eol
   const newBlocks = splitMarkdownBlocks(after)
-  const parts = diffArrays(
-    oldBlocks.map((b) => b.text),
-    newBlocks.map((b) => b.text),
-  )
+  const minBlocks = Math.min(oldBlocks.length, newBlocks.length)
+  let prefixCount = 0
+  while (prefixCount < minBlocks && oldBlocks[prefixCount]!.text === newBlocks[prefixCount]!.text) {
+    prefixCount += 1
+  }
+  let suffixCount = 0
+  const maxSuffix = minBlocks - prefixCount
+  while (
+    suffixCount < maxSuffix &&
+    oldBlocks[oldBlocks.length - 1 - suffixCount]!.text === newBlocks[newBlocks.length - 1 - suffixCount]!.text
+  ) {
+    suffixCount += 1
+  }
+  const midOld = oldBlocks.slice(prefixCount, oldBlocks.length - suffixCount)
+  const midNew = newBlocks.slice(prefixCount, newBlocks.length - suffixCount)
+  const parts: Array<{value: string[]; added?: boolean; removed?: boolean}> = []
+  if (prefixCount > 0) {
+    parts.push({value: oldBlocks.slice(0, prefixCount).map((b) => b.text)})
+  }
+  if (midOld.length === 0 && midNew.length > 0) {
+    parts.push({value: midNew.map((b) => b.text), added: true})
+  } else if (midNew.length === 0 && midOld.length > 0) {
+    parts.push({value: midOld.map((b) => b.text), removed: true})
+  } else if (midOld.length > 0 && midNew.length > 0) {
+    const oldTexts = midOld.map((b) => b.text)
+    const newTexts = midNew.map((b) => b.text)
+    const midParts = diffArrays(oldTexts, newTexts, {
+      timeout: options.timeout ?? 30,
+      maxEditLength: options.maxEditLength ?? 400,
+    })
+    if (midParts === undefined) {
+      // Budget exceeded: return a faithful block-level diff without blocking the main thread.
+      parts.push({value: oldTexts, removed: true})
+      parts.push({value: newTexts, added: true})
+    } else {
+      parts.push(...midParts)
+    }
+  }
+  if (suffixCount > 0) {
+    parts.push({value: oldBlocks.slice(oldBlocks.length - suffixCount).map((b) => b.text)})
+  }
 
   const segments: DiffSegment[] = []
   let i = 0
@@ -216,10 +258,7 @@ export function diffParagraphHunks(before: string, after: string): DiffSegment[]
     if (removedCount > 0 && addedCount > 0) {
       const firstOld = oldBlocks[i1]!
       const lastOld = oldBlocks[i2 - 1]!
-      const replacement = newBlocks
-        .slice(j1, j2)
-        .map((b) => b.text)
-        .join(blankSep)
+      const replacement = after.slice(newBlocks[j1]!.start, newBlocks[j2 - 1]!.end)
       segments.push({
         kind: 'hunk',
         id: `h-${seq++}-${i1}-${i2}-${j1}-${j2}`,
@@ -257,10 +296,7 @@ export function diffParagraphHunks(before: string, after: string): DiffSegment[]
         after: '',
       })
     } else if (addedCount > 0) {
-      const inserted = newBlocks
-        .slice(j1, j2)
-        .map((b) => b.text)
-        .join(blankSep)
+      const inserted = after.slice(newBlocks[j1]!.start, newBlocks[j2 - 1]!.end)
       if (i1 === 0) {
         if (oldBlocks.length > 0) {
           const first = oldBlocks[0]!

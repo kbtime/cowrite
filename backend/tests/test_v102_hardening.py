@@ -1,0 +1,564 @@
+"""Regression tests for CoWrite v1.0.2 Codex 6.3 hardening fixes."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import time
+from pathlib import Path
+from unittest import mock
+
+import pytest
+from conftest import setup_and_login
+
+from app import __version__
+from app.clock import Clock
+from app.core.llm_config import EffectiveLLMConfig
+from app.db import sqlite
+from app.docs import document, markdown_json, service
+from app.docs.schemas import Proposal
+
+
+def _parse_sse(raw: str) -> list[tuple[str, dict]]:
+    events: list[tuple[str, dict]] = []
+    for block in raw.strip().split("\n\n"):
+        if not block.strip():
+            continue
+        event_name = "message"
+        data_lines: list[str] = []
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                event_name = line[6:].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[5:].lstrip())
+        if data_lines:
+            events.append((event_name, json.loads("\n".join(data_lines))))
+    return events
+
+
+def _fake_llm_cfg() -> EffectiveLLMConfig:
+    return EffectiveLLMConfig(
+        base_url="https://llm.example.test/v1",
+        api_key="test-key",
+        fast_model="fast-model",
+        strong_model="strong-model",
+        timeout_s=30,
+        source="env",
+    )
+
+
+def test_item06_proposal_overwrite_bumps_version_and_blocks_stale_accept(make_client) -> None:
+    client = make_client(cowrite_auth_mode="password")
+    headers = setup_and_login(client)
+
+    doc = client.post("/api/docs", json={"title": "提案版本", "content_md": "ABCD"}, headers=headers).json()
+    doc_id = doc["id"]
+
+    # Create local annotation on 'A'
+    ann = client.post(
+        f"/api/docs/{doc_id}/annotations",
+        json={
+            "revision": doc["revision"],
+            "content_revision": doc["content_revision"],
+            "kind": "modify",
+            "quote_text": "A",
+            "start": 0,
+            "end": 1,
+            "instruction": "替换首字",
+        },
+        headers=headers,
+    ).json()
+    assert ann["version"] == 1
+
+    # Submit first proposal A -> X (version 1 -> 2)
+    p1 = client.post(
+        f"/api/docs/{doc_id}/proposals",
+        json={
+            "revision": doc["revision"],
+            "content_revision": doc["content_revision"],
+            "model": "bot",
+            "proposals": [{"annotation_id": ann["id"], "text": "X", "note": "首版"}],
+        },
+        headers=headers,
+    ).json()
+    v1 = next(a["version"] for a in p1["annotations"] if a["id"] == ann["id"])
+    assert v1 == 2
+
+    # Overwrite with second proposal A -> Y (version 2 -> 3)
+    p2 = client.post(
+        f"/api/docs/{doc_id}/proposals",
+        json={
+            "revision": doc["revision"],
+            "content_revision": doc["content_revision"],
+            "model": "bot",
+            "proposals": [{"annotation_id": ann["id"], "text": "Y", "note": "二版"}],
+        },
+        headers=headers,
+    ).json()
+    v2 = next(a["version"] for a in p2["annotations"] if a["id"] == ann["id"])
+    assert v2 == 3
+
+    # Single accept with stale version v1 must fail with 409 proposal_stale
+    stale_acc = client.patch(
+        f"/api/docs/{doc_id}/annotations/{ann['id']}",
+        json={
+            "revision": p2["revision"],
+            "content_revision": p2["content_revision"],
+            "action": "accept",
+            "expected_version": v1,
+        },
+        headers=headers,
+    )
+    assert stale_acc.status_code == 409
+    assert stale_acc.json()["error"] == "proposal_stale"
+    assert stale_acc.json()["current_version"] == v2
+    assert client.get(f"/api/docs/{doc_id}", headers=headers).json()["content_md"] == "ABCD"
+
+    # Single reject with stale version must also fail with 409 proposal_stale
+    stale_rej = client.patch(
+        f"/api/docs/{doc_id}/annotations/{ann['id']}",
+        json={
+            "revision": p2["revision"],
+            "content_revision": p2["content_revision"],
+            "action": "reject",
+            "expected_version": v1,
+        },
+        headers=headers,
+    )
+    assert stale_rej.status_code == 409
+    assert stale_rej.json()["error"] == "proposal_stale"
+
+    # Batch accept with stale expected_versions must fail with 409 proposal_stale
+    stale_batch = client.post(
+        f"/api/docs/{doc_id}/annotations/batch",
+        json={
+            "revision": p2["revision"],
+            "content_revision": p2["content_revision"],
+            "action": "accept",
+            "annotation_ids": [ann["id"]],
+            "expected_versions": {ann["id"]: v1},
+        },
+        headers=headers,
+    )
+    assert stale_batch.status_code == 409
+    assert stale_batch.json()["error"] == "proposal_stale"
+    assert client.get(f"/api/docs/{doc_id}", headers=headers).json()["content_md"] == "ABCD"
+
+    # Accept with fresh version succeeds and applies Y
+    ok_acc = client.patch(
+        f"/api/docs/{doc_id}/annotations/{ann['id']}",
+        json={
+            "revision": p2["revision"],
+            "content_revision": p2["content_revision"],
+            "action": "accept",
+            "expected_version": v2,
+        },
+        headers=headers,
+    )
+    assert ok_acc.status_code == 200
+    assert ok_acc.json()["content_md"] == "YBCD"
+
+    # Fresh full_doc proposal starts at version 1 (preserving partial-accept UI heuristics)
+    cur = ok_acc.json()
+    full_doc_res = client.post(
+        f"/api/docs/{doc_id}/proposals",
+        json={
+            "revision": cur["revision"],
+            "content_revision": cur["content_revision"],
+            "model": "bot",
+            "proposals": [{"mode": "full_doc", "text": "ZBCD", "note": "全文"}],
+        },
+        headers=headers,
+    ).json()
+    full_ann = next(a for a in full_doc_res["annotations"] if a["kind"] == "full_doc")
+    assert full_ann["version"] == 1
+
+
+def test_item08_semantic_marks_skip_image_alt_link_url_and_fence_info(make_client) -> None:
+    # Exact Codex 6.3 reproduction: ![same](pic.png)same -> mark MUST land on [16, 20)
+    md = "![same](pic.png)same"
+    tree = markdown_json.parse(md, [])
+    para = tree["content"][0]
+    assert para["content"][0]["type"] == "image"
+    para["content"][1]["marks"] = [{"type": "highlight", "attrs": {"color": "#ffe0db"}}]
+
+    marks = document.semantic_marks(tree, md)
+    assert len(marks) == 1
+    assert marks[0]["start"] == 16
+    assert marks[0]["end"] == 20
+    assert md[marks[0]["start"] : marks[0]["end"]] == "same"
+
+    exported = document.export_markdown(md, tree, keep=True)
+    assert exported.startswith("![same](pic.png)<span ")
+    assert "![<span" not in exported
+
+    # Link destination/title & nested linked image must never absorb marks
+    md_link = '[click](https://example.com/same "same") same'
+    tree_link = markdown_json.parse(md_link, [])
+    tree_link["content"][0]["content"][-1]["marks"] = [{"type": "highlight", "attrs": {"color": "#ffe0db"}}]
+    link_marks = document.semantic_marks(tree_link, md_link)
+    assert len(link_marks) == 1
+    assert link_marks[0]["start"] >= md_link.index(")") + 1
+    assert md_link[link_marks[0]["start"] : link_marks[0]["end"]] == " same"
+
+    md_nested = "[![same](same.png)](https://same.test)same"
+    tree_nested = markdown_json.parse(md_nested, [])
+    tree_nested["content"][0]["content"][-1]["marks"] = [{"type": "highlight", "attrs": {"color": "#ffe0db"}}]
+    nested_marks = document.semantic_marks(tree_nested, md_nested)
+    assert len(nested_marks) == 1
+    assert nested_marks[0]["start"] == md_nested.rfind("same")
+
+    # Fence info string must be skipped
+    md_fence = "```same\nsame\n```\n\nsame"
+    tree_fence = markdown_json.parse(md_fence, [])
+    tree_fence["content"][1]["content"][0]["marks"] = [{"type": "highlight", "attrs": {"color": "#ffe0db"}}]
+    fence_marks = document.semantic_marks(tree_fence, md_fence)
+    assert len(fence_marks) == 1
+    assert fence_marks[0]["start"] == md_fence.rfind("same")
+
+    # End-to-end API mark_index proposal replaces ONLY trailing same
+    client = make_client(cowrite_auth_mode="password")
+    headers = setup_and_login(client)
+    created = client.post("/api/docs", json={"title": "图片标记", "content_md": md}, headers=headers).json()
+    saved = client.patch(
+        f"/api/docs/{created['id']}",
+        json={
+            "revision": created["revision"],
+            "content_revision": created["content_revision"],
+            "content_md": md,
+            "doc_json": tree,
+        },
+        headers=headers,
+    ).json()
+    prop = client.post(
+        f"/api/docs/{created['id']}/proposals",
+        json={
+            "revision": saved["revision"],
+            "content_revision": saved["content_revision"],
+            "model": "bot",
+            "proposals": [{"mark_index": 1, "text": "UPDATED", "note": "仅改正文"}],
+        },
+        headers=headers,
+    ).json()
+    ann = prop["annotations"][0]
+    assert (ann["start"], ann["end"]) == (16, 20)
+    accepted = client.patch(
+        f"/api/docs/{created['id']}/annotations/{ann['id']}",
+        json={
+            "revision": prop["revision"],
+            "content_revision": prop["content_revision"],
+            "action": "accept",
+            "expected_version": ann["version"],
+        },
+        headers=headers,
+    ).json()
+    assert accepted["content_md"] == "![same](pic.png)UPDATED"
+
+    # Unprovable mark location (text not inside any valid body span) rejects mark_index with 409
+    bad_tree = {
+        "type": "doc",
+        "content": [
+            {
+                "type": "paragraph",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "pic.png",
+                        "marks": [{"type": "highlight", "attrs": {"color": "#ffe0db"}}],
+                    }
+                ],
+            }
+        ],
+    }
+    bad_marks = document.semantic_marks(bad_tree, md)
+    assert len(bad_marks) == 1
+    assert bad_marks[0]["start"] is None
+    conn = sqlite.connect(client.app.state.settings.resolved_db_path)
+    try:
+        conn.execute("UPDATE docs SET doc_json=? WHERE id=?", (json.dumps(bad_tree), created["id"]))
+        conn.commit()
+        with pytest.raises(Exception) as exc_info:
+            service.store_proposals(
+                conn,
+                created["id"],
+                accepted["revision"],
+                [Proposal(mark_index=1, text="NOPE")],
+                "bot",
+                client.app.state.settings,
+                Clock(),
+                content_revision=accepted["content_revision"],
+            )
+        assert getattr(exc_info.value, "code", None) == "anchor_changed"
+    finally:
+        conn.close()
+
+
+def test_item11_unwritable_data_dir_gives_clear_error(tmp_path: Path) -> None:
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root bypasses POSIX chmod 0555")
+    ro_dir = tmp_path / "readonly_data"
+    ro_dir.mkdir()
+    os.chmod(ro_dir, 0o555)  # noqa: S103 - test read-only directory failure
+    try:
+        with pytest.raises(PermissionError) as exc_info:
+            sqlite.init(ro_dir / "cowrite.db", Clock())
+        msg = str(exc_info.value)
+        assert "chown 10001:10001 data" in msg
+        assert "cowrite_data:/data" in msg
+    finally:
+        os.chmod(ro_dir, 0o755)  # noqa: S103 - restore temp dir for cleanup
+
+
+def test_item18_multiline_diff_701_to_723_reconstructs_trailing_char() -> None:
+    old = "A" * 350 + "\n" + "B" * 350
+    new = "\n" + "C" * 240 + "\n" + "D" * 240 + "\n" + "E" * 239 + "Z"
+    assert len(old) == 701
+    assert len(new) == 723
+
+    ops = document.opcodes(old, new)
+    cur_b = 0
+    cur_a = 0
+    rebuilt = []
+    for tag, i1, i2, j1, j2 in ops:
+        assert i1 == cur_b and j1 == cur_a
+        if tag == "equal":
+            assert old[i1:i2] == new[j1:j2]
+        rebuilt.append(new[j1:j2])
+        cur_b, cur_a = i2, j2
+    assert cur_b == len(old)
+    assert cur_a == len(new)
+    assert "".join(rebuilt) == new
+
+    tree = document.remap_json(None, old, new)
+    flat = "".join(n.get("text", "") for blk in tree["content"] for n in blk.get("content", []))
+    assert flat.endswith("Z")
+
+
+def test_item23_clean_export_preserves_code_frontmatter_and_non_review_html(make_client) -> None:
+    sample = (
+        "---\n"
+        'title: "<span>标题</span>"\n'
+        "---\n\n"
+        '普通 <span>例</span> 与 <span class="badge">徽章</span> 以及 <!-- normal comment -->。\n\n'
+        '审阅 <span style="color:red">标红</span>、<span data-cowrite-mark="true" style="background-color:#ffef9f">黄底</span>、'
+        "<mark>高亮</mark>、<u>下划线</u>、<!-- cowrite internal -->。\n\n"
+        "行内代码 `<span>例</span>` 和 `<mark>x</mark>`。\n\n"
+        "```html\n"
+        "<span>例</span>\n"
+        '<span style="color:red">代码内红字</span>\n'
+        "<!-- cowrite code comment -->\n"
+        "```\n"
+    )
+    cleaned = document.strip_review_marks(sample)
+    assert 'title: "<span>标题</span>"' in cleaned
+    assert "普通 <span>例</span>" in cleaned
+    assert '<span class="badge">徽章</span>' in cleaned
+    assert "<!-- normal comment -->" in cleaned
+    assert "行内代码 `<span>例</span>` 和 `<mark>x</mark>`" in cleaned
+    assert "```html\n<span>例</span>\n" in cleaned
+    assert '<span style="color:red">代码内红字</span>' in cleaned
+    assert "<!-- cowrite code comment -->" in cleaned
+    assert "审阅 标红、黄底、高亮、下划线、。" in cleaned
+
+    # Round-trip keep=True -> strip_review_marks keeps exact prose & code HTML
+    tree = markdown_json.parse(sample, [])
+    tree["content"][1]["content"][0]["marks"] = [{"type": "highlight", "attrs": {"color": "#ccf1dd"}}]
+    kept = document.export_markdown(sample, tree, keep=True)
+    assert 'data-cowrite-mark="true"' in kept
+    assert "<!-- cowrite code comment -->" in kept
+    assert document.strip_review_marks(kept) == cleaned
+
+    # Download endpoint parity
+    client = make_client(cowrite_auth_mode="password")
+    headers = setup_and_login(client)
+    doc = client.post("/api/docs", json={"title": "纯净导出", "content_md": sample}, headers=headers).json()
+    dl = client.get(f"/api/docs/{doc['id']}/download?strip_marks=1")
+    assert dl.status_code == 200
+    assert dl.content.decode("utf-8") == cleaned
+
+
+def test_item24_remap_json_600_paragraphs_benchmark() -> None:
+    paras = [f"段{i}: abcdefghijklmno pqrstuvwxyz" for i in range(600)]
+    old = "\n\n".join(paras)
+    new = "\n\n".join(p.replace("abc", "xyz", 1) for p in paras)
+    tree = markdown_json.parse(old, [])
+    # Add a review highlight mark on paragraph 100's untouched suffix so mark retention is verified
+    tree["content"][100]["content"][0]["marks"] = [{"type": "highlight", "attrs": {"color": "#ffef9f"}}]
+
+    t0 = time.perf_counter()
+    rebuilt = document.remap_json(tree, old, new)
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+    assert elapsed_ms < 150.0, f"600-para remap_json took {elapsed_ms:.1f}ms"
+    assert len(rebuilt["content"]) == 600
+    assert rebuilt["content"][0]["content"][0]["text"] == "段0: xyzdefghijklmno pqrstuvwxyz"
+    assert rebuilt["content"][599]["content"][0]["text"] == "段599: xyzdefghijklmno pqrstuvwxyz"
+    assert rebuilt["content"][100]["content"][0].get("marks") == [{"type": "highlight", "attrs": {"color": "#ffef9f"}}]
+
+    # Structural edit fallback keeps untouched review marks in single pass
+    struct_new = "# 新标题\n\n" + new
+    rebuilt_struct = document.remap_json(tree, old, struct_new)
+    marks_after = document.semantic_marks(rebuilt_struct, struct_new)
+    assert any(m["type"] == "yellow" for m in marks_after)
+
+
+def test_item27_and_28_sse_revise_contract_and_strict_parsing(make_client) -> None:
+    client = make_client(cowrite_auth_mode="password")
+    headers = setup_and_login(client)
+    doc = client.post(
+        "/api/docs", json={"title": "流式修订", "content_md": "第一段原文，第二段待删。"}, headers=headers
+    ).json()
+    doc_id = doc["id"]
+    a1 = client.post(
+        f"/api/docs/{doc_id}/annotations",
+        json={
+            "revision": doc["revision"],
+            "content_revision": doc["content_revision"],
+            "kind": "modify",
+            "quote_text": "第一段原文",
+            "start": 0,
+            "end": 5,
+            "instruction": "润色",
+        },
+        headers=headers,
+    ).json()
+    a2 = client.post(
+        f"/api/docs/{doc_id}/annotations",
+        json={
+            "revision": doc["revision"],
+            "content_revision": doc["content_revision"],
+            "kind": "delete",
+            "quote_text": "第二段待删",
+            "start": 6,
+            "end": 11,
+            "instruction": "删除",
+        },
+        headers=headers,
+    ).json()
+
+    async def stream_chunks(chunks: list[str]):
+        for c in chunks:
+            yield c
+
+    with mock.patch("app.api.docs.resolve_llm_config", return_value=_fake_llm_cfg()):
+        # 1. Empty / missing-text output emits error (llm_empty) with NO done event
+        with mock.patch(
+            "app.api.docs.llm_client.generate",
+            return_value=stream_chunks(
+                [
+                    json.dumps({"annotation_id": a1["id"], "note": "missing text"}) + "\n",
+                    json.dumps({"annotation_id": a1["id"], "text": None, "note": "null text"}) + "\n",
+                ]
+            ),
+        ):
+            r = client.post(
+                f"/api/docs/{doc_id}/revise",
+                json={
+                    "revision": doc["revision"],
+                    "content_revision": doc["content_revision"],
+                    "annotation_ids": [a1["id"]],
+                    "model": "fast",
+                },
+                headers=headers,
+            )
+            assert r.status_code == 200
+            evts = _parse_sse(r.text)
+            names = [n for n, _ in evts]
+            assert "done" not in names
+            assert "proposal" not in names
+            assert names.count("proposal_error") == 2
+            err_evt = next(d for n, d in evts if n == "error")
+            assert err_evt["code"] == "llm_empty"
+            assert err_evt["status"] == 503
+
+        # 2. Valid modify + explicit empty delete + unexpected ID + duplicate ID
+        lines = [
+            json.dumps({"annotation_id": "ann_unknown", "text": "x", "note": "bad"}) + "\n",
+            json.dumps({"annotation_id": a1["id"], "text": "第一段精修", "note": "更自然"}) + "\n",
+            json.dumps({"annotation_id": a1["id"], "text": "第一段重复覆盖", "note": "dup"}) + "\n",
+            json.dumps({"annotation_id": a2["id"], "text": "", "note": "确认删除"}) + "\n",
+        ]
+        with mock.patch("app.api.docs.llm_client.generate", return_value=stream_chunks(lines)):
+            r2 = client.post(
+                f"/api/docs/{doc_id}/revise",
+                json={
+                    "revision": doc["revision"],
+                    "content_revision": doc["content_revision"],
+                    "annotation_ids": [a1["id"], a2["id"]],
+                    "model": "fast",
+                },
+                headers=headers,
+            )
+            evts2 = _parse_sse(r2.text)
+            props = [d for n, d in evts2 if n == "proposal"]
+            perrs = [d for n, d in evts2 if n == "proposal_error"]
+            assert len(props) == 2
+            assert props[0]["annotation"]["id"] == a1["id"]
+            assert props[0]["annotation"]["proposal_text"] == "第一段精修"
+            assert props[1]["annotation"]["id"] == a2["id"]
+            assert props[1]["annotation"]["proposal_text"] == ""
+            assert {e["code"] for e in perrs} == {"unexpected_annotation_id", "duplicate_proposal"}
+            done_evt = next(d for n, d in evts2 if n == "done")
+            assert done_evt["saved"] == 2
+            assert done_evt["error_count"] == 2
+
+        # 3. Mid-stream revision_conflict emits error event with status=409 and code=revision_conflict
+        def bump_and_yield():
+            conn = sqlite.connect(client.app.state.settings.resolved_db_path)
+            try:
+                conn.execute(
+                    "UPDATE docs SET content_revision=content_revision+1, revision=revision+1 WHERE id=?",
+                    (doc_id,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            return stream_chunks([json.dumps({"annotation_id": a1["id"], "text": "冲突稿", "note": "n"}) + "\n"])
+
+        with mock.patch("app.api.docs.llm_client.generate", side_effect=lambda *args, **kwargs: bump_and_yield()):
+            r3 = client.post(
+                f"/api/docs/{doc_id}/revise",
+                json={
+                    "revision": doc["revision"],
+                    "content_revision": doc["content_revision"],
+                    "annotation_ids": [a1["id"]],
+                    "model": "fast",
+                },
+                headers=headers,
+            )
+            evts3 = _parse_sse(r3.text)
+            err3 = next(d for n, d in evts3 if n == "error")
+            assert err3["code"] == "revision_conflict"
+            assert err3["status"] == 409
+            assert "done" not in [n for n, _ in evts3]
+
+
+def test_item33_and_36_version_parity_and_compose_config(make_client) -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    target = "1.0.2"
+    assert __version__ == target
+    client = make_client(cowrite_auth_mode="password")
+    assert client.get("/api/healthz").json()["version"] == target
+
+    assert re.search(r'^version\s*=\s*"1\.0\.2"$', (repo_root / "backend/pyproject.toml").read_text(), re.M)
+    assert re.search(r'^version\s*=\s*"1\.0\.2"$', (repo_root / "pyproject.toml").read_text(), re.M)
+    assert json.loads((repo_root / "frontend/package.json").read_text())["version"] == target
+    assert 'VERSION = "1.0.2"' in (repo_root / "cli/cowrite.py").read_text()
+    assert 'VERSION = "1.0.2"' in (repo_root / "backend/app/cli_assets/cowrite.py").read_text()
+
+    compose = (repo_root / "docker-compose.yml").read_text()
+    assert f"image: cowrite:{target}" in compose
+    assert "cowrite_data:/data" in compose
+    assert "volumes:\n  cowrite_data:" in compose
+    for env_key in (
+        "COWRITE_AUTH_MODE",
+        "BASE_PATH",
+        "PUBLIC_BASE_URL",
+        "COOKIE_SECURE",
+        "COWRITE_ADMIN_USER",
+        "COWRITE_ADMIN_PASSWORD",
+        "APP_SECRET_KEY",
+        "OIDC_ENABLED",
+        "OIDC_ALLOWED_EMAILS",
+    ):
+        assert f"${{{env_key}:" in compose, f"missing {env_key} mapping in docker-compose.yml"

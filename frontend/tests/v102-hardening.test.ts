@@ -1,0 +1,749 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { reactive } from 'vue'
+import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
+import { ApiError } from '../src/api'
+import { sessionState } from '../src/auth'
+import DocWorkbench from '../src/views/DocWorkbench.vue'
+import { revise } from '../src/workbench/api'
+import CoEditor from '../src/workbench/CoEditor.vue'
+import CoRevisionPane from '../src/workbench/CoRevisionPane.vue'
+import { applySelectedHunks, diffParagraphHunks, type DiffHunk } from '../src/workbench/hunks'
+import { createLivePoller } from '../src/workbench/liveSync'
+import { stripReviewMarks } from '../src/workbench/markdownClean'
+import { documentSession } from '../src/workbench/session'
+import type { Annotation, Doc } from '../src/workbench/types'
+
+function makeDoc(overrides: Partial<Doc> = {}): Doc {
+  const md = overrides.content_md ?? 'A'
+  return {
+    id: 'doc_1',
+    title: '测试文档',
+    status: 'revising',
+    source_type: 'manual',
+    source_meta: {},
+    folder_id: null,
+    folder_path: null,
+    tags: [],
+    revision: 1,
+    content_revision: 1,
+    sync_version: 1,
+    open_count: 0,
+    pending_count: 0,
+    review_url: 'https://docs.example.test/doc/doc_1',
+    created_at: '2026-01-01T00:00:00+00:00',
+    updated_at: '2026-01-01T00:00:00+00:00',
+    content_md: md,
+    base_content_md: md,
+    doc_json: null,
+    annotations: [],
+    manual_diffs: [],
+    semantic_marks: [],
+    snapshot_count: 1,
+    undo_snapshot_id: null,
+    ...overrides,
+  }
+}
+
+function makeAnnotation(overrides: Partial<Annotation> = {}): Annotation {
+  return {
+    id: 'ann_1',
+    doc_id: 'doc_1',
+    kind: 'modify',
+    anchor_id: 'ann_1',
+    quote_text: 'A',
+    context_before: '',
+    context_after: '',
+    start: 0,
+    end: 1,
+    anchor_valid: true,
+    instruction: '优化',
+    status: 'proposed',
+    proposal_text: 'X',
+    proposal_note: '说明',
+    proposal_model: 'bot',
+    version: 1,
+    created_at: '2026-01-01T00:00:00+00:00',
+    updated_at: '2026-01-01T00:00:00+00:00',
+    ...overrides,
+  }
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  })
+}
+
+function sseResponse(events: Array<[string, Record<string, unknown>]>): Response {
+  const payload = events.map(([name, data]) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`).join('')
+  return new Response(payload, {
+    status: 200,
+    headers: { 'Content-Type': 'text/event-stream' },
+  })
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+afterEach(() => {
+  vi.useRealTimers()
+  vi.restoreAllMocks()
+})
+
+describe('#01 & #27: SSE stream disconnect, revision_conflict, and error contract', () => {
+  it('adopts remote new body when disconnected with no local edit, never patching old body on new rev', async () => {
+    const patches: Array<{ content_revision: number; content_md: string }> = []
+    let serverDoc = makeDoc({ content_md: 'A', revision: 1, content_revision: 1 })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        const method = init?.method || 'GET'
+        if (url.endsWith('/revise')) {
+          serverDoc = makeDoc({ content_md: 'B', revision: 2, content_revision: 2, sync_version: 2 })
+          return sseResponse([['start', { model: 'fast', revision: 1 }]]) // EOF without done
+        }
+        if (method === 'GET' && url.endsWith('/api/docs/doc_1')) return jsonResponse(serverDoc)
+        if (method === 'PATCH' && url.endsWith('/api/docs/doc_1')) {
+          const body = JSON.parse(String(init?.body || '{}'))
+          patches.push({ content_revision: body.content_revision, content_md: body.content_md })
+          serverDoc = { ...serverDoc, content_md: body.content_md, revision: 3, content_revision: 3 }
+          return jsonResponse(serverDoc)
+        }
+        return jsonResponse({})
+      }),
+    )
+
+    const session = documentSession(makeDoc({ content_md: 'A', revision: 1, content_revision: 1 }))
+    await expect(session.stream(['ann_1'], 'fast')).rejects.toThrow('中断')
+    expect(session.state.doc.content_revision).toBe(2)
+    expect(session.state.md).toBe('B')
+    expect(session.state.dirty).toBe(false)
+
+    session.edit({ md: 'B+' })
+    await session.save()
+    expect(patches).toEqual([{ content_revision: 2, content_md: 'B+' }])
+    session.dispose()
+  })
+
+  it('keeps local rev 1 and pauses autosave when stream disconnects with local edit', async () => {
+    const patches: Array<{ content_revision: number; content_md: string }> = []
+    const streamGate = deferred<Response>()
+    let serverDoc = makeDoc({ content_md: 'A', revision: 1, content_revision: 1 })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        const method = init?.method || 'GET'
+        if (url.endsWith('/revise')) return streamGate.promise
+        if (method === 'GET' && url.endsWith('/api/docs/doc_1')) return jsonResponse(serverDoc)
+        if (method === 'PATCH' && url.endsWith('/api/docs/doc_1')) {
+          const body = JSON.parse(String(init?.body || '{}'))
+          patches.push({ content_revision: body.content_revision, content_md: body.content_md })
+          serverDoc = { ...serverDoc, content_md: body.content_md, revision: body.revision + 1, content_revision: body.content_revision + 1 }
+          return jsonResponse(serverDoc)
+        }
+        return jsonResponse({})
+      }),
+    )
+
+    const session = documentSession(makeDoc({ content_md: 'A', revision: 1, content_revision: 1 }))
+    const streamPromise = session.stream(['ann_1'], 'fast')
+    await Promise.resolve()
+    // Window B saves v2 while window A edits locally
+    serverDoc = makeDoc({ content_md: 'B', revision: 2, content_revision: 2, sync_version: 2 })
+    session.edit({ md: 'A+' })
+    streamGate.resolve(
+      sseResponse([
+        ['start', { model: 'fast', revision: 1 }],
+        ['error', { code: 'revision_conflict', status: 409, message: '文档已改变' }],
+      ]),
+    )
+
+    await expect(streamPromise).rejects.toMatchObject({ status: 409, code: 'revision_conflict' })
+    expect(session.state.doc.content_revision).toBe(1)
+    expect(session.state.md).toBe('A+')
+    expect(session.state.remote?.content_md).toBe('B')
+    expect(session.state.conflict).toBe(true)
+    expect(session.state.remoteContentChanged).toBe(true)
+    await expect(session.save()).rejects.toThrow()
+    expect(patches).toHaveLength(0)
+    session.dispose()
+  })
+
+  it('preserves SSE business errors for llm_empty (with/without trailing done) and proposal_error', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        sseResponse([
+          ['start', { model: 'fast', revision: 1 }],
+          ['error', { code: 'llm_empty', status: 503, message: 'AI 未生成有效提案' }],
+          ['done', { saved: 0 }],
+        ]),
+      ),
+    )
+    await expect(revise('doc_1', 1, ['ann_1'], 'fast', '', () => {})).rejects.toMatchObject({
+      status: 503,
+      code: 'llm_empty',
+      message: 'AI 未生成有效提案',
+    })
+
+    const ann = makeAnnotation({ id: 'ann_1', proposal_text: null, status: 'open' })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.endsWith('/revise')) {
+          return sseResponse([
+            ['start', { model: 'fast', revision: 1 }],
+            ['proposal', { annotation_id: 'ann_1', text: '新文', note: '说明', model: 'fast' }],
+            ['proposal_error', { code: 'unexpected_annotation_id', message: '忽略未知批注 ID' }],
+            ['done', { saved: 1, error_count: 1 }],
+          ])
+        }
+        return jsonResponse(makeDoc({ annotations: [{ ...ann, status: 'proposed', proposal_text: '新文' }] }))
+      }),
+    )
+    const session = documentSession(makeDoc({ annotations: [ann] }))
+    await session.stream(['ann_1'], 'fast')
+    expect(session.state.doc.annotations[0]?.proposal_text).toBe('新文')
+    expect(session.state.error).toContain('忽略未知批注 ID')
+    session.dispose()
+  })
+})
+
+describe('#02: route update guard blocks /doc/A -> /doc/B on save failure or paused/conflict state', () => {
+  it('saves before switching docs and blocks switch/back when save fails or autosave is paused', async () => {
+    sessionState.loaded = true
+    sessionState.auth_mode = 'password'
+    let failPatch = true
+    const docs: Record<string, Doc> = {
+      doc_A: makeDoc({ id: 'doc_A', title: 'A', content_md: 'A 原文' }),
+      doc_B: makeDoc({ id: 'doc_B', title: 'B', content_md: 'B 原文' }),
+    }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        const method = init?.method || 'GET'
+        if (method === 'GET' && url.includes('/sync')) {
+          return jsonResponse({ changed: false, content_changed: false, meta_changed: false, revision: 1, content_revision: 1, sync_version: 1, updated_at: '' })
+        }
+        if (method === 'GET' && url.endsWith('/api/docs/doc_A')) return jsonResponse(docs.doc_A)
+        if (method === 'GET' && url.endsWith('/api/docs/doc_B')) return jsonResponse(docs.doc_B)
+        if (method === 'PATCH' && url.endsWith('/api/docs/doc_A')) {
+          if (failPatch) return jsonResponse({ error: 'server_error', message: '写入失败' }, 500)
+          const body = JSON.parse(String(init?.body || '{}'))
+          docs.doc_A = { ...docs.doc_A!, content_md: body.content_md, revision: 2, content_revision: 2 }
+          return jsonResponse(docs.doc_A)
+        }
+        return jsonResponse({})
+      }),
+    )
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', component: { template: '<div />' } },
+        { path: '/doc/:docId', component: DocWorkbench },
+      ],
+    })
+    await router.push('/doc/doc_A')
+    await router.isReady()
+
+    const Host = { components: { RouterView }, template: '<RouterView :key="$route.path" />' }
+    const wrapper = mount(Host, { global: { plugins: [router] } })
+    await flushPromises()
+
+    const wb = wrapper.findComponent(DocWorkbench).vm as unknown as {
+      controller: ReturnType<typeof documentSession>
+    }
+    wb.controller.edit({ md: 'A 未保存草稿' })
+
+    // 1. Failing save blocks /doc/A -> /doc/B
+    await router.push('/doc/doc_B').catch(() => {})
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/doc/doc_A')
+    expect(wb.controller.state.md).toBe('A 未保存草稿')
+
+    // 2. Paused remoteContentChanged state blocks navigation even if server works
+    failPatch = false
+    wb.controller.markRemoteContentChanged(2)
+    await router.push('/doc/doc_B').catch(() => {})
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/doc/doc_A')
+
+    // 3. Clearing remote pause allows save & navigation to /doc/B
+    wb.controller.state.remoteContentChanged = false
+    await router.push('/doc/doc_B')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/doc/doc_B')
+    expect(docs.doc_A!.content_md).toBe('A 未保存草稿')
+    wrapper.unmount()
+  })
+})
+
+describe('#03: source input buffer immediately notifies session and blocks remote overwrite & beforeunload', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+  afterEach(() => {
+    vi.clearAllTimers()
+    vi.useRealTimers()
+  })
+
+  it('prevents hanging GET from overwriting buffered source input and triggers beforeunload', async () => {
+    const getGate = deferred<Response>()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        const method = init?.method || 'GET'
+        if (method === 'GET' && url.endsWith('/api/docs/doc_1')) return getGate.promise
+        return jsonResponse({})
+      }),
+    )
+
+    const session = documentSession(makeDoc({ content_md: '原稿', revision: 1, content_revision: 1 }))
+    const editorWrap = mount(CoEditor, {
+      props: {
+        md: session.state.md,
+        baseMd: session.state.doc.base_content_md,
+        json: null,
+        annotations: [],
+        source: true,
+        onPendingChange: (p: boolean) => session.setPendingInput(p),
+        onChange: (v: { md: string; json: Record<string, unknown>; canonicalBase?: string }) => session.edit(v),
+      },
+    })
+
+    const syncPromise = session.syncRemoteContent(undefined, undefined, () =>
+      (editorWrap.vm as unknown as { hasPendingSource: () => boolean }).hasPendingSource(),
+    )
+    const ta = editorWrap.find('textarea.co-source-text')
+    await ta.setValue('新缓冲草稿')
+    expect(session.state.pendingInput).toBe(true)
+
+    await vi.advanceTimersByTimeAsync(100)
+    getGate.resolve(jsonResponse(makeDoc({ content_md: '远端新版', revision: 2, content_revision: 2 })))
+    const outcome = await syncPromise
+    expect(outcome).toBe('dirty')
+    expect(session.state.remoteContentChanged).toBe(true)
+    expect(session.state.doc.content_revision).toBe(1)
+
+    await vi.advanceTimersByTimeAsync(250)
+    await flushPromises()
+    expect(session.state.md).toBe('新缓冲草稿')
+    expect(session.state.pendingInput).toBe(false)
+    editorWrap.unmount()
+    session.dispose()
+  })
+
+  it('calls preventDefault on beforeunload during 300ms source buffer window', async () => {
+    sessionState.loaded = true
+    sessionState.auth_mode = 'password'
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.includes('/sync')) {
+          return jsonResponse({ changed: false, content_changed: false, meta_changed: false, revision: 1, content_revision: 1, sync_version: 1, updated_at: '' })
+        }
+        return jsonResponse(makeDoc({ content_md: '初始稿' }))
+      }),
+    )
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/doc/:docId', component: DocWorkbench }],
+    })
+    await router.push('/doc/doc_1')
+    await router.isReady()
+    const wrapper = mount(DocWorkbench, { global: { plugins: [router] } })
+    await flushPromises()
+
+    await wrapper.find('button[aria-label="Markdown 源码"]').trigger('click')
+    await wrapper.find('textarea.co-source-text').setValue('300ms 缓冲输入')
+    const evt = new Event('beforeunload', { cancelable: true }) as BeforeUnloadEvent
+    window.dispatchEvent(evt)
+    expect(evt.defaultPrevented).toBe(true)
+    wrapper.unmount()
+  })
+})
+
+describe('#04: manual reload guards new input during GET, prevents duplicate GET, and cancels late response', () => {
+  it('aborts silent overwrite when new input arrives while reload GET is in flight', async () => {
+    const gate = deferred<Response>()
+    let getCalls = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        getCalls += 1
+        return gate.promise
+      }),
+    )
+    const session = documentSession(makeDoc({ content_md: 'A', revision: 1, content_revision: 1 }))
+    const p1 = session.reload()
+    const p2 = session.reload() // duplicate call shares same GET
+    expect(p1).toBe(p2)
+    await Promise.resolve()
+    expect(getCalls).toBe(1)
+
+    session.edit({ md: 'new draft' })
+    gate.resolve(jsonResponse(makeDoc({ content_md: 'B', revision: 2, content_revision: 2 })))
+    expect(await p1).toBe('aborted_dirty')
+    expect(session.state.md).toBe('new draft')
+    expect(session.state.dirty).toBe(true)
+    expect(session.state.remoteContentChanged).toBe(true)
+    session.dispose()
+  })
+
+  it('ignores late GET response after cancelReload()', async () => {
+    const gate = deferred<Response>()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => gate.promise),
+    )
+    const session = documentSession(makeDoc({ content_md: 'local', revision: 1, content_revision: 1 }))
+    const p = session.reload()
+    await Promise.resolve()
+    session.cancelReload()
+    gate.resolve(jsonResponse(makeDoc({ content_md: 'remote B', revision: 2, content_revision: 2 })))
+    expect(await p).toBe('cancelled')
+    expect(session.state.md).toBe('local')
+    session.dispose()
+  })
+})
+
+describe('#05: reverting back to original mid-save recomputes dirty and converges server to A', () => {
+  it('queues a second PATCH returning server to A after mid-flight revert', async () => {
+    const firstPatch = deferred<Response>()
+    const patches: Array<{ content_revision: number; content_md: string }> = []
+    let serverDoc = makeDoc({ content_md: 'A', revision: 1, content_revision: 1 })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body || '{}'))
+        patches.push({ content_revision: body.content_revision, content_md: body.content_md })
+        if (patches.length === 1) return firstPatch.promise
+        serverDoc = { ...serverDoc, content_md: body.content_md, revision: 3, content_revision: 3 }
+        return jsonResponse(serverDoc)
+      }),
+    )
+
+    const session = documentSession(serverDoc)
+    session.edit({ md: 'B' })
+    const savePromise = session.save()
+    await Promise.resolve()
+    expect(patches).toEqual([{ content_revision: 1, content_md: 'B' }])
+
+    // User reverts back to A while PATCH(1, B) is in flight
+    session.edit({ md: 'A' })
+    expect(session.state.dirty).toBe(false)
+
+    serverDoc = { ...serverDoc, content_md: 'B', revision: 2, content_revision: 2 }
+    firstPatch.resolve(jsonResponse(serverDoc))
+    await savePromise
+
+    expect(patches).toEqual([
+      { content_revision: 1, content_md: 'B' },
+      { content_revision: 2, content_md: 'A' },
+    ])
+    expect(serverDoc.content_md).toBe('A')
+    expect(session.state.md).toBe('A')
+    expect(session.state.dirty).toBe(false)
+    session.dispose()
+  })
+})
+
+describe('#06: frontend sends expected_version/expected_versions and handles 409 proposal_stale', () => {
+  it('attaches expected_version on single and batch decisions without locking editor', async () => {
+    sessionState.loaded = true
+    sessionState.auth_mode = 'password'
+    const ann = makeAnnotation({ id: 'ann_s', version: 3, quote_text: 'A', proposal_text: 'X' })
+    const sentBodies: Array<Record<string, unknown>> = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        const method = init?.method || 'GET'
+        if (url.includes('/sync')) {
+          return jsonResponse({ changed: false, content_changed: false, meta_changed: false, revision: 1, content_revision: 1, sync_version: 2, updated_at: '' })
+        }
+        if (method === 'GET') return jsonResponse(makeDoc({ content_md: 'ABCD', annotations: [ann], sync_version: 2 }))
+        if (url.endsWith('/annotations/ann_s') || url.endsWith('/annotations/batch')) {
+          sentBodies.push(JSON.parse(String(init?.body || '{}')))
+          return jsonResponse({ error: 'proposal_stale', message: '该批注的修订提案已更新，请重新审阅后再操作' }, 409)
+        }
+        return jsonResponse({})
+      }),
+    )
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/doc/:docId', component: DocWorkbench }],
+    })
+    await router.push('/doc/doc_1')
+    await router.isReady()
+    const wrapper = mount(DocWorkbench, { global: { plugins: [router] } })
+    await flushPromises()
+
+    const vm = wrapper.vm as unknown as {
+      controller: ReturnType<typeof documentSession>
+      decide: (a: Annotation, act: 'accept' | 'reject') => Promise<void>
+      batch: (act: 'accept' | 'reject') => Promise<void>
+    }
+    await vm.decide(ann, 'accept')
+    await vm.batch('accept')
+    expect(sentBodies[0]?.expected_version).toBe(3)
+    expect(sentBodies[1]?.expected_versions).toEqual({ ann_s: 3 })
+    expect(vm.controller.state.conflict).toBe(false)
+    expect(wrapper.text()).toContain('重新审阅')
+    wrapper.unmount()
+  })
+})
+
+describe('#07: batch accept matches skipped hunks across desktop top, card, and mobile drawer', () => {
+  it('routes single full_doc with skipped hunk identically and disables top button when mixed', async () => {
+    const base = '段落一旧\n\n中间保留\n\n段落三旧'
+    const proposed = '段落一新\n\n中间保留\n\n段落三新'
+    const fullAnn = makeAnnotation({
+      id: 'ann_full',
+      kind: 'full_doc',
+      quote_text: base,
+      proposal_text: proposed,
+      start: 0,
+      end: base.length,
+    })
+    const skippedMap = reactive<Record<string, Record<string, boolean>>>({})
+    const unselectedMap = reactive<Record<string, Record<string, boolean>>>({})
+
+    const desktop = mount(CoRevisionPane, {
+      props: {
+        doc: makeDoc({ content_md: base, annotations: [fullAnn] }),
+        diffs: [],
+        busy: false,
+        streaming: false,
+        conflict: false,
+        active: 'ann_full',
+        skippedHunksMap: skippedMap,
+        unselectedHunksMap: unselectedMap,
+      },
+    })
+    const mobile = mount(CoRevisionPane, {
+      props: {
+        doc: makeDoc({ content_md: base, annotations: [fullAnn] }),
+        diffs: [],
+        busy: false,
+        streaming: false,
+        conflict: false,
+        active: 'ann_full',
+        compact: true,
+        skippedHunksMap: skippedMap,
+        unselectedHunksMap: unselectedMap,
+      },
+    })
+
+    // Skip the first hunk on desktop
+    await desktop.findAll('[data-hunk-skip]')[0]!.trigger('click')
+    await flushPromises()
+
+    // Desktop top button, desktop card button, and mobile top button all emit identical partialText
+    await desktop.find('[data-batch-accept]').trigger('click')
+    await desktop.find('.co-proposal > .co-actions > .co-primary').trigger('click')
+    await mobile.find('[data-batch-accept]').trigger('click')
+
+    const topEmit = desktop.emitted('partialAccept')?.[0]
+    const cardEmit = desktop.emitted('partialAccept')?.[1]
+    const mobileEmit = mobile.emitted('partialAccept')?.[0]
+    expect(desktop.emitted('batch')).toBeUndefined()
+    expect(topEmit?.[1]).toBe('段落一旧\n\n中间保留\n\n段落三新')
+    expect(cardEmit?.[1]).toBe(topEmit?.[1])
+    expect(mobileEmit?.[1]).toBe(topEmit?.[1])
+
+    // Mixed proposals (full_doc with skipped hunk + local annotation) disable top batch accept
+    const localAnn = makeAnnotation({ id: 'ann_loc', kind: 'modify', quote_text: '中间保留', proposal_text: '中间改', start: 6, end: 10 })
+    const mixed = mount(CoRevisionPane, {
+      props: {
+        doc: makeDoc({ content_md: base, annotations: [fullAnn, localAnn] }),
+        diffs: [],
+        busy: false,
+        streaming: false,
+        conflict: false,
+        active: 'ann_full',
+        skippedHunksMap: skippedMap,
+        unselectedHunksMap: unselectedMap,
+      },
+    })
+    expect((mixed.find('[data-batch-accept]').element as HTMLButtonElement).disabled).toBe(true)
+
+    desktop.unmount()
+    mobile.unmount()
+    mixed.unmount()
+  })
+})
+
+describe('#13: liveSync recovers polling after manual refresh skipped by shouldPoll', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+  afterEach(() => {
+    vi.clearAllTimers()
+    vi.useRealTimers()
+  })
+
+  it('reschedules polling even when refreshNow() is rejected by shouldPoll()', async () => {
+    let allow = false
+    const poll = vi.fn().mockResolvedValue(undefined)
+    const poller = createLivePoller({
+      intervalMs: 10,
+      backoffMs: 20,
+      shouldPoll: () => allow,
+      poll,
+    })
+    poller.start()
+    expect(await poller.refreshNow()).toBe(false)
+    allow = true
+    await vi.advanceTimersByTimeAsync(70)
+    expect(poll.mock.calls.length).toBeGreaterThanOrEqual(1)
+    poller.stop()
+  })
+})
+
+describe('#14: partial metadata updates never skip intermediate Bot proposals', () => {
+  it('merges annotations on status/folder/tags updates and triggers sync on auto-tag', async () => {
+    sessionState.loaded = true
+    sessionState.auth_mode = 'password'
+    const botAnn = makeAnnotation({ id: 'ann_bot', version: 1, proposal_text: 'Bot建议' })
+    let serverDoc = makeDoc({ content_md: '原正文', sync_version: 5, content_revision: 1, annotations: [] })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        const method = init?.method || 'GET'
+        if (method === 'GET' && url.endsWith('/api/docs/doc_1')) return jsonResponse(serverDoc)
+        if (method === 'PATCH' && url.endsWith('/status')) {
+          serverDoc = { ...serverDoc, status: 'finalized', sync_version: 7, annotations: [botAnn] }
+          return jsonResponse(serverDoc)
+        }
+        if (method === 'POST' && url.endsWith('/auto-tag')) {
+          serverDoc = { ...serverDoc, tags: ['新标签'], sync_version: 8, annotations: [botAnn] }
+          return jsonResponse({ tags: ['新标签'], added: ['新标签'], sync_version: 8, content_revision: 1, updated_at: '' })
+        }
+        if (url.includes('/sync')) {
+          return jsonResponse({
+            changed: true,
+            content_changed: false,
+            meta_changed: true,
+            revision: 1,
+            content_revision: 1,
+            sync_version: serverDoc.sync_version,
+            updated_at: '',
+            status: serverDoc.status,
+            tags: serverDoc.tags,
+            annotations: serverDoc.annotations,
+            folder_id: null,
+            folder_path: null,
+            pending_count: 1,
+            snapshot_count: 1,
+          })
+        }
+        return jsonResponse({})
+      }),
+    )
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/doc/:docId', component: DocWorkbench }],
+    })
+    await router.push('/doc/doc_1')
+    await router.isReady()
+    const wrapper = mount(DocWorkbench, { global: { plugins: [router] } })
+    await flushPromises()
+
+    const vm = wrapper.vm as unknown as { controller: ReturnType<typeof documentSession> }
+    vm.controller.edit({ md: '本地未保存修改' })
+
+    // Bot pushed at sync=6, user changes status at sync=7 -> ann_bot merged & marked unread while local edit intact
+    await wrapper.find('[data-doc-status-select]').setValue('finalized')
+    await flushPromises()
+    expect(vm.controller.state.doc.annotations.map((a) => a.id)).toContain('ann_bot')
+    expect(wrapper.find('[data-incoming-proposal-hint]').exists()).toBe(true)
+    expect(vm.controller.state.md).toBe('本地未保存修改')
+
+    // Auto-tag bumps sync to 8 without skipping sync cursor
+    await wrapper.find('[data-auto-tag-btn]').trigger('click')
+    await flushPromises()
+    expect(vm.controller.state.doc.tags).toEqual(['新标签'])
+    wrapper.unmount()
+  })
+})
+
+describe('#23: stripReviewMarks matches backend preservation of code, frontmatter, and legal HTML', () => {
+  it('preserves non-review HTML and code while stripping review wrappers and internal comments', () => {
+    const sample =
+      '---\n' +
+      'title: "<span>标题</span>"\n' +
+      '---\n\n' +
+      '普通 <span>例</span> 与 <span class="badge">徽章</span> 以及 <!-- normal comment -->。\n\n' +
+      '审阅 <span style="color:red">标红</span>、<span data-cowrite-mark="true" style="background-color:#ffef9f">黄底</span>、' +
+      '<mark>高亮</mark>、<u>下划线</u>、<!-- cowrite internal -->。\n\n' +
+      '行内代码 `<span>例</span>` 和 `<mark>x</mark>`。\n\n' +
+      '```html\n' +
+      '<span>例</span>\n' +
+      '<span style="color:red">代码内红字</span>\n' +
+      '<!-- cowrite code comment -->\n' +
+      '```\n'
+    const expected =
+      '---\n' +
+      'title: "<span>标题</span>"\n' +
+      '---\n\n' +
+      '普通 <span>例</span> 与 <span class="badge">徽章</span> 以及 <!-- normal comment -->。\n\n' +
+      '审阅 标红、黄底、高亮、下划线、。\n\n' +
+      '行内代码 `<span>例</span>` 和 `<mark>x</mark>`。\n\n' +
+      '```html\n' +
+      '<span>例</span>\n' +
+      '<span style="color:red">代码内红字</span>\n' +
+      '<!-- cowrite code comment -->\n' +
+      '```\n'
+    expect(stripReviewMarks(sample)).toBe(expected)
+  })
+})
+
+describe('#25: diffParagraphHunks enforces budget on 4000-paragraph documents', () => {
+  it('handles 4000 all-changed and sparse-changed paragraphs under 150ms faithfully', () => {
+    const before = Array.from({ length: 4000 }, () => '甲甲').join('\n\n')
+    const afterAll = Array.from({ length: 4000 }, () => '乙乙').join('\n\n')
+
+    const t0 = performance.now()
+    const segsAll = diffParagraphHunks(before, afterAll)
+    const msAll = performance.now() - t0
+    expect(msAll).toBeLessThan(150)
+    const hunksAll = segsAll.filter((s): s is DiffHunk => s.kind === 'hunk')
+    expect(hunksAll.length).toBeGreaterThanOrEqual(1)
+    expect(applySelectedHunks(before, hunksAll, new Set(hunksAll.map((h) => h.id)))).toBe(afterAll)
+
+    const sparseArr = Array.from({ length: 4000 }, (_, i) => `段${i}`)
+    const sparseBefore = sparseArr.join('\n\n')
+    sparseArr[10] = '段10改'
+    sparseArr[2000] = '段2000改'
+    sparseArr[3990] = '段3990改'
+    const sparseAfter = sparseArr.join('\n\n')
+    const t1 = performance.now()
+    const segsSparse = diffParagraphHunks(sparseBefore, sparseAfter)
+    const msSparse = performance.now() - t1
+    expect(msSparse).toBeLessThan(150)
+    const hunksSparse = segsSparse.filter((s): s is DiffHunk => s.kind === 'hunk')
+    expect(hunksSparse).toHaveLength(3)
+    expect(segsSparse.some((s) => s.kind === 'context')).toBe(true)
+    expect(applySelectedHunks(sparseBefore, hunksSparse, new Set(hunksSparse.map((h) => h.id)))).toBe(sparseAfter)
+  })
+})

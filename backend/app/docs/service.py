@@ -1158,6 +1158,18 @@ def change_annotation(db, doc_id, ann_id, body: AnnotationPatch, settings, clock
         control=control,
     ) as row:
         ann = get_annotation(db, doc_id, ann_id)
+        if body.expected_version is not None and int(ann["version"]) != body.expected_version:
+            raise ApiError(
+                409,
+                "proposal_stale",
+                "该批注的修订提案已更新，请重新审阅后再操作",
+                extra={
+                    "annotation_id": ann_id,
+                    "expected_version": body.expected_version,
+                    "current_version": int(ann["version"]),
+                    "sync_version": int(row["sync_version"]),
+                },
+            )
         if body.partial_text is not None or body.remaining_proposal_text is not None:
             if body.action != "accept" or ann["kind"] != "full_doc" or body.partial_text is None:
                 raise ApiError(422, "invalid_partial_accept", "部分采纳仅支持对全文提案执行 accept 并传入 partial_text")
@@ -1230,6 +1242,29 @@ def batch_annotations(db, doc_id: str, body: Batch, settings, clock) -> dict:
         control=control,
     ) as row:
         anns = [get_annotation(db, doc_id, ann_id) for ann_id in dict.fromkeys(body.annotation_ids)]
+        if body.expected_versions is not None:
+            for ann in anns:
+                ann_id = ann["id"]
+                if ann_id not in body.expected_versions:
+                    raise ApiError(
+                        409,
+                        "proposal_stale",
+                        "批量操作缺少批注提案版本，请刷新后重新审阅",
+                        extra={"annotation_id": ann_id, "sync_version": int(row["sync_version"])},
+                    )
+                expected_ver = body.expected_versions[ann_id]
+                if int(ann["version"]) != expected_ver:
+                    raise ApiError(
+                        409,
+                        "proposal_stale",
+                        "部分待验收提案已更新，请重新审阅后再批量操作",
+                        extra={
+                            "annotation_id": ann_id,
+                            "expected_version": expected_ver,
+                            "current_version": int(ann["version"]),
+                            "sync_version": int(row["sync_version"]),
+                        },
+                    )
         eligible = [
             ann for ann in anns if ann["status"] == "proposed" and (body.action == "reject" or ann["anchor_valid"])
         ]
@@ -1372,8 +1407,8 @@ def _insert_local_proposal_annotation(
     ann_id, now = uid("ann_"), clock.now_iso()
     db.execute(
         "INSERT INTO doc_annotations(id,doc_id,kind,anchor_id,quote_text,context_before,"
-        "context_after,start_pos,end_pos,instruction,status,created_at,updated_at)"
-        " VALUES(?,?,'modify',?,?,?,?,?,?,?,'open',?,?)",
+        "context_after,start_pos,end_pos,instruction,status,version,created_at,updated_at)"
+        " VALUES(?,?,'modify',?,?,?,?,?,?,?,'open',0,?,?)",
         (
             ann_id,
             doc_id,
@@ -1421,8 +1456,8 @@ def store_proposals(
                 ann_id, now = uid("ann_"), clock.now_iso()
                 db.execute(
                     "INSERT INTO doc_annotations(id,doc_id,kind,anchor_id,quote_text,start_pos,end_pos,"
-                    "instruction,status,created_at,updated_at)"
-                    " VALUES(?,?,'full_doc',?,?,0,?,'全文修订提案','open',?,?)",
+                    "instruction,status,version,created_at,updated_at)"
+                    " VALUES(?,?,'full_doc',?,?,0,?,'全文修订提案','open',0,?,?)",
                     (ann_id, doc_id, ann_id, content, len(content), now, now),
                 )
             elif prop.mark_index is not None:
@@ -1520,7 +1555,7 @@ def store_proposals(
             prop_now = clock.now_iso()
             db.execute(
                 "UPDATE doc_annotations SET proposal_text=?,proposal_note=?,proposal_model=?,"
-                "proposal_revision=?,status='proposed',updated_at=? WHERE id=?",
+                "proposal_revision=?,status='proposed',version=version+1,updated_at=? WHERE id=?",
                 (prop.text, prop.note, model, row["revision"], prop_now, ann_id),
             )
             db.execute(

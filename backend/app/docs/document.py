@@ -10,7 +10,28 @@ MARKS = {"bold", "italic", "underline", "wavyUnderline", "strike"}
 _FINE_CHAR_LIMIT = 2000
 _FINE_AREA_LIMIT = 400_000
 _FINE_BUDGET_CHARS = 60_000
-_SENTENCE_RE = re.compile(r"[^，。！？；,.!?;:\n]+[，。！？；,.!?;:\n]*|.")
+_SENTENCE_RE = re.compile(r"[^，。！？；,.!?;:\n]+[，。！？；,.!?;:\n]*|\n+|[\s\S]")
+_LINE_GROUP_RE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)+|[^\r\n]+")
+_INLINE_MARKDOWN_SYNTAX_RE = re.compile(r"[\n*_~#`|\[<\\]")
+_COWRITE_COMMENT_RE = re.compile(r"<!--\s*cowrite[\s\S]*?-->")
+_REVIEW_TAG_RE = re.compile(r'<(/?)(span|mark|u)(?=[\s>/])((?:"[^"]*"|\'[^\']*\'|[^>"\'])*)>', re.IGNORECASE)
+_HTML_ATTR_RE = re.compile(r"""([A-Za-z_:][A-Za-z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?""")
+_REVIEW_STYLE_PROPS = frozenset(
+    {
+        "color",
+        "background",
+        "background-color",
+        "text-decoration",
+        "text-decoration-color",
+        "text-decoration-style",
+        "text-decoration-line",
+    }
+)
+_REVIEW_CLASS_TOKENS = frozenset({"co-wavy", "co-anchor", "co-mark"})
+_COLOR_BY_KIND = {kind: color for color, kind in COLORS.items()}
+_INLINE_TEXT_KINDS = frozenset({"text"})
+_INLINE_CODE_KINDS = frozenset({"code_inline"})
+_CODE_BLOCK_KINDS = frozenset({"code_block"})
 
 
 def _trim_common(before: str, after: str) -> tuple[int, int]:
@@ -169,7 +190,13 @@ def _fine_diff(
     elif budget[0] > 0:
         sa = _SENTENCE_RE.findall(core_a)
         sb = _SENTENCE_RE.findall(core_b)
-        if len(sa) > 1 and len(sb) > 1 and max(len(sa), len(sb)) <= 2000:
+        if (
+            len(sa) > 1
+            and len(sb) > 1
+            and max(len(sa), len(sb)) <= 2000
+            and "".join(sa) == core_a
+            and "".join(sb) == core_b
+        ):
 
             def refine_sentence(xa: str, xb: str, xo: int, yo: int):
                 p2, s2 = _trim_common(xa, xb)
@@ -224,8 +251,8 @@ def opcodes(before: str, after: str) -> list[tuple[str, int, int, int, int]]:
         for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, b_mid, a_mid, autojunk=False).get_opcodes():
             out.append((tag, prefix + i1, prefix + i2, prefix + j1, prefix + j2))
     else:
-        b_lines = b_mid.splitlines(keepends=True)
-        a_lines = a_mid.splitlines(keepends=True)
+        b_lines = _LINE_GROUP_RE.findall(b_mid)
+        a_lines = _LINE_GROUP_RE.findall(a_mid)
         if len(b_lines) > 1 or len(a_lines) > 1:
             out.extend(
                 _seq_units(
@@ -240,7 +267,16 @@ def opcodes(before: str, after: str) -> list[tuple[str, int, int, int, int]]:
             out.extend(_fine_diff(b_mid, a_mid, prefix, prefix, budget))
     if suffix:
         out.append(("equal", b_end, len(before), a_end, len(after)))
-    return _merge_opcodes(out)
+    merged = _merge_opcodes(out)
+    cur_b = 0
+    cur_a = 0
+    for tag, i1, i2, j1, j2 in merged:
+        if i1 != cur_b or j1 != cur_a or (tag == "equal" and before[i1:i2] != after[j1:j2]):
+            return [("replace", 0, len(before), 0, len(after))]
+        cur_b, cur_a = i2, j2
+    if cur_b != len(before) or cur_a != len(after):
+        return [("replace", 0, len(before), 0, len(after))]
+    return merged
 
 
 def manual_diffs(before: str, after: str) -> list[dict]:
@@ -285,26 +321,49 @@ def mapped_range(start: int, end: int, codes) -> tuple[int, int] | None:
     return None
 
 
+def _allowed_kinds_for_leaf(node: dict, in_code_block: bool) -> frozenset[str]:
+    if in_code_block:
+        return _CODE_BLOCK_KINDS
+    if any(m.get("type") == "code" for m in node.get("marks", [])):
+        return _INLINE_CODE_KINDS
+    return _INLINE_TEXT_KINDS
+
+
 def semantic_marks(tree: dict | None, markdown: str) -> list[dict]:
-    from app.docs.markdown_json import extract_frontmatter
+    from app.docs.markdown_json import body_text_spans, extract_frontmatter, locate_in_spans
 
     fm, _ = extract_frontmatter(markdown)
     result: list[dict] = []
+    if not tree:
+        return result
+    spans, image_spans = body_text_spans(markdown)
+    span_state = [0]
+    img_idx = 0
     cursor = int(fm["end_offset"]) if fm is not None else 0
     paragraph = 0
 
-    def walk(node):
-        nonlocal cursor, paragraph
-        if node.get("type") == "frontmatter":
+    def walk(node, in_code_block: bool = False):
+        nonlocal cursor, paragraph, img_idx
+        ntype = node.get("type")
+        if ntype == "frontmatter":
             return
-        if node.get("type") in {"paragraph", "heading", "codeBlock"}:
+        if ntype == "image":
+            if img_idx < len(image_spans):
+                cursor = max(cursor, image_spans[img_idx][1])
+                img_idx += 1
+            return
+        next_code_block = in_code_block or ntype == "codeBlock"
+        if ntype in {"paragraph", "heading", "codeBlock"}:
             paragraph += 1
         text = node.get("text", "")
         if isinstance(text, str) and text:
-            found = markdown.find(text, cursor)
-            start = found if found >= 0 else None
-            if start is not None:
-                cursor = start + len(text)
+            loc = locate_in_spans(
+                markdown, text, spans, cursor, _allowed_kinds_for_leaf(node, next_code_block), span_state
+            )
+            start = loc[0] if loc is not None else None
+            end = loc[1] if loc is not None else None
+            if end is not None:
+                cursor = end
             for mark in node.get("marks", []):
                 kind = mark.get("type")
                 if kind == "highlight":
@@ -316,17 +375,20 @@ def semantic_marks(tree: dict | None, markdown: str) -> list[dict]:
                             "text": text,
                             "paragraph": paragraph,
                             "start": start,
-                            "end": start + len(text) if start is not None else None,
+                            "end": end,
                             "context_before": markdown[max(0, start - 60) : start] if start is not None else "",
-                            "context_after": markdown[cursor : cursor + 60] if start is not None else "",
+                            "context_after": markdown[end : end + 60] if end is not None else "",
                         }
                     )
         for child in node.get("content", []):
-            walk(child)
+            walk(child, next_code_block)
 
-    if tree:
-        walk(tree)
+    walk(tree)
     return result
+
+
+def _mark_from_kind(kind: str) -> dict:
+    return {"type": kind} if kind in MARKS else {"type": "highlight", "attrs": {"color": _COLOR_BY_KIND[kind]}}
 
 
 def replace_json(tree: dict | None, old: str, start: int, end: int, replacement: str) -> dict | None:
@@ -335,7 +397,7 @@ def replace_json(tree: dict | None, old: str, start: int, end: int, replacement:
     Empty text nodes never reach ProseMirror, and structural proposals preserve
     review semantics in storage before any client reloads the document.
     """
-    from app.docs.markdown_json import extract_frontmatter, parse
+    from app.docs.markdown_json import body_text_spans, extract_frontmatter, locate_in_spans, parse
 
     fm, _ = extract_frontmatter(old)
     fm_end = int(fm["end_offset"]) if fm is not None else 0
@@ -351,11 +413,7 @@ def replace_json(tree: dict | None, old: str, start: int, end: int, replacement:
         if left is None:
             continue
         kind = item["type"]
-        mark = (
-            {"type": kind}
-            if kind in MARKS
-            else {"type": "highlight", "attrs": {"color": next(c for c, k in COLORS.items() if k == kind)}}
-        )
+        mark = _mark_from_kind(kind)
         segments = [(0, start, 0), (end, len(old), len(replacement) - (end - start))]
         # Review-only styles are absent from Markdown. Keep exact unchanged
         # spans even inside a full-document proposal; standard formatting in
@@ -368,75 +426,386 @@ def replace_json(tree: dict | None, old: str, start: int, end: int, replacement:
                 preserved.append({"start": a + shift, "end": b + shift, "mark": mark})
     if not tree:
         return parse(new, preserved)
-    result = copy.deepcopy(tree)
-    cursor = fm_end
-    found = False
-
-    def walk(node):
-        nonlocal cursor, found
-        if node.get("type") == "frontmatter":
-            return
-        text = node.get("text", "")
-        if text:
-            pos = old.find(text, cursor)
-            if pos >= 0:
-                cursor = pos + len(text)
-                if not found and pos <= start <= end <= cursor:
-                    node["text"] = text[: start - pos] + replacement + text[end - pos :]
-                    found = True
-        for child in node.get("content", []):
-            walk(child)
-        if "content" in node:
-            node["content"] = [child for child in node["content"] if child.get("type") != "text" or child.get("text")]
-
-    walk(result)
-    if (
+    can_fast = (
         start >= fm_end
-        and found
-        and not re.search(r"[\n*_~#`|\[<\\]", replacement)
-        and (replacement or not re.search(r"[*_~]", old[max(0, start - 2) : end + 2]))
-    ):
-        return result
+        and not _INLINE_MARKDOWN_SYNTAX_RE.search(replacement)
+        and (bool(replacement) or not re.search(r"[*_~]", old[max(0, start - 2) : end + 2]))
+    )
+    if can_fast:
+        spans, image_spans = body_text_spans(old)
+        span_state = [0]
+        img_idx = 0
+        result = copy.deepcopy(tree)
+        cursor = fm_end
+        found = False
+
+        def walk(node, in_code_block: bool = False):
+            nonlocal cursor, found, img_idx
+            ntype = node.get("type")
+            if ntype == "frontmatter":
+                return
+            if ntype == "image":
+                if img_idx < len(image_spans):
+                    cursor = max(cursor, image_spans[img_idx][1])
+                    img_idx += 1
+                return
+            next_code_block = in_code_block or ntype == "codeBlock"
+            text = node.get("text", "")
+            if text:
+                loc = locate_in_spans(
+                    old, text, spans, cursor, _allowed_kinds_for_leaf(node, next_code_block), span_state
+                )
+                if loc is not None:
+                    pos, leaf_end = loc
+                    cursor = leaf_end
+                    if not found and pos <= start <= end <= leaf_end:
+                        node["text"] = text[: start - pos] + replacement + text[end - pos :]
+                        found = True
+            for child in node.get("content", []):
+                walk(child, next_code_block)
+            if "content" in node:
+                node["content"] = [
+                    child for child in node["content"] if child.get("type") != "text" or child.get("text")
+                ]
+
+        walk(result)
+        if found:
+            return result
     return parse(new, preserved)
 
 
 def remap_json(tree: dict | None, old: str, new: str) -> dict:
-    """Apply exact changed ranges right-to-left, retaining unchanged review marks."""
-    current = old
-    for tag, left, right, start, end in reversed(opcodes(old, new)):
-        if tag != "equal":
-            tree = replace_json(tree, current, left, right, new[start:end])
-            current = current[:left] + new[start:end] + current[right:]
-    if tree is None:
-        from app.docs.markdown_json import parse
+    """Single-pass O(N) tree remap for multi-point edits, retaining unchanged review marks."""
+    from app.docs.markdown_json import body_text_spans, extract_frontmatter, locate_in_spans, parse
 
-        tree = parse(new, [])
-    return tree
+    if old == new:
+        return copy.deepcopy(tree) if tree is not None else parse(new, [])
+    ops = opcodes(old, new)
+    changes = [(i1, i2, j1, j2) for tag, i1, i2, j1, j2 in ops if tag != "equal"]
+    if not changes:
+        return copy.deepcopy(tree) if tree is not None else parse(new, [])
+
+    if tree is not None:
+        fm, _ = extract_frontmatter(old)
+        fm_end = int(fm["end_offset"]) if fm is not None else 0
+        all_plain = all(
+            i1 >= fm_end
+            and not _INLINE_MARKDOWN_SYNTAX_RE.search(new[j1:j2])
+            and (j1 < j2 or not re.search(r"[*_~]", old[max(0, i1 - 2) : i2 + 2]))
+            for i1, i2, j1, j2 in changes
+        )
+        if all_plain:
+            spans, image_spans = body_text_spans(old)
+            span_state = [0]
+            img_idx = 0
+            result = copy.deepcopy(tree)
+            cursor = fm_end
+            c_idx = 0
+            n_changes = len(changes)
+            fast_ok = True
+
+            def walk(node, in_code_block: bool = False):
+                nonlocal cursor, c_idx, fast_ok, img_idx
+                if not fast_ok:
+                    return
+                ntype = node.get("type")
+                if ntype == "frontmatter":
+                    return
+                if ntype == "image":
+                    if img_idx < len(image_spans):
+                        cursor = max(cursor, image_spans[img_idx][1])
+                        img_idx += 1
+                    return
+                next_code_block = in_code_block or ntype == "codeBlock"
+                text = node.get("text", "")
+                if text:
+                    loc = locate_in_spans(
+                        old, text, spans, cursor, _allowed_kinds_for_leaf(node, next_code_block), span_state
+                    )
+                    if loc is None:
+                        if c_idx < n_changes and changes[c_idx][0] < cursor:
+                            fast_ok = False
+                            return
+                    else:
+                        pos, leaf_end = loc
+                        cursor = leaf_end
+                        if c_idx < n_changes and changes[c_idx][0] < pos:
+                            fast_ok = False
+                            return
+                        if c_idx < n_changes and changes[c_idx][0] <= leaf_end:
+                            pieces: list[str] = []
+                            rel = 0
+                            while c_idx < n_changes and changes[c_idx][0] <= leaf_end:
+                                i1, i2, j1, j2 = changes[c_idx]
+                                # An insertion exactly at leaf_end belongs to this leaf if followed by no overlap.
+                                if i2 > leaf_end:
+                                    fast_ok = False
+                                    return
+                                if i1 == leaf_end and i2 == leaf_end:
+                                    break
+                                pieces.append(text[rel : i1 - pos])
+                                pieces.append(new[j1:j2])
+                                rel = i2 - pos
+                                c_idx += 1
+                            if pieces:
+                                pieces.append(text[rel:])
+                                node["text"] = "".join(pieces)
+                for child in node.get("content", []):
+                    walk(child, next_code_block)
+                    if not fast_ok:
+                        return
+                if "content" in node:
+                    node["content"] = [
+                        child for child in node["content"] if child.get("type") != "text" or child.get("text")
+                    ]
+
+            walk(result)
+            if fast_ok and c_idx == n_changes:
+                return result
+
+    preserved: list[dict] = []
+    if tree is not None:
+        marks = sorted(
+            (m for m in semantic_marks(tree, old) if m["start"] is not None and m["end"] is not None),
+            key=lambda m: (m["start"], m["end"]),
+        )
+        eq_ops = [(i1, i2, j1 - i1) for tag, i1, i2, j1, _ in ops if tag == "equal"]
+        e_idx = 0
+        n_eq = len(eq_ops)
+        for item in marks:
+            kind = item["type"]
+            if kind in {"bold", "italic", "strike"}:
+                continue
+            left, right = item["start"], item["end"]
+            while e_idx < n_eq and eq_ops[e_idx][1] <= left:
+                e_idx += 1
+            mark = _mark_from_kind(kind)
+            k = e_idx
+            while k < n_eq and eq_ops[k][0] < right:
+                ea, eb, shift = eq_ops[k]
+                a = left if left > ea else ea
+                b = right if right < eb else eb
+                if a < b:
+                    preserved.append({"start": a + shift, "end": b + shift, "mark": mark})
+                k += 1
+
+    return parse(new, preserved)
+
+
+def _parse_html_attrs(attr_str: str) -> list[tuple[str, str]] | None:
+    s = attr_str.strip()
+    if s.endswith("/"):
+        s = s[:-1].strip()
+    if not s:
+        return []
+    attrs: list[tuple[str, str]] = []
+    pos = 0
+    length = len(s)
+    while pos < length:
+        while pos < length and s[pos].isspace():
+            pos += 1
+        if pos >= length:
+            break
+        m = _HTML_ATTR_RE.match(s, pos)
+        if m is None:
+            return None
+        name = m.group(1).lower()
+        value = m.group(2) if m.group(2) is not None else (m.group(3) if m.group(3) is not None else (m.group(4) or ""))
+        attrs.append((name, value))
+        pos = m.end()
+    return attrs
+
+
+def _is_review_style(style_val: str) -> bool:
+    parts = [chunk.strip() for chunk in style_val.split(";") if chunk.strip()]
+    if not parts:
+        return False
+    for decl in parts:
+        if ":" not in decl:
+            return False
+        prop = decl.split(":", 1)[0].strip().lower()
+        if prop not in _REVIEW_STYLE_PROPS:
+            return False
+    return True
+
+
+def _is_review_open_tag(tag_lower: str, attr_str: str) -> bool:
+    attrs = _parse_html_attrs(attr_str)
+    if attrs is None:
+        return False
+    attr_map = dict(attrs)
+    if tag_lower == "span":
+        if not attrs:
+            return False
+        allowed = {"style", "class", "data-cowrite-mark", "data-wavy-underline", "data-annotation-id"}
+        if any(name not in allowed for name in attr_map):
+            return False
+        if "data-cowrite-mark" in attr_map or "data-wavy-underline" in attr_map or "data-annotation-id" in attr_map:
+            return True
+        if "class" in attr_map:
+            tokens = [t for t in attr_map["class"].split() if t]
+            if not tokens or any(t not in _REVIEW_CLASS_TOKENS for t in tokens):
+                return False
+        if "style" in attr_map and not _is_review_style(attr_map["style"]):
+            return False
+        return "class" in attr_map or "style" in attr_map
+    if tag_lower == "mark":
+        if not attrs:
+            return True
+        allowed = {"style", "data-color", "data-cowrite-mark"}
+        if any(name not in allowed for name in attr_map):
+            return False
+        if "style" in attr_map and not _is_review_style(attr_map["style"]):
+            return False
+        return True
+    if tag_lower == "u":
+        if not attrs:
+            return True
+        allowed = {"style", "data-cowrite-mark"}
+        if any(name not in allowed for name in attr_map):
+            return False
+        if "style" in attr_map and not _is_review_style(attr_map["style"]):
+            return False
+        return True
+    return False
+
+
+def _strip_tags_in_prose(text: str, *, strip_wrappers: bool) -> str:
+    text = _COWRITE_COMMENT_RE.sub("", text)
+    if not strip_wrappers:
+        return text
+    stacks: dict[str, list[bool]] = {"span": [], "mark": [], "u": []}
+    out: list[str] = []
+    pos = 0
+    for m in _REVIEW_TAG_RE.finditer(text):
+        out.append(text[pos : m.start()])
+        is_close = m.group(1) == "/"
+        tag = m.group(2).lower()
+        attr_str = m.group(3)
+        if is_close:
+            if stacks[tag]:
+                if not stacks[tag].pop():
+                    out.append(m.group(0))
+            else:
+                out.append(m.group(0))
+        else:
+            is_review = _is_review_open_tag(tag, attr_str)
+            self_closing = attr_str.rstrip().endswith("/")
+            if not self_closing:
+                stacks[tag].append(is_review)
+            if not is_review:
+                out.append(m.group(0))
+        pos = m.end()
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _transform_markdown_prose(content: str, transform) -> str:
+    from app.docs.markdown_json import extract_frontmatter
+
+    fm, body = extract_frontmatter(content)
+    out: list[str] = []
+    if fm is not None:
+        out.append(fm["raw"])
+
+    lines = body.splitlines(keepends=True)
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    prose_buf: list[str] = []
+
+    def flush_prose() -> None:
+        if not prose_buf:
+            return
+        chunk = "".join(prose_buf)
+        prose_buf.clear()
+        pos = 0
+        length = len(chunk)
+        plain_start = 0
+        while pos < length:
+            if chunk[pos] == "`":
+                tick_end = pos
+                while tick_end < length and chunk[tick_end] == "`":
+                    tick_end += 1
+                ticks = chunk[pos:tick_end]
+                # Inline code spans cannot cross a blank line.
+                blank = re.search(r"\r?\n[ \t]*\r?\n", chunk[tick_end:])
+                search_limit = tick_end + blank.start() if blank else length
+                close_pos = tick_end
+                found_close = -1
+                while close_pos < search_limit:
+                    idx = chunk.find(ticks, close_pos, search_limit)
+                    if idx < 0:
+                        break
+                    before_ok = idx == tick_end or chunk[idx - 1] != "`"
+                    after_ok = idx + len(ticks) >= search_limit or chunk[idx + len(ticks)] != "`"
+                    if before_ok and after_ok:
+                        found_close = idx + len(ticks)
+                        break
+                    close_pos = idx + 1
+                    while close_pos < search_limit and chunk[close_pos] == "`":
+                        close_pos += 1
+                if found_close >= 0:
+                    if pos > plain_start:
+                        out.append(transform(chunk[plain_start:pos]))
+                    out.append(chunk[pos:found_close])
+                    pos = found_close
+                    plain_start = pos
+                    continue
+                pos = tick_end
+                continue
+            pos += 1
+        if plain_start < length:
+            out.append(transform(chunk[plain_start:]))
+
+    for line in lines:
+        stripped = line.rstrip("\r\n")
+        if in_fence:
+            out.append(line)
+            if re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", stripped):
+                in_fence = False
+            continue
+        fence_match = re.match(r"^ {0,3}(`{3,}|~{3,})", stripped)
+        if fence_match:
+            flush_prose()
+            in_fence = True
+            fence_char = fence_match.group(1)[0]
+            fence_len = len(fence_match.group(1))
+            out.append(line)
+            continue
+        prose_buf.append(line)
+
+    flush_prose()
+    return "".join(out)
+
+
+def strip_review_marks(content: str) -> str:
+    """Strip only CoWrite review wrappers and internal comments outside frontmatter and code."""
+    return _transform_markdown_prose(content, lambda seg: _strip_tags_in_prose(seg, strip_wrappers=True))
 
 
 def export_markdown(content: str, tree: dict | None, keep: bool) -> str:
-    # Review wrappers only; bold/italic/strike Markdown remains intact.
+    # Review wrappers only; bold/italic/strike Markdown and non-review HTML remain intact.
     if not keep:
-        content = re.sub(r"</?(?:span|mark|u)\b[^>]*>", "", content, flags=re.I)
-    else:
-        groups: dict[tuple[int, int], list[str]] = {}
-        for mark in semantic_marks(tree, content):
-            if mark["start"] is not None and mark["type"] in {"red", "yellow", "green", "underline", "wavyUnderline"}:
-                groups.setdefault((mark["start"], mark["end"]), []).append(mark["type"])
-        for (start, end), kinds in sorted(groups.items(), reverse=True):
-            styles = []
-            for color, kind in COLORS.items():
-                if kind in kinds:
-                    styles.append(f"background-color:{color}")
-            if "underline" in kinds:
-                styles.append("text-decoration:underline")
-            if "wavyUnderline" in kinds:
-                styles.append("text-decoration:underline wavy #ad3434")
-            content = (
-                content[:start]
-                + f'<span style="{escape(";".join(styles), quote=True)}">'
-                + content[start:end]
-                + "</span>"
-                + content[end:]
-            )
-    return re.sub(r"<!--\s*cowrite[\s\S]*?-->", "", content)
+        return strip_review_marks(content)
+    groups: dict[tuple[int, int], list[str]] = {}
+    for mark in semantic_marks(tree, content):
+        if mark["start"] is not None and mark["type"] in {"red", "yellow", "green", "underline", "wavyUnderline"}:
+            groups.setdefault((mark["start"], mark["end"]), []).append(mark["type"])
+    for (start, end), kinds in sorted(groups.items(), reverse=True):
+        styles = []
+        for color, kind in COLORS.items():
+            if kind in kinds:
+                styles.append(f"background-color:{color}")
+        if "underline" in kinds:
+            styles.append("text-decoration:underline")
+        if "wavyUnderline" in kinds:
+            styles.append("text-decoration:underline wavy #ad3434")
+        content = (
+            content[:start]
+            + f'<span data-cowrite-mark="true" style="{escape(";".join(styles), quote=True)}">'
+            + content[start:end]
+            + "</span>"
+            + content[end:]
+        )
+    return _transform_markdown_prose(content, lambda seg: _strip_tags_in_prose(seg, strip_wrappers=False))

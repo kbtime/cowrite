@@ -68,5 +68,7 @@ cowrite propose <url-or-id> --quote '原文' --context-before '前文' --text '�
 cowrite propose <url-or-id> --ann <ann_id> --file patch.md --note '原因'
 cowrite propose <url-or-id> --full --file revised.md --note '全文修订'
 cowrite meta <url-or-id> --folder '已有大类' --tag '标签1,标签2'
-cowrite pull <url-or-id> [-o out.md] [--keep-marks] [--stdout]
+cowrite pull <url-or-id> [-o out.md] [--force] [--keep-marks] [--stdout]
 ```
+
+> 说明：`cowrite pull` 默认拒绝覆盖本地已存在的同名文件；如需替换已有文件，请显式传入 `--force`，或使用 `-o` 指定新路径。

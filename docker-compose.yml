@@ -3,23 +3,48 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: cowrite:1.0.0
+    image: cowrite:1.0.2
     container_name: cowrite
     restart: unless-stopped
     ports:
-      - "127.0.0.1:8092:8092"
+      - "127.0.0.1:${PORT:-8092}:8092"
     environment:
+      # 容器内监听与数据目录保持固定安全默认值（镜像以非 root 10001:10001 运行）
       HOST: "0.0.0.0"
       PORT: "8092"
-      COWRITE_AUTH_MODE: password
       DATA_DIR: /data
-      COOKIE_SECURE: "false"
-      # 子路径部署示例（同一镜像无需重编）：
-      # BASE_PATH: /cowrite
-      # PUBLIC_BASE_URL: https://docs.example.com
-      # 可选无头初始化管理员（仅在数据库尚无用户时生效）：
-      # COWRITE_ADMIN_USER: admin
-      # COWRITE_ADMIN_PASSWORD: ChangeMe1234
+      COWRITE_AUTH_MODE: "${COWRITE_AUTH_MODE:-password}"
+      APP_SECRET_KEY: "${APP_SECRET_KEY:-}"
+      BASE_PATH: "${BASE_PATH:-}"
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-}"
+      COOKIE_SECURE: "${COOKIE_SECURE:-false}"
+      SESSION_TTL_DAYS: "${SESSION_TTL_DAYS:-14}"
+      # 可选无头初始化管理员（仅在 password 模式且数据库尚无用户时生效）
+      COWRITE_ADMIN_USER: "${COWRITE_ADMIN_USER:-}"
+      COWRITE_ADMIN_PASSWORD: "${COWRITE_ADMIN_PASSWORD:-}"
+      COWRITE_ADMIN_DISPLAY_NAME: "${COWRITE_ADMIN_DISPLAY_NAME:-管理员}"
+      # 可选默认 AI 模型配置（也可在网页「设置 -> AI 模型配置」加密保存）
+      LLM_BASE_URL: "${LLM_BASE_URL:-}"
+      LLM_API_KEY: "${LLM_API_KEY:-}"
+      LLM_FAST_MODEL: "${LLM_FAST_MODEL:-gpt-4o-mini}"
+      LLM_STRONG_MODEL: "${LLM_STRONG_MODEL:-gpt-4o}"
+      LLM_TIMEOUT_S: "${LLM_TIMEOUT_S:-90}"
+      # 可选 OIDC SSO（仅 password 模式生效，默认关闭；白名单为空时 fail-closed）
+      OIDC_ENABLED: "${OIDC_ENABLED:-false}"
+      OIDC_AUTO_LOGIN: "${OIDC_AUTO_LOGIN:-false}"
+      OIDC_ISSUER: "${OIDC_ISSUER:-}"
+      OIDC_CLIENT_ID: "${OIDC_CLIENT_ID:-}"
+      OIDC_CLIENT_SECRET: "${OIDC_CLIENT_SECRET:-}"
+      OIDC_REDIRECT_URI: "${OIDC_REDIRECT_URI:-}"
+      OIDC_SCOPES: "${OIDC_SCOPES:-openid profile email}"
+      OIDC_BUTTON_LABEL: "${OIDC_BUTTON_LABEL:-使用 SSO 登录}"
+      OIDC_ALLOWED_SUBS: "${OIDC_ALLOWED_SUBS:-}"
+      OIDC_ALLOWED_EMAILS: "${OIDC_ALLOWED_EMAILS:-}"
     volumes:
-      - ./data:/data
+      # 默认使用命名卷，Docker 首启会自动继承镜像内 /data 的 10001:10001 属主权限。
+      # 若改用宿主机 bind-mount（./data:/data），请先执行：mkdir -p data && chown 10001:10001 data
+      - cowrite_data:/data
     mem_limit: 512m
+
+volumes:
+  cowrite_data:

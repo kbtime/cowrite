@@ -26,12 +26,12 @@ A lightweight, open-source human-AI Markdown review and revision workbench — a
 Data is stored locally in `~/.cowrite`:
 
 ```bash
-# macOS / Linux
+# macOS / Linux (pass --rebuild to force a frontend rebuild)
 ./scripts/start-local.sh
 ```
 
 ```powershell
-# Windows (PowerShell)
+# Windows (PowerShell; pass -Rebuild to force a frontend rebuild)
 .\scripts\start-local.ps1
 ```
 
@@ -48,6 +48,7 @@ docker compose up -d
 
 Open `http://127.0.0.1:8092` to create the admin account.
 
+- **Data Volume & Non-Root Ownership**: Defaults to the named volume `cowrite_data:/data`, inheriting `10001:10001` ownership automatically on first start. If switching to a host bind-mount (`./data:/data`), run `mkdir -p data && chown 10001:10001 data` first.
 - **Headless Admin Setup**: Set `COWRITE_ADMIN_USER` and `COWRITE_ADMIN_PASSWORD` in `.env` (takes effect only in `password` mode when no user exists yet).
 - **Single-Image Subpath Hosting**: Set `BASE_PATH=/cowrite` to mount under a subpath without rebuilding the frontend.
 - **Optional OIDC SSO**: Available in `password` mode only, disabled by default; an empty allowlist (`OIDC_ALLOWED_SUBS` / `OIDC_ALLOWED_EMAILS`) fails closed.
@@ -77,7 +78,7 @@ cowrite propose <url-or-id> --quote 'original' --context-before 'before' --text 
 cowrite propose <url-or-id> --ann <ann_id> --file patch.md --note 'reason'
 cowrite propose <url-or-id> --full --file revised.md --note 'full revision'
 cowrite meta <url-or-id> [--folder 'Existing' | --unfiled] [--tag 'a,b' | --clear-tags]
-cowrite pull <url-or-id> [-o out.md] [--keep-marks] [--stdout]
+cowrite pull <url-or-id> [-o out.md] [--force] [--keep-marks] [--stdout]
 ```
 
 ## Interface Screenshots

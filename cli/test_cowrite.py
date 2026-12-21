@@ -264,6 +264,74 @@ class TestCowriteCLI(unittest.TestCase):
         tok_headers = cowrite._request_headers("cw_abc", "application/json")
         self.assertEqual(tok_headers["Authorization"], "Bearer cw_abc")
 
+    def test_pull_refuses_overwrite_without_force_and_allows_force(self) -> None:
+        def fake_dl(base_url, token, path, **kwargs):
+            return b"# remote new\n", "attachment; filename=\"meeting.md\""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd_before = os.getcwd()
+            os.chdir(tmp)
+            try:
+                existing = Path(tmp) / "meeting.md"
+                original_bytes = b"# local unsaved draft\n"
+                existing.write_bytes(original_bytes)
+
+                # Default filename conflict -> exit 1, file_exists, bytes untouched
+                buf = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, {"HOME": tmp}, clear=True),
+                    mock.patch.object(cowrite, "_api_download", side_effect=fake_dl),
+                    mock.patch("sys.stdout", buf),
+                ):
+                    rc = cowrite.main(["--json", "pull", "doc_123"])
+                self.assertEqual(rc, 1)
+                self.assertEqual(json.loads(buf.getvalue())["error"], "file_exists")
+                self.assertEqual(existing.read_bytes(), original_bytes)
+
+                # Explicit -o pointing to existing file also refused without --force
+                buf2 = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, {"HOME": tmp}, clear=True),
+                    mock.patch.object(cowrite, "_api_download", side_effect=fake_dl),
+                    mock.patch("sys.stdout", buf2),
+                ):
+                    rc2 = cowrite.main(["--json", "pull", "doc_123", "-o", str(existing)])
+                self.assertEqual(rc2, 1)
+                self.assertEqual(json.loads(buf2.getvalue())["error"], "file_exists")
+                self.assertEqual(existing.read_bytes(), original_bytes)
+
+                # Explicit -o to a brand-new file succeeds without --force
+                fresh = Path(tmp) / "fresh.md"
+                with (
+                    mock.patch.dict(os.environ, {"HOME": tmp}, clear=True),
+                    mock.patch.object(cowrite, "_api_download", side_effect=fake_dl),
+                    mock.patch("sys.stdout", io.StringIO()),
+                ):
+                    rc3 = cowrite.main(["pull", "doc_123", "-o", str(fresh)])
+                self.assertEqual(rc3, 0)
+                self.assertEqual(fresh.read_bytes(), b"# remote new\n")
+
+                # Explicit --force overwrites existing file atomically
+                with (
+                    mock.patch.dict(os.environ, {"HOME": tmp}, clear=True),
+                    mock.patch.object(cowrite, "_api_download", side_effect=fake_dl),
+                    mock.patch("sys.stdout", io.StringIO()),
+                ):
+                    rc4 = cowrite.main(["pull", "doc_123", "--force"])
+                self.assertEqual(rc4, 0)
+                self.assertEqual(existing.read_bytes(), b"# remote new\n")
+            finally:
+                os.chdir(cwd_before)
+
+    def test_cli_version_is_1_0_2(self) -> None:
+        self.assertEqual(cowrite.VERSION, "1.0.2")
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            with self.assertRaises(SystemExit) as ctx:
+                cowrite.main(["--version"])
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertEqual(buf.getvalue().strip(), "cowrite-cli 1.0.2")
+
 
 if __name__ == "__main__":
     unittest.main()

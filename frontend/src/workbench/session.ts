@@ -12,11 +12,13 @@ export function documentSession(initial:Doc) {
  const state=reactive({
   doc:initial,title:initial.title,md:initial.content_md,json:initial.doc_json,
   canonicalBase:null as string|null,
-  dirty:false,saving:false,busy:false,streaming:false,conflict:false,
+  dirty:false,pendingInput:false,saving:false,busy:false,streaming:false,reloading:false,conflict:false,
   remoteContentChanged:false,remoteContentIgnored:false,latestRemoteContentRev:initial.content_revision,
   error:'',remote:null as Doc|null,epoch:0,
  })
  let queue:Promise<unknown>=Promise.resolve(),timer:ReturnType<typeof setTimeout>|undefined
+ let reloadSeq=0,reloadAbort:AbortController|null=null
+ let activeReloadPromise:Promise<'reloaded'|'aborted_dirty'|'cancelled'>|null=null
  const streamAbort=new AbortController()
  const serialize=<T>(work:()=>Promise<T>)=>{
   const next=queue.then(work,work)
@@ -40,6 +42,15 @@ export function documentSession(initial:Doc) {
   clearTimeout(timer)
   if(state.dirty&&!state.conflict&&!state.remoteContentChanged)timer=setTimeout(()=>void save().catch(()=>{}),650)
  }
+ function setPendingInput(pending:boolean) {
+  if(pending){
+   state.pendingInput=true
+   state.epoch++
+   clearTimeout(timer)
+  }else{
+   state.pendingInput=false
+  }
+ }
  function adopt(doc:Doc,body=true) {
   state.doc=doc
   state.latestRemoteContentRev=Math.max(state.latestRemoteContentRev,doc.content_revision)
@@ -47,6 +58,8 @@ export function documentSession(initial:Doc) {
   if(body){
    state.title=doc.title;state.md=doc.content_md;state.json=doc.doc_json;state.canonicalBase=null
    state.dirty=false;state.remoteContentChanged=false;state.remoteContentIgnored=false;state.epoch++
+  }else{
+   recomputeDirty()
   }
  }
  async function fail(error:unknown) {
@@ -60,12 +73,12 @@ export function documentSession(initial:Doc) {
   if(state.remoteContentChanged)throw new Error('已忽略远端新版本，自动保存已暂停，请先选择「用本地覆盖保存」或「载入最新」')
   state.saving=true
   try {
-   while(state.dirty) {
+   while(state.dirty&&!state.conflict&&!state.remoteContentChanged) {
     const epoch=state.epoch
     const patch:Patch&{canonical_base_md?:string}={revision:state.doc.revision,content_revision:state.doc.content_revision,title:state.title.trim()||'未命名文档',content_md:state.md,doc_json:state.json}
     if(state.canonicalBase!==null)patch.canonical_base_md=state.canonicalBase
     const doc=await request<Doc>(docPath(state.doc.id),{method:'PATCH',body:patch})
-    adopt(doc,epoch===state.epoch)
+    adopt(doc,epoch===state.epoch&&!state.pendingInput)
     state.error=''
    }
   }catch(error){await fail(error);throw error}
@@ -77,13 +90,16 @@ export function documentSession(initial:Doc) {
   return serialize(async()=>{
    await saveNow()
    state.busy=true;const epoch=state.epoch
+   const prevContentRev=state.doc.content_revision,prevContentMd=state.doc.content_md
    try {
     const doc=await work(state.doc)
-    if(epoch!==state.epoch&&doc.content_md!==state.doc.content_md){
+    const bodyChanged=doc.content_revision!==prevContentRev||doc.content_md!==prevContentMd
+    const locallyEdited=epoch!==state.epoch||state.pendingInput
+    if(locallyEdited&&bodyChanged){
      state.remote=doc;state.conflict=true
+     markRemoteContentChanged(doc.content_revision)
      state.error='操作期间正文发生了本地编辑。已保留本地稿，请复制后加载服务器版本。'
-     adopt(doc,false)
-    }else adopt(doc,epoch===state.epoch)
+    }else adopt(doc,!locallyEdited)
     if(!state.conflict)state.error=''
     return doc
    }catch(error){
@@ -92,34 +108,80 @@ export function documentSession(initial:Doc) {
     }
     throw error
    }
-   finally{state.busy=false}
+   finally{
+    state.busy=false
+    if(state.dirty&&!state.conflict&&!state.remoteContentChanged)timer=setTimeout(()=>void save().catch(()=>{}),650)
+   }
   })
  }
  function patch(value:Omit<Patch,'revision'|'content_revision'>) {
   return mutation(doc=>request<Doc>(docPath(doc.id),{method:'PATCH',body:{...value,revision:doc.revision,content_revision:doc.content_revision}}))
+ }
+ function reconcileStreamRemote(remote:Doc,startContentRev:number,original:string,epoch:number,error?:unknown):'same_body'|'adopted_new_body'|'conflict_preserved' {
+  const remoteBodyChanged=remote.content_revision!==startContentRev||remote.content_md!==original
+  const locallyEdited=epoch!==state.epoch||state.dirty||state.pendingInput
+  if(!remoteBodyChanged){
+   adopt(remote,!locallyEdited)
+   return 'same_body'
+  }
+  if(!locallyEdited){
+   adopt(remote,true)
+   return 'adopted_new_body'
+  }
+  // Never advance state.doc.content_revision over unmerged local edits.
+  state.remote=remote
+  state.conflict=true
+  markRemoteContentChanged(remote.content_revision)
+  state.error=isRevisionConflict(error)
+   ?'修订期间服务器已有新版本。本地编辑已保留，请先复制本地稿，再对照或覆盖保存。'
+   :'修订中断且服务器正文已有新版本。本地编辑已保留，自动保存已暂停，请先对照服务器版本。'
+  return 'conflict_preserved'
  }
  function stream(ids:string[],model:Model,followUp='') {
   clearTimeout(timer)
   return serialize(async()=>{
    await saveNow()
    state.streaming=true;state.error=''
-   const original=state.doc.content_md,epoch=state.epoch
+   const startContentRev=state.doc.content_revision,original=state.doc.content_md,epoch=state.epoch
+   let proposalErrorMsg=''
    try {
-    await revise(state.doc.id,state.doc.content_revision,ids,model,followUp,event=>{
+    await revise(state.doc.id,startContentRev,ids,model,followUp,event=>{
      if(event.event==='proposal'||event.event==='full_proposal'){
       const annotation=event.data.annotation as Annotation|undefined
-      if(annotation){state.doc.annotations=state.doc.annotations.filter(item=>item.id!==annotation.id).concat(annotation)}
+      if(annotation){
+       state.doc.annotations=state.doc.annotations.filter(item=>item.id!==annotation.id).concat(annotation)
+      }else if(typeof event.data.annotation_id==='string'){
+       const targetId=event.data.annotation_id
+       state.doc.annotations=state.doc.annotations.map(item=>item.id===targetId?{
+        ...item,
+        status:'proposed',
+        proposal_text:typeof event.data.text==='string'?event.data.text:item.proposal_text,
+        proposal_note:typeof event.data.note==='string'?event.data.note:item.proposal_note,
+        proposal_model:typeof event.data.model==='string'?event.data.model:item.proposal_model,
+       }:item)
+      }
      }
-     if(event.event==='proposal_error')state.error=String(event.data.message||event.data.error||'一条修订未能完成，请检查指令后重试')
+     if(event.event==='proposal_error'){
+      proposalErrorMsg=String(event.data.message||event.data.error||'一条修订未能完成，请检查指令后重试')
+      state.error=proposalErrorMsg
+     }
     },streamAbort.signal)
     const remote=await getDoc(state.doc.id)
-    if(remote.content_md!==original&&epoch!==state.epoch){
-     state.remote=remote;state.conflict=true;state.error='生成期间服务器正文有更新，本地编辑已保留。请复制后加载服务器版本。';adopt(remote,false)
-    }else adopt(remote,epoch===state.epoch)
+    const outcome=reconcileStreamRemote(remote,startContentRev,original,epoch)
+    if(outcome!=='conflict_preserved'&&proposalErrorMsg)state.error=proposalErrorMsg
    }catch(error){
-    // A disconnected stream may already have persisted proposals and advanced revision.
-    try{adopt(await getDoc(state.doc.id),false)}catch{/* Do not mask the original stream error. */}
-    await fail(error);throw error
+    // A disconnected stream may already have persisted proposals and/or another window updated body.
+    let reconciled:'same_body'|'adopted_new_body'|'conflict_preserved'|null=null
+    try{
+     const fresh=await getDoc(state.doc.id)
+     reconciled=reconcileStreamRemote(fresh,startContentRev,original,epoch,error)
+    }catch{/* Keep original state.doc and do not mask the original stream error. */}
+    if(reconciled==='adopted_new_body'){
+     state.error=errorMessage(error)
+    }else if(reconciled!=='conflict_preserved'){
+     await fail(error)
+    }
+    throw error
    }finally{
     state.streaming=false
     if(state.dirty&&!state.conflict&&!state.remoteContentChanged)timer=setTimeout(()=>void save().catch(()=>{}),650)
@@ -168,13 +230,32 @@ export function documentSession(initial:Doc) {
   state.remoteContentChanged=true
   state.remoteContentIgnored=true
  }
- async function syncRemoteContent(signal?:AbortSignal,onNewProposals?:(ids:string[])=>void):Promise<'applied'|'dirty'|'skipped'> {
-  if(state.saving||state.busy||state.streaming||state.conflict)return 'skipped'
-  if(state.dirty){markRemoteContentChanged();return 'dirty'}
+ function mergeDocMeta(updated:Doc,onNewProposals?:(ids:string[])=>void):{newProposedIds:string[]} {
+  if(updated.sync_version<state.doc.sync_version)return {newProposedIds:[]}
+  const newProposedIds=diffIncomingProposals(state.doc.annotations,updated.annotations)
+  if(newProposedIds.length)onNewProposals?.(newProposedIds)
+  state.doc.sync_version=updated.sync_version
+  state.doc.updated_at=updated.updated_at
+  state.doc.status=updated.status
+  state.doc.folder_id=updated.folder_id
+  state.doc.folder_path=updated.folder_path
+  state.doc.tags=updated.tags
+  state.doc.pending_count=updated.pending_count
+  state.doc.snapshot_count=updated.snapshot_count
+  state.doc.annotations=updated.annotations
+  if(updated.content_revision>state.doc.content_revision&&(state.dirty||state.pendingInput)){
+   state.remote=updated
+   markRemoteContentChanged(updated.content_revision)
+  }
+  return {newProposedIds}
+ }
+ async function syncRemoteContent(signal?:AbortSignal,onNewProposals?:(ids:string[])=>void,hasUnflushed?:()=>boolean):Promise<'applied'|'dirty'|'skipped'> {
+  if(state.saving||state.busy||state.streaming||state.reloading||state.conflict)return 'skipped'
+  if(state.dirty||state.pendingInput||hasUnflushed?.()){markRemoteContentChanged();return 'dirty'}
   const epochBefore=state.epoch
   const fresh=await getDoc(state.doc.id,signal)
-  if(signal?.aborted||state.saving||state.busy||state.streaming||state.conflict)return 'skipped'
-  if(state.dirty||state.epoch!==epochBefore){
+  if(signal?.aborted||state.saving||state.busy||state.streaming||state.reloading||state.conflict)return 'skipped'
+  if(state.dirty||state.pendingInput||hasUnflushed?.()||state.epoch!==epochBefore){
    state.remote=fresh
    markRemoteContentChanged(fresh.content_revision)
    return 'dirty'
@@ -227,20 +308,72 @@ export function documentSession(initial:Doc) {
    finally{state.saving=false}
   })
  }
- async function reload() {
+ function cancelReload() {
+  reloadSeq++
+  if(reloadAbort){
+   reloadAbort.abort()
+   reloadAbort=null
+  }
+  state.reloading=false
+ }
+ function reload(options:{expectedEpoch?:number;hasPendingSource?:()=>boolean;signal?:AbortSignal}={}):Promise<'reloaded'|'aborted_dirty'|'cancelled'> {
+  if(activeReloadPromise)return activeReloadPromise
   clearTimeout(timer)
-  return serialize(async()=>{
-   const doc=await getDoc(state.doc.id)
+  const capturedEpoch=options.expectedEpoch??state.epoch
+  const capturedPending=state.pendingInput||!!options.hasPendingSource?.()
+  const mySeq=++reloadSeq
+  const ac=new AbortController()
+  reloadAbort=ac
+  const onOuterAbort=()=>ac.abort()
+  if(options.signal){
+   if(options.signal.aborted)ac.abort()
+   else options.signal.addEventListener('abort',onOuterAbort,{once:true})
+  }
+  const run=serialize(async():Promise<'reloaded'|'aborted_dirty'|'cancelled'>=>{
+   if(mySeq!==reloadSeq||ac.signal.aborted)return 'cancelled'
+   const preDirty=state.epoch!==capturedEpoch||(!capturedPending&&(state.pendingInput||!!options.hasPendingSource?.()))
+   if(preDirty){
+    markRemoteContentChanged()
+    return 'aborted_dirty'
+   }
+   state.reloading=true
+   let doc:Doc
+   try{
+    doc=await getDoc(state.doc.id,ac.signal)
+   }catch(error){
+    if(mySeq!==reloadSeq||ac.signal.aborted||(error instanceof DOMException&&error.name==='AbortError')||(error instanceof Error&&error.name==='AbortError')){
+     return 'cancelled'
+    }
+    throw error
+   }finally{
+    if(reloadAbort===ac)reloadAbort=null
+    state.reloading=false
+   }
+   if(mySeq!==reloadSeq||ac.signal.aborted)return 'cancelled'
+   const hasNewInput=state.epoch!==capturedEpoch||(!capturedPending&&(state.pendingInput||!!options.hasPendingSource?.()))
+   if(hasNewInput){
+    state.remote=doc
+    markRemoteContentChanged(doc.content_revision)
+    return 'aborted_dirty'
+   }
    adopt(doc,true)
+   state.pendingInput=false
    state.conflict=false
    state.remote=null
    state.remoteContentChanged=false
    state.remoteContentIgnored=false
    state.latestRemoteContentRev=doc.content_revision
    state.error=''
+   return 'reloaded'
   })
+  activeReloadPromise=run
+  run.finally(()=>{
+   options.signal?.removeEventListener('abort',onOuterAbort)
+   if(activeReloadPromise===run)activeReloadPromise=null
+  })
+  return run
  }
- function dispose(){clearTimeout(timer);streamAbort.abort()}
- return {state,edit,save,mutation,patch,stream,applyMetaSync,markRemoteContentChanged,ignoreRemoteContent,syncRemoteContent,overwriteWithLocal,reload,dispose}
+ function dispose(){clearTimeout(timer);cancelReload();streamAbort.abort()}
+ return {state,edit,setPendingInput,save,mutation,patch,stream,applyMetaSync,mergeDocMeta,markRemoteContentChanged,ignoreRemoteContent,syncRemoteContent,overwriteWithLocal,reload,cancelReload,dispose}
 }
 export type DocumentSession=ReturnType<typeof documentSession>

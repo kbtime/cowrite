@@ -489,6 +489,72 @@ def _sse_event(name: str, data: dict) -> str:
     return f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
+def _parse_revision_line(
+    line: str,
+    mode: str,
+    allowed_ids: set[str],
+    seen_ids: set[str],
+) -> tuple[s.Proposal | None, dict | None]:
+    clean = line.strip()
+    if not clean or clean.startswith("```") or not clean.startswith("{"):
+        return None, None
+    try:
+        data = json.loads(clean)
+    except ValueError:
+        return None, {"code": "invalid_proposal_payload", "message": "模型返回了无法解析的提案 JSON"}
+    if not isinstance(data, dict):
+        return None, {"code": "invalid_proposal_payload", "message": "模型返回的提案须为 JSON 对象"}
+    raw_note = data.get("note", "")
+    if raw_note is None:
+        raw_note = ""
+    if not isinstance(raw_note, str):
+        return None, {"code": "invalid_proposal_payload", "message": "模型返回的 note 字段须为字符串"}
+    raw_text = data.get("text")
+    if "text" not in data or not isinstance(raw_text, str):
+        err: dict = {
+            "code": "missing_proposal_text",
+            "message": "模型输出缺少有效的字符串 text 字段，已拒绝该条提案",
+        }
+        if isinstance(data.get("annotation_id"), str) and data["annotation_id"]:
+            err["annotation_id"] = data["annotation_id"]
+        return None, err
+    if mode == "full_doc":
+        if "__full_doc__" in seen_ids:
+            return None, {"code": "duplicate_proposal", "message": "模型重复输出了全文提案，已忽略重复项"}
+        try:
+            prop = s.Proposal(mode="full_doc", text=raw_text, note=raw_note)
+        except ValidationError:
+            return None, {"code": "invalid_proposal_payload", "message": "模型返回的全文提案不符合格式限制"}
+        seen_ids.add("__full_doc__")
+        return prop, None
+    raw_ann_id = data.get("annotation_id")
+    if not isinstance(raw_ann_id, str) or not raw_ann_id.strip():
+        return None, {"code": "invalid_proposal_payload", "message": "模型输出缺少有效的 annotation_id"}
+    ann_id = raw_ann_id.strip()
+    if ann_id not in allowed_ids:
+        return None, {
+            "code": "unexpected_annotation_id",
+            "annotation_id": ann_id,
+            "message": f"模型返回了不在本次修订范围内的批注 ID：{ann_id}",
+        }
+    if ann_id in seen_ids:
+        return None, {
+            "code": "duplicate_proposal",
+            "annotation_id": ann_id,
+            "message": f"模型重复输出了同一批注的提案，已忽略重复项：{ann_id}",
+        }
+    try:
+        prop = s.Proposal(annotation_id=ann_id, text=raw_text, note=raw_note)
+    except ValidationError:
+        return None, {
+            "code": "invalid_proposal_payload",
+            "annotation_id": ann_id,
+            "message": "模型返回的提案不符合格式限制",
+        }
+    seen_ids.add(ann_id)
+    return prop, None
+
+
 @router.post("/docs/{doc_id}/revise")
 def revise(
     doc_id: str,
@@ -531,35 +597,23 @@ def revise(
     model_name = llm_client.model(llm_cfg, body.model)
     payload = llm_client.revision_payload(llm_cfg, doc, annotations, body)
 
+    allowed_ids = {a["id"] for a in annotations}
+
     async def stream():
         yield _sse_event("start", {"model": model_name, "revision": doc["revision"]})
         saved = 0
+        item_errors: list[dict] = []
+        seen_ids: set[str] = set()
         try:
             raw_buffer = ""
-            parts: list[s.Proposal] = []
 
-            def parse_line(line: str) -> s.Proposal | None:
-                clean = line.strip()
-                if not clean or clean.startswith("```") or not clean.startswith("{"):
-                    return None
-                data = json.loads(clean)
-                if not isinstance(data, dict):
-                    return None
-                if body.mode == "full_doc":
-                    return s.Proposal(mode="full_doc", text=str(data.get("text", "")), note=str(data.get("note", "")))
-                return s.Proposal(
-                    annotation_id=str(data["annotation_id"]),
-                    text=str(data.get("text", "")),
-                    note=str(data.get("note", "")),
-                )
-
-            def flush_items(items: list[s.Proposal]) -> None:
+            def flush_items(items: list[s.Proposal]) -> list[dict]:
                 nonlocal saved
                 if not items:
-                    return
+                    return []
                 conn = sqlite.connect(settings.resolved_db_path)
                 try:
-                    service.store_proposals(
+                    updated_doc = service.store_proposals(
                         conn,
                         doc_id,
                         doc["revision"],
@@ -570,6 +624,15 @@ def revise(
                         content_revision=doc["content_revision"],
                     )
                     saved += len(items)
+                    if body.mode == "full_doc":
+                        full_anns = [
+                            ann
+                            for ann in updated_doc["annotations"]
+                            if ann["kind"] == "full_doc" and ann["status"] == "proposed"
+                        ]
+                        return [full_anns[-1]] if full_anns else []
+                    ann_by_id = {ann["id"]: ann for ann in updated_doc["annotations"]}
+                    return [ann_by_id[it.annotation_id] for it in items if it.annotation_id in ann_by_id]
                 finally:
                     conn.close()
 
@@ -577,55 +640,79 @@ def revise(
                 raw_buffer += chunk
                 while "\n" in raw_buffer:
                     line, raw_buffer = raw_buffer.split("\n", 1)
-                    try:
-                        item = parse_line(line)
-                    except (ValueError, KeyError, ValidationError):
-                        item = None
+                    item, err = _parse_revision_line(line, body.mode, allowed_ids, seen_ids)
+                    if err is not None:
+                        item_errors.append(err)
+                        yield _sse_event("proposal_error", err)
+                        continue
                     if item is not None:
-                        parts.append(item)
-                        if body.mode != "full_doc":
-                            flush_items([item])
-                            yield _sse_event(
-                                "proposal",
-                                {
-                                    "annotation_id": item.annotation_id,
-                                    "text": item.text,
-                                    "note": item.note,
-                                    "model": model_name,
-                                },
-                            )
+                        persisted = await asyncio.to_thread(flush_items, [item])
+                        event_payload: dict = {
+                            "annotation_id": item.annotation_id,
+                            "text": item.text,
+                            "note": item.note,
+                            "model": model_name,
+                        }
+                        if body.mode == "full_doc":
+                            event_payload["mode"] = "full_doc"
+                        if persisted:
+                            event_payload["annotation"] = persisted[0]
+                            event_payload["annotation_id"] = persisted[0]["id"]
+                        yield _sse_event("proposal", event_payload)
             if raw_buffer.strip():
-                try:
-                    item = parse_line(raw_buffer)
-                except (ValueError, KeyError, ValidationError):
-                    item = None
-                if item is not None:
-                    parts.append(item)
-                    if body.mode != "full_doc":
-                        flush_items([item])
-                        yield _sse_event(
-                            "proposal",
-                            {
-                                "annotation_id": item.annotation_id,
-                                "text": item.text,
-                                "note": item.note,
-                                "model": model_name,
-                            },
-                        )
-            if body.mode == "full_doc" and parts:
-                flush_items([parts[-1]])
-                yield _sse_event(
-                    "proposal",
-                    {"mode": "full_doc", "text": parts[-1].text, "note": parts[-1].note, "model": model_name},
-                )
+                item, err = _parse_revision_line(raw_buffer, body.mode, allowed_ids, seen_ids)
+                if err is not None:
+                    item_errors.append(err)
+                    yield _sse_event("proposal_error", err)
+                elif item is not None:
+                    persisted = await asyncio.to_thread(flush_items, [item])
+                    event_payload = {
+                        "annotation_id": item.annotation_id,
+                        "text": item.text,
+                        "note": item.note,
+                        "model": model_name,
+                    }
+                    if body.mode == "full_doc":
+                        event_payload["mode"] = "full_doc"
+                    if persisted:
+                        event_payload["annotation"] = persisted[0]
+                        event_payload["annotation_id"] = persisted[0]["id"]
+                    yield _sse_event("proposal", event_payload)
             if not saved:
-                yield _sse_event("error", {"code": "llm_empty", "message": "AI 未生成有效提案，请重试"})
-            yield _sse_event("done", {"saved": saved, "model": model_name})
+                err_msg = item_errors[0]["message"] if item_errors else "AI 未生成有效提案，请重试"
+                yield _sse_event(
+                    "error",
+                    {
+                        "code": "llm_empty",
+                        "error": "llm_empty",
+                        "status": 503,
+                        "message": err_msg,
+                        "details": item_errors,
+                    },
+                )
+                return
+            yield _sse_event("done", {"saved": saved, "model": model_name, "error_count": len(item_errors)})
         except ApiError as exc:
-            yield _sse_event("error", {"code": exc.code, "message": exc.message})
+            err_payload: dict = {
+                "code": exc.code,
+                "error": exc.code,
+                "status": exc.status,
+                "message": exc.message,
+            }
+            if exc.extra:
+                err_payload.update(exc.extra)
+            yield _sse_event("error", err_payload)
         except Exception as exc:  # pragma: no cover
             log.warning("revise stream failed for %s: %s", doc_id, type(exc).__name__)
-            yield _sse_event("error", {"code": "llm_unavailable", "message": "修订流中断，已收到的提案已保存"})
+            yield _sse_event(
+                "error",
+                {
+                    "code": "llm_unavailable",
+                    "error": "llm_unavailable",
+                    "status": 503,
+                    "message": "修订流中断，已收到的提案已保存",
+                },
+            )
 
     return StreamingResponse(
         stream(),

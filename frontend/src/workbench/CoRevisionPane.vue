@@ -7,7 +7,7 @@ import {buildPartialAccept,diffParagraphHunks,type DiffHunk,type DiffSegment} fr
 import type {Annotation,Doc,Model} from './types'
 import type {LocalDiff} from './diff'
 
-const props=defineProps<{doc:Doc;diffs:LocalDiff[];busy:boolean;streaming:boolean;conflict:boolean;active:string;compact?:boolean;hasSelection?:boolean;unreadIds?:ReadonlySet<string>}>()
+const props=defineProps<{doc:Doc;diffs:LocalDiff[];busy:boolean;streaming:boolean;conflict:boolean;active:string;compact?:boolean;hasSelection?:boolean;unreadIds?:ReadonlySet<string>;skippedHunksMap?:Record<string,Record<string,boolean>>;unselectedHunksMap?:Record<string,Record<string,boolean>>}>()
 const emit=defineEmits<{
  locate:[annotation:Annotation];
  locateRange:[start:number,end:number];
@@ -31,8 +31,10 @@ const emit=defineEmits<{
 const tab=ref<'all'|'mine'|'annotations'>('all'),model=ref<Model>('fast')
 const instructions=reactive<Record<string,string>>({}),followups=reactive<Record<string,string>>({}),followOpen=reactive<Record<string,boolean>>({}),previewOpen=reactive<Record<string,boolean>>({})
 const expanded=reactive<Record<string,boolean>>({})
-const skippedHunks=reactive<Record<string,Record<string,boolean>>>({})
-const unselectedHunks=reactive<Record<string,Record<string,boolean>>>({})
+const localSkippedHunks=reactive<Record<string,Record<string,boolean>>>({})
+const localUnselectedHunks=reactive<Record<string,Record<string,boolean>>>({})
+const skippedHunks=computed(()=>props.skippedHunksMap??localSkippedHunks)
+const unselectedHunks=computed(()=>props.unselectedHunksMap??localUnselectedHunks)
 const expandedFolds=reactive<Record<string,boolean>>({})
 const lastInstructions:Record<string,string>={}
 const lastFullSignatures:Record<string,string>={}
@@ -56,14 +58,14 @@ watch(()=>props.doc.annotations,items=>{
   lastInstructions[item.id]=item.instruction
   if(item.kind==='full_doc'){
    const sig=`${item.quote_text}\u0000${item.proposal_text??''}`
-   if(lastFullSignatures[item.id]!==sig){
-    lastFullSignatures[item.id]=sig
-    delete skippedHunks[item.id]
-    delete unselectedHunks[item.id]
+   if(lastFullSignatures[item.id]!==undefined&&lastFullSignatures[item.id]!==sig){
+    delete skippedHunks.value[item.id]
+    delete unselectedHunks.value[item.id]
     for(const key of Object.keys(expandedFolds)){
      if(key.startsWith(item.id+':'))delete expandedFolds[key]
     }
    }
+   lastFullSignatures[item.id]=sig
   }
   const prev=prevAnnotationState[item.id]
   if(annotationsInitialized&&!isUnread(item.id)){
@@ -109,16 +111,41 @@ const fullDocPlans=computed<Record<string,FullDocPlan>>(()=>{
 function planFor(ann:Annotation):FullDocPlan{
  return fullDocPlans.value[ann.id]||{segments:[],hunks:[]}
 }
-function isSkipped(annId:string,hunkId:string){return !!skippedHunks[annId]?.[hunkId]}
+function isSkipped(annId:string,hunkId:string){return !!skippedHunks.value[annId]?.[hunkId]}
 function skippedSetFor(ann:Annotation):Set<string>{
- return new Set(Object.entries(skippedHunks[ann.id]||{}).filter(([,v])=>v).map(([k])=>k))
+ return new Set(Object.entries(skippedHunks.value[ann.id]||{}).filter(([,v])=>v).map(([k])=>k))
 }
-function isSelected(annId:string,hunkId:string){return !unselectedHunks[annId]?.[hunkId]}
+function isSelected(annId:string,hunkId:string){return !unselectedHunks.value[annId]?.[hunkId]}
 function activeHunksFor(ann:Annotation){return planFor(ann).hunks.filter(h=>!isSkipped(ann.id,h.id))}
 function skippedCountFor(ann:Annotation){return planFor(ann).hunks.filter(h=>isSkipped(ann.id,h.id)).length}
 function selectedActiveHunksFor(ann:Annotation){return activeHunksFor(ann).filter(h=>isSelected(ann.id,h.id))}
 function hasPartialSelection(ann:Annotation){
  return selectedActiveHunksFor(ann).length<activeHunksFor(ann).length
+}
+const hasSkippedOrPartial=computed(()=>proposed.value.some(ann=>ann.kind==='full_doc'&&(skippedCountFor(ann)>0||hasPartialSelection(ann))))
+const singleFullDocProposed=computed(()=>proposed.value.length===1&&proposed.value[0]?.kind==='full_doc'?proposed.value[0]:null)
+const batchAcceptDisabled=computed(()=>{
+ if(locked.value||!proposed.value.length)return true
+ if(!hasSkippedOrPartial.value)return false
+ const only=singleFullDocProposed.value
+ if(!only)return true
+ return !only.anchor_valid||selectedActiveHunksFor(only).length===0
+})
+const batchAcceptTitle=computed(()=>{
+ if(hasSkippedOrPartial.value&&!singleFullDocProposed.value){
+  return '存在已跳过或未勾选的全文段落，请在对应卡片内逐段采纳'
+ }
+ return ''
+})
+function onBatchAccept(){
+ if(batchAcceptDisabled.value)return
+ if(hasSkippedOrPartial.value&&singleFullDocProposed.value){
+  const ann=singleFullDocProposed.value
+  if(hasPartialSelection(ann))applyCheckedHunks(ann)
+  else acceptRemainingHunks(ann)
+  return
+ }
+ emit('batch','accept')
 }
 
 function toggleFold(annId:string,segId:string){
@@ -126,12 +153,12 @@ function toggleFold(annId:string,segId:string){
  expandedFolds[key]=!expandedFolds[key]
 }
 function toggleHunkSelect(annId:string,hunkId:string,checked:boolean){
- if(!unselectedHunks[annId])unselectedHunks[annId]={}
- if(checked)delete unselectedHunks[annId]![hunkId]
- else unselectedHunks[annId]![hunkId]=true
+ if(!unselectedHunks.value[annId])unselectedHunks.value[annId]={}
+ if(checked)delete unselectedHunks.value[annId]![hunkId]
+ else unselectedHunks.value[annId]![hunkId]=true
 }
 function unskipHunk(annId:string,hunkId:string){
- if(skippedHunks[annId])delete skippedHunks[annId]![hunkId]
+ if(skippedHunks.value[annId])delete skippedHunks.value[annId]![hunkId]
 }
 function acceptSingleHunk(ann:Annotation,hunk:DiffHunk){
  const plan=planFor(ann)
@@ -144,8 +171,8 @@ function acceptSingleHunk(ann:Annotation,hunk:DiffHunk){
  emit('partialAccept',ann,partialText,remainingProposalText,'已采纳此段改动')
 }
 function skipHunk(ann:Annotation,hunk:DiffHunk){
- if(!skippedHunks[ann.id])skippedHunks[ann.id]={}
- skippedHunks[ann.id]![hunk.id]=true
+ if(!skippedHunks.value[ann.id])skippedHunks.value[ann.id]={}
+ skippedHunks.value[ann.id]![hunk.id]=true
  if(activeHunksFor(ann).length===0){
   if(ann.version>1)emit('partialAccept',ann,ann.quote_text,ann.quote_text,'已完成全文提案审阅')
   else emit('reject',ann)
@@ -256,8 +283,8 @@ defineExpose({scroll})
    <button v-if="open.length>0||streaming" type="button" class="co-button co-primary co-full co-rev-ai-btn" :disabled="locked||!open.length" @click="emit('revise',open.map(item=>item.id),model)"><SourceIcon name="docs-ai"/>{{streaming?'AI 正在逐条修订…':'AI 执行修订（'+open.length+'）'}}</button>
    <div v-if="proposedAny.length>0" class="co-rev-ctx-row co-batch-actions">
     <span class="co-muted">待验收 {{proposed.length}} 条</span>
-    <button type="button" class="co-text-button co-rev-ctx-btn" :disabled="locked||!proposed.length" @click="emit('batch','accept')">全部采纳</button>
-    <button type="button" class="co-text-button co-rev-ctx-btn" :disabled="locked" @click="emit('batch','reject')">全部驳回</button>
+    <button type="button" class="co-text-button co-rev-ctx-btn" data-batch-accept :disabled="batchAcceptDisabled" :title="batchAcceptTitle" @click="onBatchAccept">全部采纳</button>
+    <button type="button" class="co-text-button co-rev-ctx-btn" data-batch-reject :disabled="locked" @click="emit('batch','reject')">全部驳回</button>
    </div>
    <button v-if="hasSelection" type="button" class="co-button co-source-comment co-rev-ctx-annotate" :disabled="locked" @mousedown.prevent @click="emit('annotate')"><SourceIcon name="docs-comment"/>为当前选区添加批注</button>
   </header>
