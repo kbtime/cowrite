@@ -371,26 +371,33 @@ def _advance_escaped_literal(text: str, literal: str, pos: int, limit: int) -> i
     return pos + m.end() if m else None
 
 
+_INLINE_TEXT_ALLOWED = frozenset({"text"})
+_CODE_INLINE_ALLOWED = frozenset({"code_inline"})
+_CODE_BLOCK_ALLOWED = frozenset({"code_block"})
+
+
 def _match_raw_text_from(
     text: str, decoded: str, raw_start: int, limit: int
-) -> tuple[list[tuple[int, int]], int] | None:
+) -> tuple[list[tuple[str, int, int, bool]], int] | None:
     """Match decoded inline text against raw markdown starting strictly at raw_start.
 
-    Returns exact literal subspans (where text[s:e] matches decoded slices byte-for-byte)
-    and the ending raw offset, skipping backslash escapes and HTML entities without emitting
-    misaligned spans.
+    Returns contiguous (decoded_chunk, raw_start, raw_end, atomic) runs covering every
+    character of decoded, plus the ending raw offset. HTML entities and backslash escapes
+    are emitted as atomic runs so callers can never split them or skip past them.
     """
     r = raw_start
     d = 0
     d_len = len(decoded)
-    subs: list[tuple[int, int]] = []
-    lit_start: int | None = None
+    runs: list[tuple[str, int, int, bool]] = []
+    lit_r: int | None = None
+    lit_d: int | None = None
 
-    def flush_lit(end_pos: int) -> None:
-        nonlocal lit_start
-        if lit_start is not None and end_pos > lit_start:
-            subs.append((lit_start, end_pos))
-        lit_start = None
+    def flush_lit(end_r: int, end_d: int) -> None:
+        nonlocal lit_r, lit_d
+        if lit_r is not None and lit_d is not None and end_r > lit_r:
+            runs.append((decoded[lit_d:end_d], lit_r, end_r, False))
+        lit_r = None
+        lit_d = None
 
     while d < d_len:
         if r >= limit:
@@ -398,65 +405,176 @@ def _match_raw_text_from(
         if text[r] == "&":
             em = _HTML_ENTITY_RE.match(text, r, limit)
             if em is not None:
-                unescaped = html.unescape(em.group(0))
-                if unescaped and decoded.startswith(unescaped, d):
-                    flush_lit(r)
+                raw_ent = em.group(0)
+                unescaped = html.unescape(raw_ent)
+                if unescaped and unescaped != raw_ent and decoded.startswith(unescaped, d):
+                    flush_lit(r, d)
+                    runs.append((unescaped, r, em.end(), True))
                     r = em.end()
                     d += len(unescaped)
                     continue
         if text[r] == decoded[d]:
-            if lit_start is None:
-                lit_start = r
+            if lit_r is None:
+                lit_r = r
+                lit_d = d
             r += 1
             d += 1
             continue
         if text[r] == "\\" and r + 1 < limit and text[r + 1] in _ASCII_PUNCT and text[r + 1] == decoded[d]:
-            flush_lit(r)
+            flush_lit(r, d)
+            runs.append((decoded[d], r, r + 2, True))
             r += 2
             d += 1
             continue
         return None
-    flush_lit(r)
-    return subs, r
+    flush_lit(r, d)
+    return runs, r
 
 
-def _match_raw_text_segments(text: str, decoded: str, pos: int, limit: int) -> tuple[list[tuple[int, int]], int] | None:
+def raw_slice_matches_decoded(raw_slice: str, decoded: str) -> bool:
+    """Return True only when raw_slice decodes completely and strictly to decoded."""
+    if not raw_slice or not decoded:
+        return False
+    matched = _match_raw_text_from(raw_slice, decoded, 0, len(raw_slice))
+    return matched is not None and matched[1] == len(raw_slice)
+
+
+def _match_raw_text_segments(
+    text: str, decoded: str, pos: int, limit: int
+) -> tuple[list[tuple[str, int, int, bool]], int] | None:
     if not decoded:
         return [], pos
-    idx = text.find(decoded, pos, limit)
-    if idx >= 0:
-        return [(idx, idx + len(decoded))], idx + len(decoded)
+    if "&" not in text[pos:limit] and "\\" not in text[pos:limit]:
+        idx = text.find(decoded, pos, limit)
+        if idx >= 0:
+            return [(decoded, idx, idx + len(decoded), False)], idx + len(decoded)
+        return None
     first = decoded[0]
     candidate = pos
     while candidate < limit:
         ch = text[candidate]
-        if ch == first or (ch == "\\" and candidate + 1 < limit and text[candidate + 1] == first) or ch == "&":
+        if ch == first or ch == "&" or (ch == "\\" and candidate + 1 < limit and text[candidate + 1] in _ASCII_PUNCT):
             res = _match_raw_text_from(text, decoded, candidate, limit)
             if res is not None:
                 return res
+        if ch == "&":
+            em = _HTML_ENTITY_RE.match(text, candidate, limit)
+            if em is not None and html.unescape(em.group(0)) != em.group(0):
+                candidate = em.end()
+                continue
+        if ch == "\\" and candidate + 1 < limit and text[candidate + 1] in _ASCII_PUNCT:
+            candidate += 2
+            continue
         candidate += 1
     return None
 
 
-def _clip_subspans(subs: list[tuple[int, int]], min_start: int) -> list[tuple[int, int]]:
-    out: list[tuple[int, int]] = []
-    for s, e in subs:
-        if e <= min_start:
+def _clip_runs_decoded_prefix(
+    runs: list[tuple[str, int, int, bool]], prefix_len: int
+) -> list[tuple[str, int, int, bool]] | None:
+    """Drop exactly prefix_len decoded characters from the front of runs.
+
+    Returns None if the boundary lands strictly inside an atomic entity or escape run.
+    """
+    rem = prefix_len
+    out: list[tuple[str, int, int, bool]] = []
+    for dec, rs, re_, atomic in runs:
+        if rem <= 0:
+            out.append((dec, rs, re_, atomic))
             continue
-        out.append((min_start if s < min_start else s, e))
-    return out
+        d_len = len(dec)
+        if rem >= d_len:
+            rem -= d_len
+            continue
+        if atomic:
+            return None
+        out.append((dec[rem:], rs + rem, re_, False))
+        rem = 0
+    return out if rem == 0 else None
+
+
+def _runs_from_code_eol(markdown: str, start: int, end: int, expected: str) -> list[tuple[str, int, int, bool]] | None:
+    """Map raw code text with CRLF line endings onto LF decoded runs."""
+    raw = markdown[start:end]
+    if raw == expected:
+        return [(expected, start, end, False)] if expected else []
+    if raw.replace("\r\n", "\n") != expected:
+        return None
+    runs: list[tuple[str, int, int, bool]] = []
+    pos = start
+    lit_start = start
+    while pos < end:
+        if markdown[pos] == "\r" and pos + 1 < end and markdown[pos + 1] == "\n":
+            if pos > lit_start:
+                runs.append((markdown[lit_start:pos], lit_start, pos, False))
+            runs.append(("\n", pos, pos + 2, True))
+            pos += 2
+            lit_start = pos
+            continue
+        pos += 1
+    if end > lit_start:
+        runs.append((markdown[lit_start:end], lit_start, end, False))
+    return runs
+
+
+def _runs_from_code_inline(
+    markdown: str, inner_s: int, inner_e: int, expected: str
+) -> list[tuple[str, int, int, bool]] | None:
+    raw_inner = markdown[inner_s:inner_e]
+    if raw_inner == expected:
+        return [(expected, inner_s, inner_e, False)] if expected else []
+    runs: list[tuple[str, int, int, bool]] = []
+    pos = inner_s
+    lit_start = inner_s
+    decoded_parts: list[str] = []
+    while pos < inner_e:
+        ch = markdown[pos]
+        if ch in "\r\n":
+            if pos > lit_start:
+                chunk = markdown[lit_start:pos]
+                runs.append((chunk, lit_start, pos, False))
+                decoded_parts.append(chunk)
+            eol_end = pos + 2 if ch == "\r" and pos + 1 < inner_e and markdown[pos + 1] == "\n" else pos + 1
+            runs.append((" ", pos, eol_end, True))
+            decoded_parts.append(" ")
+            pos = eol_end
+            lit_start = pos
+            continue
+        pos += 1
+    if inner_e > lit_start:
+        chunk = markdown[lit_start:inner_e]
+        runs.append((chunk, lit_start, inner_e, False))
+        decoded_parts.append(chunk)
+    joined = "".join(decoded_parts)
+    if joined == expected:
+        return runs
+    if len(joined) >= 2 and joined[0] == " " and joined[-1] == " " and joined[1:-1] == expected:
+        clipped = _clip_runs_decoded_prefix(runs, 1)
+        if clipped is None or not clipped:
+            return None
+        last_dec, last_rs, last_re, last_atomic = clipped[-1]
+        if last_atomic:
+            if len(last_dec) != 1:
+                return None
+            clipped.pop()
+        elif len(last_dec) == 1:
+            clipped.pop()
+        else:
+            clipped[-1] = (last_dec[:-1], last_rs, last_re - 1, False)
+        return clipped
+    return None
 
 
 def _empty_block(start: int, end: int) -> dict:
-    return {"spans": [], "image_spans": [], "start": start, "end": end, "unprovable": False}
+    return {"runs": [], "image_spans": [], "start": start, "end": end, "unprovable": False}
 
 
 def body_block_spans(markdown: str) -> tuple[list[dict], list[tuple[int, int, str]], list[tuple[int, int]]]:
-    """Map Markdown tokens to block-scoped exact body character spans.
+    """Map Markdown tokens to block-scoped decoded-to-raw character runs.
 
     Excludes frontmatter, fence info strings, image alt/src/title (only validating real CommonMark
     images via inline destination or parsed reference definitions), link destinations/titles,
-    task-list checkboxes, HTML inline tags, and unprovable decoded entities/escapes.
+    task-list checkboxes, and HTML inline tags. HTML entities and escapes remain atomic runs.
     """
     fm, body_md = extract_frontmatter(markdown)
     body_offset = int(fm["end_offset"]) if fm is not None else 0
@@ -469,14 +587,15 @@ def body_block_spans(markdown: str) -> tuple[list[dict], list[tuple[int, int, st
     image_spans: list[tuple[int, int]] = []
     scan_cursor = body_offset
 
-    def emit(blk: dict, start: int, end: int, kind: str) -> None:
-        if start >= end:
+    def emit(blk: dict, kind: str, decoded: str, start: int, end: int, atomic: bool = False) -> None:
+        if start >= end or not decoded:
             return
-        blk_spans = blk["spans"]
-        if blk_spans and blk_spans[-1][1] == start and blk_spans[-1][2] == kind:
-            blk_spans[-1] = (blk_spans[-1][0], end, kind)
+        blk_runs = blk["runs"]
+        if blk_runs and blk_runs[-1][0] == kind and blk_runs[-1][3] == start and not blk_runs[-1][4] and not atomic:
+            prev_kind, prev_dec, prev_rs, _prev_re, _prev_at = blk_runs[-1]
+            blk_runs[-1] = (prev_kind, prev_dec + decoded, prev_rs, end, False)
         else:
-            blk_spans.append((start, end, kind))
+            blk_runs.append((kind, decoded, start, end, atomic))
         if flat_spans and flat_spans[-1][1] == start and flat_spans[-1][2] == kind:
             flat_spans[-1] = (flat_spans[-1][0], end, kind)
         else:
@@ -533,8 +652,19 @@ def body_block_spans(markdown: str) -> tuple[list[dict], list[tuple[int, int, st
                 if re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", last_line):
                     inner_end = last_line_start
             blk = _empty_block(inner_start, max(inner_start, inner_end))
-            if inner_start < inner_end:
-                emit(blk, inner_start, inner_end, "code_block")
+            expected = token.content.removesuffix("\n")
+            trimmed_end = inner_end
+            if trimmed_end > inner_start and markdown[trimmed_end - 1] == "\n":
+                trimmed_end -= 1
+                if trimmed_end > inner_start and markdown[trimmed_end - 1] == "\r":
+                    trimmed_end -= 1
+            if expected:
+                code_runs = _runs_from_code_eol(markdown, inner_start, max(inner_start, trimmed_end), expected)
+                if code_runs is None:
+                    blk["unprovable"] = True
+                else:
+                    for dec, rs, re_, atomic in code_runs:
+                        emit(blk, "code_block", dec, rs, re_, atomic)
             blocks.append(blk)
             scan_cursor = max(scan_cursor, f_end, f_start)
             continue
@@ -545,7 +675,28 @@ def body_block_spans(markdown: str) -> tuple[list[dict], list[tuple[int, int, st
             cb_end = starts[min(m1, max_idx)]
             s_pos = max(scan_cursor, cb_start)
             blk = _empty_block(s_pos, max(s_pos, cb_end))
-            emit(blk, s_pos, cb_end, "code_block")
+            expected = token.content.removesuffix("\n")
+            trimmed_end = cb_end
+            if trimmed_end > s_pos and markdown[trimmed_end - 1] == "\n":
+                trimmed_end -= 1
+                if trimmed_end > s_pos and markdown[trimmed_end - 1] == "\r":
+                    trimmed_end -= 1
+            if expected:
+                code_runs = _runs_from_code_eol(markdown, s_pos, max(s_pos, trimmed_end), expected)
+                if code_runs is None:
+                    raw_code = markdown[s_pos : max(s_pos, trimmed_end)]
+                    if (
+                        "\n" not in raw_code
+                        and "\r" not in raw_code
+                        and raw_code.endswith(expected)
+                        and set(raw_code[: len(raw_code) - len(expected)]) <= {" ", "\t"}
+                    ):
+                        emit(blk, "code_block", expected, trimmed_end - len(expected), trimmed_end, False)
+                    else:
+                        blk["unprovable"] = True
+                else:
+                    for dec, rs, re_, atomic in code_runs:
+                        emit(blk, "code_block", dec, rs, re_, atomic)
             blocks.append(blk)
             scan_cursor = max(scan_cursor, cb_end)
             continue
@@ -599,7 +750,12 @@ def body_block_spans(markdown: str) -> tuple[list[dict], list[tuple[int, int, st
                         blk["unprovable"] = True
                         break
                     inner_s, inner_e, after_e = found_code
-                    emit(blk, inner_s, inner_e, "code_inline")
+                    code_runs = _runs_from_code_inline(markdown, inner_s, inner_e, child.content)
+                    if code_runs is None:
+                        blk["unprovable"] = True
+                        break
+                    for dec, rs, re_, atomic in code_runs:
+                        emit(blk, "code_inline", dec, rs, re_, atomic)
                     p = after_e
                     continue
                 if ctype == "html_inline":
@@ -620,7 +776,10 @@ def body_block_spans(markdown: str) -> tuple[list[dict], list[tuple[int, int, st
                     nl = markdown.find("\n", p, limit)
                     if nl >= 0:
                         if ctype == "softbreak":
-                            emit(blk, nl, nl + 1, "text")
+                            if nl > p and markdown[nl - 1] == "\r":
+                                emit(blk, "text", "\n", nl - 1, nl + 1, True)
+                            else:
+                                emit(blk, "text", "\n", nl, nl + 1, False)
                         p = nl + 1
                     continue
                 if ctype == "text" and child.content:
@@ -630,17 +789,17 @@ def body_block_spans(markdown: str) -> tuple[list[dict], list[tuple[int, int, st
                     if matched is None:
                         blk["unprovable"] = True
                         break
-                    subs, end_pos = matched
+                    runs, end_pos = matched
                     if check_task:
                         task_m = _TASK_MARKER_RE.match(child.content)
                         if task_m is not None:
-                            prefix_match = _match_raw_text_segments(markdown, task_m.group(0), p, end_pos)
-                            if prefix_match is None:
+                            clipped = _clip_runs_decoded_prefix(runs, task_m.end())
+                            if clipped is None:
                                 blk["unprovable"] = True
                                 break
-                            subs = _clip_subspans(subs, prefix_match[1])
-                    for sub_s, sub_e in subs:
-                        emit(blk, sub_s, sub_e, "text")
+                            runs = clipped
+                    for dec, rs, re_, atomic in runs:
+                        emit(blk, "text", dec, rs, re_, atomic)
                     p = end_pos
                     continue
                 is_first_child = False
@@ -673,33 +832,178 @@ def count_tree_textblocks(tree: dict | None) -> int:
     return total
 
 
-def locate_in_spans(
-    markdown: str,
-    text: str,
-    spans: list[tuple[int, int, str]],
-    cursor: int,
-    allowed_kinds: frozenset[str],
-    state: list[int] | None = None,
-) -> tuple[int, int] | None:
-    """Locate text strictly inside an allowed body span at or after cursor."""
-    if not text:
+def block_has_body_nodes(node: dict) -> bool:
+    """Return True if a textblock carries body content represented in block runs/images."""
+    ntype = node.get("type")
+    if ntype == "codeBlock":
+        return any(isinstance(c.get("text"), str) and c["text"] for c in node.get("content", []))
+    for child in node.get("content", []):
+        ctype = child.get("type")
+        if ctype == "image":
+            return True
+        if ctype == "text":
+            t = child.get("text", "")
+            if isinstance(t, str) and t:
+                if any(m.get("type") == "code" for m in child.get("marks", [])) or not is_html_tag_leaf(t):
+                    return True
+    return False
+
+
+def _count_tree_body_textblocks(tree: dict | None) -> int:
+    if not tree:
+        return 0
+    total = 0
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        if node.get("type") in {"paragraph", "heading", "codeBlock"}:
+            if block_has_body_nodes(node):
+                total += 1
+            continue
+        children = node.get("content")
+        if children:
+            stack.extend(reversed(children))
+    return total
+
+
+def resolve_tree_blocks(tree: dict | None, all_blocks: list[dict]) -> tuple[list[dict], bool] | None:
+    """Pair editor textblocks with parsed markdown blocks, failing closed on divergence."""
+    if not tree:
         return None
-    idx = state[0] if state is not None else 0
-    n = len(spans)
-    while idx < n and spans[idx][1] <= cursor:
-        idx += 1
-    if state is not None:
-        state[0] = idx
-    while idx < n:
-        s_start, s_end, kind = spans[idx]
-        if kind in allowed_kinds:
-            search_from = cursor if cursor > s_start else s_start
-            if s_end - search_from >= len(text):
-                found = markdown.find(text, search_from, s_end)
-                if found >= 0:
-                    return found, found + len(text)
-        idx += 1
+    if count_tree_textblocks(tree) == len(all_blocks):
+        return all_blocks, False
+    content_blocks = [b for b in all_blocks if b["runs"] or b["image_spans"] or b["unprovable"]]
+    if _count_tree_body_textblocks(tree) == len(content_blocks):
+        return content_blocks, True
     return None
+
+
+def _sync_state_to_raw(runs: list[tuple[str, str, int, int, bool]], state: list[int], raw_cursor: int) -> None:
+    idx, off = state
+    n = len(runs)
+    while idx < n:
+        _kind, dec, rs, re_, atomic = runs[idx]
+        if re_ <= raw_cursor:
+            idx += 1
+            off = 0
+            continue
+        if not atomic and rs < raw_cursor < re_:
+            next_off = raw_cursor - rs
+            if next_off > off and next_off < len(dec):
+                off = next_off
+        break
+    state[0] = idx
+    state[1] = off
+
+
+def skip_pending_softbreak(runs: list[tuple[str, str, int, int, bool]], state: list[int]) -> None:
+    """Advance past a markdown softbreak run when the editor stores a hardBreak node."""
+    idx, off = state
+    if idx < len(runs) and off == 0 and runs[idx][0] == "text" and runs[idx][1] == "\n":
+        state[0] = idx + 1
+
+
+def _match_runs_at(
+    runs: list[tuple[str, str, int, int, bool]],
+    start_idx: int,
+    start_off: int,
+    text: str,
+    allowed_kinds: frozenset[str],
+) -> tuple[bool, int | None, int | None, list[tuple[int, int, int, int, bool]], int, int]:
+    """Match decoded text strictly starting at (start_idx, start_off) in runs.
+
+    Returns (decoded_matched, raw_start, raw_end, pieces, end_idx, end_off), where each piece is
+    (dec_s, dec_e, raw_s, raw_e, atomic). Marks provable=False when a match cuts inside an atomic
+    entity/escape run or crosses a raw syntax gap.
+    """
+    t_len = len(text)
+    if t_len == 0:
+        return True, None, None, [], start_idx, start_off
+    idx, off = start_idx, start_off
+    d_pos = 0
+    n = len(runs)
+    raw_start: int | None = None
+    prev_raw_end: int | None = None
+    provable = True
+    pieces: list[tuple[int, int, int, int, bool]] = []
+
+    while d_pos < t_len:
+        if idx >= n:
+            return False, None, None, [], start_idx, start_off
+        kind, dec, rs, re_, atomic = runs[idx]
+        if kind not in allowed_kinds:
+            return False, None, None, [], start_idx, start_off
+        avail = len(dec) - off
+        take = t_len - d_pos if t_len - d_pos < avail else avail
+        if dec[off : off + take] != text[d_pos : d_pos + take]:
+            return False, None, None, [], start_idx, start_off
+        if atomic:
+            if off > 0 or off + take < len(dec):
+                provable = False
+            seg_rs, seg_re = rs, re_
+        else:
+            seg_rs, seg_re = rs + off, rs + off + take
+        if raw_start is None:
+            raw_start = seg_rs
+        elif prev_raw_end is not None and seg_rs != prev_raw_end:
+            provable = False
+        prev_raw_end = seg_re
+        if provable:
+            pieces.append((d_pos, d_pos + take, seg_rs, seg_re, atomic))
+        d_pos += take
+        if off + take == len(dec):
+            idx += 1
+            off = 0
+        else:
+            off += take
+
+    if not provable or raw_start is None or prev_raw_end is None:
+        return True, None, None, [], idx, off
+    return True, raw_start, prev_raw_end, pieces, idx, off
+
+
+def should_skip_html_tag_leaf(
+    text: str,
+    runs: list[tuple[str, str, int, int, bool]],
+    state: list[int],
+    allowed: frozenset[str],
+) -> bool:
+    """Skip literal HTML inline tag leaves absent from body runs, preserving escaped &lt;tag&gt;."""
+    if allowed != _INLINE_TEXT_ALLOWED or not is_html_tag_leaf(text):
+        return False
+    idx, off = state
+    if idx < len(runs) and runs[idx][0] == "text":
+        dec = runs[idx][1]
+        if off < len(dec) and dec[off] == "<":
+            return not _match_runs_at(runs, idx, off, text, allowed)[0]
+    return True
+
+
+def locate_in_runs(
+    runs: list[tuple[str, str, int, int, bool]],
+    text: str,
+    raw_cursor: int,
+    allowed_kinds: frozenset[str],
+    state: list[int],
+) -> tuple[bool, tuple[int, int, list[tuple[int, int, int, int, bool]]] | None]:
+    """Match a leaf strictly at the current decoded run cursor (never skipping ahead).
+
+    Returns (decoded_matched, provable_info). When decoded_matched is False, the caller must
+    treat the block as diverged/unprovable rather than scanning forward to a later occurrence.
+    """
+    if not text:
+        return True, None
+    _sync_state_to_raw(runs, state, raw_cursor)
+    decoded_matched, raw_start, raw_end, pieces, end_idx, end_off = _match_runs_at(
+        runs, state[0], state[1], text, allowed_kinds
+    )
+    if not decoded_matched:
+        return False, None
+    state[0] = end_idx
+    state[1] = end_off
+    if raw_start is None or raw_end is None:
+        return True, None
+    return True, (raw_start, raw_end, pieces)
 
 
 def parse(markdown: str, preserved: list[dict]) -> dict:
@@ -818,11 +1122,14 @@ def parse(markdown: str, preserved: list[dict]) -> dict:
             node["content"] = children
 
     tasks(root)
-    blocks, flat_spans, image_spans = body_block_spans(markdown)
-    use_blocks = count_tree_textblocks(root) == len(blocks)
+    all_blocks, _flat_spans, _image_spans = body_block_spans(markdown)
+    resolved = resolve_tree_blocks(root, all_blocks)
+    if resolved is None:
+        if not root["content"]:
+            root["content"] = [{"type": "paragraph", "content": []}]
+        return root
+    blocks, filter_body = resolved
     block_idx = 0
-    span_state = [0]
-    img_idx = 0
     cursor = body_offset
     unique = {(m["start"], m["end"], m["mark"]["type"], m["mark"].get("attrs", {}).get("color")): m for m in preserved}
     intervals = sorted(unique.values(), key=lambda m: (m["start"], m["end"]))
@@ -834,34 +1141,46 @@ def parse(markdown: str, preserved: list[dict]) -> dict:
         cur_block: dict | None = None,
         cur_state: list[int] | None = None,
         cur_img_box: list[int] | None = None,
+        cur_failed: list[bool] | None = None,
     ):
-        nonlocal cursor, interval_index, active, img_idx, block_idx
+        nonlocal cursor, interval_index, active, block_idx
         ntype = node.get("type")
         if ntype == "frontmatter":
             return
         if ntype in {"paragraph", "heading", "codeBlock"}:
-            if use_blocks and block_idx < len(blocks):
+            if (not filter_body or block_has_body_nodes(node)) and block_idx < len(blocks):
                 cur_block = blocks[block_idx]
-                cur_state = [0]
+                cur_state = [0, 0]
                 cur_img_box = [0]
+                cur_failed = [False]
                 cursor = max(cursor, cur_block["start"])
-            block_idx += 1
+                block_idx += 1
+            else:
+                cur_block = None
+                cur_state = None
+                cur_img_box = None
+                cur_failed = None
         next_code_block = in_code_block or ntype == "codeBlock"
         children = []
         for child in node.get("content", []):
-            if child.get("type") == "image":
-                if cur_block is not None and cur_img_box is not None:
+            ctype = child.get("type")
+            if ctype == "image":
+                if cur_block is not None and cur_img_box is not None and cur_failed is not None:
                     blk_imgs = cur_block["image_spans"]
                     if not cur_block["unprovable"] and cur_img_box[0] < len(blk_imgs):
                         cursor = max(cursor, blk_imgs[cur_img_box[0]][1])
                         cur_img_box[0] += 1
-                elif img_idx < len(image_spans):
-                    cursor = max(cursor, image_spans[img_idx][1])
-                    img_idx += 1
+                    else:
+                        cur_failed[0] = True
                 children.append(child)
                 continue
-            if child.get("type") != "text":
-                restore(child, next_code_block, cur_block, cur_state, cur_img_box)
+            if ctype == "hardBreak":
+                if cur_block is not None and cur_state is not None and not cur_block["unprovable"]:
+                    skip_pending_softbreak(cur_block["runs"], cur_state)
+                children.append(child)
+                continue
+            if ctype != "text":
+                restore(child, next_code_block, cur_block, cur_state, cur_img_box, cur_failed)
                 children.append(child)
                 continue
             if id(child) in html_leaf_ids:
@@ -869,24 +1188,26 @@ def parse(markdown: str, preserved: list[dict]) -> dict:
                 continue
             text = child["text"]
             has_code_mark = any(m.get("type") == "code" for m in child.get("marks", []))
-            if not next_code_block and not has_code_mark and is_html_tag_leaf(text):
-                children.append(child)
-                continue
-            if cur_block is not None and cur_block["unprovable"]:
+            if cur_block is None or cur_state is None or cur_failed is None or cur_block["unprovable"] or cur_failed[0]:
                 children.append(child)
                 continue
             allowed = (
-                frozenset({"code_block"})
+                _CODE_BLOCK_ALLOWED
                 if next_code_block
-                else (frozenset({"code_inline"}) if has_code_mark else frozenset({"text"}))
+                else (_CODE_INLINE_ALLOWED if has_code_mark else _INLINE_TEXT_ALLOWED)
             )
-            search_spans = cur_block["spans"] if cur_block is not None else flat_spans
-            search_state = cur_state if cur_state is not None else span_state
-            loc = locate_in_spans(markdown, text, search_spans, cursor, allowed, search_state)
-            if loc is None:
+            if should_skip_html_tag_leaf(text, cur_block["runs"], cur_state, allowed):
                 children.append(child)
                 continue
-            start, end = loc
+            matched, provable = locate_in_runs(cur_block["runs"], text, cursor, allowed, cur_state)
+            if not matched:
+                cur_failed[0] = True
+                children.append(child)
+                continue
+            if provable is None:
+                children.append(child)
+                continue
+            start, end, pieces = provable
             cursor = end
             active = [m for m in active if m["end"] > start]
             while interval_index < len(intervals) and intervals[interval_index]["start"] < end:
@@ -894,17 +1215,32 @@ def parse(markdown: str, preserved: list[dict]) -> dict:
                 if candidate["end"] > start:
                     active.append(candidate)
                 interval_index += 1
-            events, definitions = {start: [], end: []}, {}
+            t_len = len(text)
+            events: dict[int, list[tuple[tuple[str, str | None], int]]] = {0: [], t_len: []}
+            definitions: dict[tuple[str, str | None], dict] = {}
             for mark in active:
+                ms, me = mark["start"], mark["end"]
                 key = (mark["mark"]["type"], mark["mark"].get("attrs", {}).get("color"))
-                definitions[key] = mark["mark"]
-                events.setdefault(max(start, mark["start"]), []).append((key, 1))
-                events.setdefault(min(end, mark["end"]), []).append((key, -1))
+                for dec_s, dec_e, raw_s, raw_e, atomic in pieces:
+                    if atomic:
+                        if ms <= raw_s and me >= raw_e:
+                            definitions[key] = mark["mark"]
+                            events.setdefault(dec_s, []).append((key, 1))
+                            events.setdefault(dec_e, []).append((key, -1))
+                    else:
+                        ol = raw_s if raw_s > ms else ms
+                        or_ = raw_e if raw_e < me else me
+                        if ol < or_:
+                            dl = dec_s + (ol - raw_s)
+                            dr = dec_s + (or_ - raw_s)
+                            definitions[key] = mark["mark"]
+                            events.setdefault(dl, []).append((key, 1))
+                            events.setdefault(dr, []).append((key, -1))
             boundaries, counts = sorted(events), {}
             for left, right in zip(boundaries, boundaries[1:], strict=False):
                 for key, delta in events[left]:
                     counts[key] = counts.get(key, 0) + delta
-                part = {"type": "text", "text": text[left - start : right - start]}
+                part = {"type": "text", "text": text[left:right]}
                 marks = copy.deepcopy(child.get("marks", []))
                 for key, count in counts.items():
                     if count > 0 and definitions[key] not in marks:

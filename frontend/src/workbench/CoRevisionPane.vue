@@ -198,6 +198,7 @@ function unskipHunk(annId:string,hunkId:string){
  if(skippedHunks.value[annId])delete skippedHunks.value[annId]![hunkId]
 }
 function acceptSingleHunk(ann:Annotation,hunk:DiffHunk){
+ if(locked.value||!ann.anchor_valid||hasUnmappedSelection(ann))return
  const plan=planFor(ann)
  const {partialText,remainingProposalText}=buildPartialAccept(
   ann.quote_text,
@@ -208,6 +209,7 @@ function acceptSingleHunk(ann:Annotation,hunk:DiffHunk){
  emit('partialAccept',ann,partialText,remainingProposalText,'已采纳此段改动')
 }
 function skipHunk(ann:Annotation,hunk:DiffHunk){
+ if(locked.value||hasUnmappedSelection(ann))return
  if(!skippedHunks.value[ann.id])skippedHunks.value[ann.id]={}
  skippedHunks.value[ann.id]![hunk.id]=true
  if(activeHunksFor(ann).length===0){
@@ -216,6 +218,7 @@ function skipHunk(ann:Annotation,hunk:DiffHunk){
  }
 }
 function applyCheckedHunks(ann:Annotation){
+ if(locked.value||!ann.anchor_valid||hasUnmappedSelection(ann))return
  const plan=planFor(ann)
  const selectedIds=selectedActiveHunksFor(ann).map(x=>x.id)
  if(!selectedIds.length)return
@@ -228,7 +231,7 @@ function applyCheckedHunks(ann:Annotation){
  emit('partialAccept',ann,partialText,remainingProposalText,`已应用所选 ${selectedIds.length} 处改动`)
 }
 function acceptRemainingHunks(ann:Annotation){
- if(hasUnmappedSelection(ann))return
+ if(locked.value||!ann.anchor_valid||hasUnmappedSelection(ann))return
  const plan=planFor(ann)
  if(skippedCountFor(ann)>0){
   const activeIds=new Set(activeHunksFor(ann).map(x=>x.id))
@@ -383,7 +386,7 @@ defineExpose({scroll})
             <template v-else>
              <div class="co-hunk-head">
               <label v-if="planFor(annotation).hunks.length>=2" class="co-hunk-check">
-               <input type="checkbox" data-hunk-select :checked="isSelected(annotation.id,seg.id)" :disabled="locked||!annotation.anchor_valid" :aria-label="'选中第 '+seg.paragraph+' 段改动'" @change="toggleHunkSelect(annotation.id,seg.id,($event.target as HTMLInputElement).checked)">
+               <input type="checkbox" data-hunk-select :checked="isSelected(annotation.id,seg.id)" :disabled="locked||!annotation.anchor_valid||hasUnmappedSelection(annotation)" :aria-label="'选中第 '+seg.paragraph+' 段改动'" @change="toggleHunkSelect(annotation.id,seg.id,($event.target as HTMLInputElement).checked)">
               </label>
               <button type="button" class="co-text-button co-hunk-locate" data-hunk-locate :disabled="!annotation.anchor_valid" @click="emit('locateRange',seg.cpStart,seg.cpEnd)">
                <SourceIcon name="docs-locate"/><span>第 {{seg.paragraph}} 段</span>
@@ -392,10 +395,10 @@ defineExpose({scroll})
              </div>
              <CoDiff :collapse="false" :before="seg.before" :after="seg.after"/>
              <div v-if="planFor(annotation).hunks.length>=2||annotation.version>1" class="co-actions co-hunk-actions">
-              <button type="button" class="co-button co-hunk-action-btn" data-hunk-accept :disabled="locked||!annotation.anchor_valid" @click="acceptSingleHunk(annotation,seg)">
+              <button type="button" class="co-button co-hunk-action-btn" data-hunk-accept :disabled="locked||!annotation.anchor_valid||hasUnmappedSelection(annotation)" @click="acceptSingleHunk(annotation,seg)">
                <SourceIcon name="docs-accept"/>采纳此段
               </button>
-              <button type="button" class="co-text-button co-hunk-action-btn" data-hunk-skip :disabled="locked" @click="skipHunk(annotation,seg)">
+              <button type="button" class="co-text-button co-hunk-action-btn" data-hunk-skip :disabled="locked||hasUnmappedSelection(annotation)" @click="skipHunk(annotation,seg)">
                跳过
               </button>
              </div>

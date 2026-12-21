@@ -1518,12 +1518,25 @@ def store_proposals(
                     )
                 mark = marks[prop.mark_index - 1]
                 start, end, quote = mark["start"], mark["end"], mark["text"]
-                if start is None or end is None or not quote or content[start:end] != quote:
+                raw_slice = (
+                    content[start:end]
+                    if start is not None and end is not None and 0 <= start < end <= len(content)
+                    else ""
+                )
+                if (
+                    start is None
+                    or end is None
+                    or not quote
+                    or not raw_slice
+                    or (raw_slice != quote and not markdown_json.raw_slice_matches_decoded(raw_slice, quote))
+                ):
                     raise ApiError(409, "anchor_changed", "标记位置已变动，请重新读取文档")
                 type_ordinal = sum(1 for m in marks[: prop.mark_index] if m["type"] == mark["type"])
                 label = MARK_LABELS.get(mark["type"], mark["type"])
                 instruction = f"[针对{label}第 {type_ordinal} 处]"
-                ann_id = _insert_local_proposal_annotation(db, doc_id, content, start, end, quote, instruction, clock)
+                ann_id = _insert_local_proposal_annotation(
+                    db, doc_id, content, start, end, raw_slice, instruction, clock
+                )
             elif prop.quote_text is not None:
                 quote = prop.quote_text
                 if not quote:

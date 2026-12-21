@@ -788,3 +788,160 @@ def test_rereview_p2_item27_sse_full_doc_returns_exact_inserted_id(make_client) 
             assert prop_evt["annotation_id"] == "ann_a"
             assert prop_evt["annotation"]["id"] == "ann_a"
             assert prop_evt["annotation"]["proposal_text"] == "Y"
+
+
+def test_final_p1_item08_html_entities_atomic_mapping_and_no_split(make_client) -> None:
+    client = make_client(cowrite_auth_mode="password")
+    headers = setup_and_login(client)
+    red = [{"type": "highlight", "attrs": {"color": "#ffe0db"}}]
+    yellow = [{"type": "highlight", "attrs": {"color": "#ffef9f"}}]
+
+    # (a) "- [x] &#120; x": marking ONLY the first visible 'x' MUST map to &#120; [6, 12), NOT [13, 14)
+    md_task_ent = "- [x] &#120; x"
+    tree_first = markdown_json.parse(md_task_ent, [])
+    para_first = tree_first["content"][0]["content"][0]["content"][0]
+    para_first["content"] = [{"type": "text", "text": "x", "marks": red}, {"type": "text", "text": " x"}]
+    marks_first = document.semantic_marks(tree_first, md_task_ent)
+    assert len(marks_first) == 1
+    assert (marks_first[0]["start"], marks_first[0]["end"]) == (6, 12)
+    assert (marks_first[0]["start"], marks_first[0]["end"]) != (13, 14)
+    assert md_task_ent[6:12] == "&#120;"
+
+    exp_first = document.export_markdown(md_task_ent, tree_first, keep=True)
+    assert "&#120;</span> x" in exp_first and exp_first.startswith("- [x] <span ")
+
+    doc_a = client.post("/api/docs", json={"title": "task_entity", "content_md": md_task_ent}, headers=headers).json()
+    saved_a = client.patch(
+        f"/api/docs/{doc_a['id']}",
+        json={
+            "revision": doc_a["revision"],
+            "content_revision": doc_a["content_revision"],
+            "content_md": md_task_ent,
+            "doc_json": tree_first,
+        },
+        headers=headers,
+    ).json()
+    prop_a = client.post(
+        f"/api/docs/{doc_a['id']}/proposals",
+        json={
+            "revision": saved_a["revision"],
+            "content_revision": saved_a["content_revision"],
+            "model": "bot",
+            "proposals": [{"mark_index": 1, "text": "changed", "note": "replace entity"}],
+        },
+        headers=headers,
+    ).json()
+    ann_a = prop_a["annotations"][0]
+    assert (ann_a["start"], ann_a["end"]) == (6, 12)
+    accepted_a = client.patch(
+        f"/api/docs/{doc_a['id']}/annotations/{ann_a['id']}",
+        json={
+            "revision": prop_a["revision"],
+            "content_revision": prop_a["content_revision"],
+            "action": "accept",
+            "expected_version": ann_a["version"],
+        },
+        headers=headers,
+    ).json()
+    assert accepted_a["content_md"] == "- [x] changed x"
+    assert accepted_a["content_md"] != "- [x] &#120; changed"
+
+    # Marking ONLY the second visible 'x' maps cleanly to [13, 14)
+    tree_second = markdown_json.parse(md_task_ent, [])
+    para_second = tree_second["content"][0]["content"][0]["content"][0]
+    para_second["content"] = [{"type": "text", "text": "x "}, {"type": "text", "text": "x", "marks": red}]
+    marks_second = document.semantic_marks(tree_second, md_task_ent)
+    assert len(marks_second) == 1
+    assert (marks_second[0]["start"], marks_second[0]["end"]) == (13, 14)
+
+    # Replacing second 'x' preserves atomic red mark on &#120; without slicing
+    tree_both = markdown_json.parse(md_task_ent, [])
+    para_both = tree_both["content"][0]["content"][0]["content"][0]
+    para_both["content"] = [
+        {"type": "text", "text": "x", "marks": red},
+        {"type": "text", "text": " "},
+        {"type": "text", "text": "x", "marks": yellow},
+    ]
+    replaced_both = document.replace_json(tree_both, md_task_ent, 13, 14, "y")
+    assert replaced_both is not None
+    kept_leaves = replaced_both["content"][0]["content"][0]["content"][0]["content"]
+    assert kept_leaves[0]["text"] == "x"
+    assert kept_leaves[0].get("marks") == red
+
+    # (b) "&amp;" marking '&' MUST map to full [0, 5), NEVER split into [0, 1) -> "changedamp;"
+    md_amp = "&amp;"
+    tree_amp = markdown_json.parse(md_amp, [])
+    tree_amp["content"][0]["content"][0]["marks"] = red
+    marks_amp = document.semantic_marks(tree_amp, md_amp)
+    assert len(marks_amp) == 1
+    assert (marks_amp[0]["start"], marks_amp[0]["end"]) == (0, 5)
+    assert (marks_amp[0]["start"], marks_amp[0]["end"]) != (0, 1)
+
+    exp_amp = document.export_markdown(md_amp, tree_amp, keep=True)
+    assert "&amp;</span>" in exp_amp and exp_amp.startswith("<span ")
+
+    doc_b = client.post("/api/docs", json={"title": "amp_entity", "content_md": md_amp}, headers=headers).json()
+    saved_b = client.patch(
+        f"/api/docs/{doc_b['id']}",
+        json={
+            "revision": doc_b["revision"],
+            "content_revision": doc_b["content_revision"],
+            "content_md": md_amp,
+            "doc_json": tree_amp,
+        },
+        headers=headers,
+    ).json()
+    prop_b = client.post(
+        f"/api/docs/{doc_b['id']}/proposals",
+        json={
+            "revision": saved_b["revision"],
+            "content_revision": saved_b["content_revision"],
+            "model": "bot",
+            "proposals": [{"mark_index": 1, "text": "changed", "note": "replace full entity"}],
+        },
+        headers=headers,
+    ).json()
+    ann_b = prop_b["annotations"][0]
+    assert (ann_b["start"], ann_b["end"]) == (0, 5)
+    accepted_b = client.patch(
+        f"/api/docs/{doc_b['id']}/annotations/{ann_b['id']}",
+        json={
+            "revision": prop_b["revision"],
+            "content_revision": prop_b["content_revision"],
+            "action": "accept",
+            "expected_version": ann_b["version"],
+        },
+        headers=headers,
+    ).json()
+    assert accepted_b["content_md"] == "changed"
+    assert accepted_b["content_md"] != "changedamp;"
+
+    # (c) Multi-char entity partial mark ("- [x] &fjlig; f" with only 'f' marked) refuses mapping
+    md_multi = "- [x] &fjlig; f"
+    tree_multi = markdown_json.parse(md_multi, [])
+    para_multi = tree_multi["content"][0]["content"][0]["content"][0]
+    para_multi["content"] = [{"type": "text", "text": "f", "marks": red}, {"type": "text", "text": "j f"}]
+    marks_multi = document.semantic_marks(tree_multi, md_multi)
+    assert len(marks_multi) == 1
+    assert marks_multi[0]["start"] is None
+    assert marks_multi[0]["end"] is None
+
+    doc_c = client.post("/api/docs", json={"title": "multi_entity", "content_md": md_multi}, headers=headers).json()
+    conn = sqlite.connect(client.app.state.settings.resolved_db_path)
+    try:
+        conn.execute("UPDATE docs SET doc_json=? WHERE id=?", (json.dumps(tree_multi), doc_c["id"]))
+        conn.commit()
+        with pytest.raises(Exception) as exc_info:
+            service.store_proposals(
+                conn,
+                doc_c["id"],
+                doc_c["revision"],
+                [Proposal(mark_index=1, text="NOPE")],
+                "bot",
+                client.app.state.settings,
+                Clock(),
+                content_revision=doc_c["content_revision"],
+            )
+        assert getattr(exc_info.value, "code", None) == "anchor_changed"
+    finally:
+        conn.close()

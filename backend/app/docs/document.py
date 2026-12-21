@@ -345,22 +345,23 @@ def _allowed_kinds_for_leaf(node: dict, in_code_block: bool) -> frozenset[str]:
 
 def semantic_marks(tree: dict | None, markdown: str) -> list[dict]:
     from app.docs.markdown_json import (
+        block_has_body_nodes,
         body_block_spans,
-        count_tree_textblocks,
         extract_frontmatter,
-        is_html_tag_leaf,
-        locate_in_spans,
+        locate_in_runs,
+        resolve_tree_blocks,
+        should_skip_html_tag_leaf,
+        skip_pending_softbreak,
     )
 
     fm, _ = extract_frontmatter(markdown)
     result: list[dict] = []
     if not tree:
         return result
-    blocks, flat_spans, image_spans = body_block_spans(markdown)
-    use_blocks = count_tree_textblocks(tree) == len(blocks)
+    all_blocks, _flat_spans, _image_spans = body_block_spans(markdown)
+    resolved = resolve_tree_blocks(tree, all_blocks)
+    blocks, filter_body = resolved if resolved is not None else ([], False)
     block_idx = 0
-    span_state = [0]
-    img_idx = 0
     cursor = int(fm["end_offset"]) if fm is not None else 0
     paragraph = 0
 
@@ -370,43 +371,69 @@ def semantic_marks(tree: dict | None, markdown: str) -> list[dict]:
         cur_block: dict | None = None,
         cur_state: list[int] | None = None,
         cur_img_box: list[int] | None = None,
+        cur_failed: list[bool] | None = None,
     ):
-        nonlocal cursor, paragraph, img_idx, block_idx
+        nonlocal cursor, paragraph, block_idx
         ntype = node.get("type")
         if ntype == "frontmatter":
             return
         if ntype == "image":
-            if cur_block is not None and cur_img_box is not None:
+            if cur_block is not None and cur_img_box is not None and cur_failed is not None:
                 blk_imgs = cur_block["image_spans"]
                 if not cur_block["unprovable"] and cur_img_box[0] < len(blk_imgs):
                     cursor = max(cursor, blk_imgs[cur_img_box[0]][1])
                     cur_img_box[0] += 1
-            elif img_idx < len(image_spans):
-                cursor = max(cursor, image_spans[img_idx][1])
-                img_idx += 1
+                else:
+                    cur_failed[0] = True
+            return
+        if ntype == "hardBreak":
+            if cur_block is not None and cur_state is not None and not cur_block["unprovable"]:
+                skip_pending_softbreak(cur_block["runs"], cur_state)
             return
         next_code_block = in_code_block or ntype == "codeBlock"
-        if ntype in {"paragraph", "heading", "codeBlock"}:
+        is_textblock = ntype in {"paragraph", "heading", "codeBlock"}
+        block_result_start = len(result) if is_textblock else -1
+        paired_block = False
+        if is_textblock:
             paragraph += 1
-            if use_blocks and block_idx < len(blocks):
+            if resolved is not None and (not filter_body or block_has_body_nodes(node)) and block_idx < len(blocks):
                 cur_block = blocks[block_idx]
-                cur_state = [0]
+                cur_state = [0, 0]
                 cur_img_box = [0]
+                cur_failed = [False]
                 cursor = max(cursor, cur_block["start"])
-            block_idx += 1
+                block_idx += 1
+                paired_block = True
+            else:
+                cur_block = None
+                cur_state = None
+                cur_img_box = None
+                cur_failed = None
         text = node.get("text", "")
         if isinstance(text, str) and text:
             allowed = _allowed_kinds_for_leaf(node, next_code_block)
-            skip_html = allowed == _INLINE_TEXT_KINDS and is_html_tag_leaf(text)
-            loc = None
-            if not skip_html and not (cur_block is not None and cur_block["unprovable"]):
-                search_spans = cur_block["spans"] if cur_block is not None else flat_spans
-                search_state = cur_state if cur_state is not None else span_state
-                loc = locate_in_spans(markdown, text, search_spans, cursor, allowed, search_state)
-            start = loc[0] if loc is not None else None
-            end = loc[1] if loc is not None else None
-            if end is not None:
-                cursor = end
+            skip_html = (
+                cur_block is not None
+                and cur_state is not None
+                and not cur_block["unprovable"]
+                and should_skip_html_tag_leaf(text, cur_block["runs"], cur_state, allowed)
+            )
+            start: int | None = None
+            end: int | None = None
+            if (
+                not skip_html
+                and cur_block is not None
+                and cur_state is not None
+                and cur_failed is not None
+                and not cur_block["unprovable"]
+                and not cur_failed[0]
+            ):
+                matched, provable = locate_in_runs(cur_block["runs"], text, cursor, allowed, cur_state)
+                if not matched:
+                    cur_failed[0] = True
+                elif provable is not None:
+                    start, end, _pieces = provable
+                    cursor = end
             for mark in node.get("marks", []):
                 kind = mark.get("type")
                 if kind == "highlight":
@@ -424,7 +451,14 @@ def semantic_marks(tree: dict | None, markdown: str) -> list[dict]:
                         }
                     )
         for child in node.get("content", []):
-            walk(child, next_code_block, cur_block, cur_state, cur_img_box)
+            walk(child, next_code_block, cur_block, cur_state, cur_img_box, cur_failed)
+        if paired_block and cur_block is not None and cur_state is not None and cur_failed is not None:
+            if cur_failed[0] or cur_state[0] != len(cur_block["runs"]) or cur_state[1] != 0:
+                for idx in range(block_result_start, len(result)):
+                    result[idx]["start"] = None
+                    result[idx]["end"] = None
+                    result[idx]["context_before"] = ""
+                    result[idx]["context_after"] = ""
 
     walk(tree)
     return result
@@ -441,12 +475,14 @@ def replace_json(tree: dict | None, old: str, start: int, end: int, replacement:
     review semantics in storage before any client reloads the document.
     """
     from app.docs.markdown_json import (
+        block_has_body_nodes,
         body_block_spans,
-        count_tree_textblocks,
         extract_frontmatter,
-        is_html_tag_leaf,
-        locate_in_spans,
+        locate_in_runs,
         parse,
+        resolve_tree_blocks,
+        should_skip_html_tag_leaf,
+        skip_pending_softbreak,
     )
 
     fm, _ = extract_frontmatter(old)
@@ -482,81 +518,95 @@ def replace_json(tree: dict | None, old: str, start: int, end: int, replacement:
         and (bool(replacement) or not re.search(r"[*_~]", old[max(0, start - 2) : end + 2]))
     )
     if can_fast:
-        blocks, flat_spans, image_spans = body_block_spans(old)
-        use_blocks = count_tree_textblocks(tree) == len(blocks)
-        block_idx = 0
-        span_state = [0]
-        img_idx = 0
-        result = copy.deepcopy(tree)
-        cursor = fm_end
-        found = False
+        all_blocks, _flat_spans, _image_spans = body_block_spans(old)
+        resolved = resolve_tree_blocks(tree, all_blocks)
+        if resolved is not None:
+            blocks, filter_body = resolved
+            block_idx = 0
+            result = copy.deepcopy(tree)
+            cursor = fm_end
+            found = False
 
-        def walk(
-            node,
-            in_code_block: bool = False,
-            cur_block: dict | None = None,
-            cur_state: list[int] | None = None,
-            cur_img_box: list[int] | None = None,
-        ):
-            nonlocal cursor, found, img_idx, block_idx
-            ntype = node.get("type")
-            if ntype == "frontmatter":
-                return
-            if ntype == "image":
-                if cur_block is not None and cur_img_box is not None:
-                    blk_imgs = cur_block["image_spans"]
-                    if not cur_block["unprovable"] and cur_img_box[0] < len(blk_imgs):
-                        cursor = max(cursor, blk_imgs[cur_img_box[0]][1])
-                        cur_img_box[0] += 1
-                elif img_idx < len(image_spans):
-                    cursor = max(cursor, image_spans[img_idx][1])
-                    img_idx += 1
-                return
-            next_code_block = in_code_block or ntype == "codeBlock"
-            if ntype in {"paragraph", "heading", "codeBlock"}:
-                if use_blocks and block_idx < len(blocks):
-                    cur_block = blocks[block_idx]
-                    cur_state = [0]
-                    cur_img_box = [0]
-                    cursor = max(cursor, cur_block["start"])
-                block_idx += 1
-            text = node.get("text", "")
-            if text:
-                allowed = _allowed_kinds_for_leaf(node, next_code_block)
-                if not (allowed == _INLINE_TEXT_KINDS and is_html_tag_leaf(text)) and not (
-                    cur_block is not None and cur_block["unprovable"]
-                ):
-                    search_spans = cur_block["spans"] if cur_block is not None else flat_spans
-                    search_state = cur_state if cur_state is not None else span_state
-                    loc = locate_in_spans(old, text, search_spans, cursor, allowed, search_state)
-                    if loc is not None:
-                        pos, leaf_end = loc
-                        cursor = leaf_end
-                        if not found and pos <= start <= end <= leaf_end:
-                            node["text"] = text[: start - pos] + replacement + text[end - pos :]
-                            found = True
-            for child in node.get("content", []):
-                walk(child, next_code_block, cur_block, cur_state, cur_img_box)
-            if "content" in node:
-                node["content"] = [
-                    child for child in node["content"] if child.get("type") != "text" or child.get("text")
-                ]
+            def walk(
+                node,
+                in_code_block: bool = False,
+                cur_block: dict | None = None,
+                cur_state: list[int] | None = None,
+                cur_img_box: list[int] | None = None,
+                cur_failed: list[bool] | None = None,
+            ):
+                nonlocal cursor, found, block_idx
+                ntype = node.get("type")
+                if ntype == "frontmatter":
+                    return
+                if ntype == "image":
+                    if cur_block is not None and cur_img_box is not None and cur_failed is not None:
+                        blk_imgs = cur_block["image_spans"]
+                        if not cur_block["unprovable"] and cur_img_box[0] < len(blk_imgs):
+                            cursor = max(cursor, blk_imgs[cur_img_box[0]][1])
+                            cur_img_box[0] += 1
+                        else:
+                            cur_failed[0] = True
+                    return
+                if ntype == "hardBreak":
+                    if cur_block is not None and cur_state is not None and not cur_block["unprovable"]:
+                        skip_pending_softbreak(cur_block["runs"], cur_state)
+                    return
+                next_code_block = in_code_block or ntype == "codeBlock"
+                if ntype in {"paragraph", "heading", "codeBlock"}:
+                    if (not filter_body or block_has_body_nodes(node)) and block_idx < len(blocks):
+                        cur_block = blocks[block_idx]
+                        cur_state = [0, 0]
+                        cur_img_box = [0]
+                        cur_failed = [False]
+                        cursor = max(cursor, cur_block["start"])
+                        block_idx += 1
+                    else:
+                        cur_block = None
+                        cur_state = None
+                        cur_img_box = None
+                        cur_failed = None
+                text = node.get("text", "")
+                if text and cur_block is not None and cur_state is not None and cur_failed is not None:
+                    allowed = _allowed_kinds_for_leaf(node, next_code_block)
+                    if (
+                        not cur_block["unprovable"]
+                        and not cur_failed[0]
+                        and not should_skip_html_tag_leaf(text, cur_block["runs"], cur_state, allowed)
+                    ):
+                        matched, provable = locate_in_runs(cur_block["runs"], text, cursor, allowed, cur_state)
+                        if not matched:
+                            cur_failed[0] = True
+                        elif provable is not None:
+                            pos, leaf_end, _pieces = provable
+                            cursor = leaf_end
+                            if not found and leaf_end - pos == len(text) and pos <= start <= end <= leaf_end:
+                                node["text"] = text[: start - pos] + replacement + text[end - pos :]
+                                found = True
+                for child in node.get("content", []):
+                    walk(child, next_code_block, cur_block, cur_state, cur_img_box, cur_failed)
+                if "content" in node:
+                    node["content"] = [
+                        child for child in node["content"] if child.get("type") != "text" or child.get("text")
+                    ]
 
-        walk(result)
-        if found:
-            return result
+            walk(result)
+            if found:
+                return result
     return parse(new, preserved)
 
 
 def remap_json(tree: dict | None, old: str, new: str) -> dict:
     """Single-pass O(N) tree remap for multi-point edits, retaining unchanged review marks."""
     from app.docs.markdown_json import (
+        block_has_body_nodes,
         body_block_spans,
-        count_tree_textblocks,
         extract_frontmatter,
-        is_html_tag_leaf,
-        locate_in_spans,
+        locate_in_runs,
         parse,
+        resolve_tree_blocks,
+        should_skip_html_tag_leaf,
+        skip_pending_softbreak,
     )
 
     if old == new:
@@ -576,71 +626,87 @@ def remap_json(tree: dict | None, old: str, new: str) -> dict:
             for i1, i2, j1, j2 in changes
         )
         if all_plain:
-            blocks, flat_spans, image_spans = body_block_spans(old)
-            use_blocks = count_tree_textblocks(tree) == len(blocks)
-            block_idx = 0
-            span_state = [0]
-            img_idx = 0
-            result = copy.deepcopy(tree)
-            cursor = fm_end
-            c_idx = 0
-            n_changes = len(changes)
-            fast_ok = True
+            all_blocks, _flat_spans, _image_spans = body_block_spans(old)
+            resolved = resolve_tree_blocks(tree, all_blocks)
+            if resolved is not None:
+                blocks, filter_body = resolved
+                block_idx = 0
+                result = copy.deepcopy(tree)
+                cursor = fm_end
+                c_idx = 0
+                n_changes = len(changes)
+                fast_ok = True
 
-            def walk(
-                node,
-                in_code_block: bool = False,
-                cur_block: dict | None = None,
-                cur_state: list[int] | None = None,
-                cur_img_box: list[int] | None = None,
-            ):
-                nonlocal cursor, c_idx, fast_ok, img_idx, block_idx
-                if not fast_ok:
-                    return
-                ntype = node.get("type")
-                if ntype == "frontmatter":
-                    return
-                if ntype == "image":
-                    if cur_block is not None and cur_img_box is not None:
-                        blk_imgs = cur_block["image_spans"]
-                        if not cur_block["unprovable"] and cur_img_box[0] < len(blk_imgs):
-                            cursor = max(cursor, blk_imgs[cur_img_box[0]][1])
-                            cur_img_box[0] += 1
-                    elif img_idx < len(image_spans):
-                        cursor = max(cursor, image_spans[img_idx][1])
-                        img_idx += 1
-                    return
-                next_code_block = in_code_block or ntype == "codeBlock"
-                if ntype in {"paragraph", "heading", "codeBlock"}:
-                    if use_blocks and block_idx < len(blocks):
-                        cur_block = blocks[block_idx]
-                        cur_state = [0]
-                        cur_img_box = [0]
-                        cursor = max(cursor, cur_block["start"])
-                    block_idx += 1
-                text = node.get("text", "")
-                if text:
-                    allowed = _allowed_kinds_for_leaf(node, next_code_block)
-                    if allowed == _INLINE_TEXT_KINDS and is_html_tag_leaf(text):
+                def walk(
+                    node,
+                    in_code_block: bool = False,
+                    cur_block: dict | None = None,
+                    cur_state: list[int] | None = None,
+                    cur_img_box: list[int] | None = None,
+                    cur_failed: list[bool] | None = None,
+                ):
+                    nonlocal cursor, c_idx, fast_ok, block_idx
+                    if not fast_ok:
                         return
-                    if cur_block is not None and cur_block["unprovable"]:
-                        if c_idx < n_changes and changes[c_idx][0] < cur_block["end"]:
-                            fast_ok = False
+                    ntype = node.get("type")
+                    if ntype == "frontmatter":
                         return
-                    search_spans = cur_block["spans"] if cur_block is not None else flat_spans
-                    search_state = cur_state if cur_state is not None else span_state
-                    loc = locate_in_spans(old, text, search_spans, cursor, allowed, search_state)
-                    if loc is None:
-                        if c_idx < n_changes and changes[c_idx][0] < cursor:
-                            fast_ok = False
+                    if ntype == "image":
+                        if cur_block is not None and cur_img_box is not None and cur_failed is not None:
+                            blk_imgs = cur_block["image_spans"]
+                            if not cur_block["unprovable"] and cur_img_box[0] < len(blk_imgs):
+                                cursor = max(cursor, blk_imgs[cur_img_box[0]][1])
+                                cur_img_box[0] += 1
+                            else:
+                                cur_failed[0] = True
+                        return
+                    if ntype == "hardBreak":
+                        if cur_block is not None and cur_state is not None and not cur_block["unprovable"]:
+                            skip_pending_softbreak(cur_block["runs"], cur_state)
+                        return
+                    next_code_block = in_code_block or ntype == "codeBlock"
+                    if ntype in {"paragraph", "heading", "codeBlock"}:
+                        if (not filter_body or block_has_body_nodes(node)) and block_idx < len(blocks):
+                            cur_block = blocks[block_idx]
+                            cur_state = [0, 0]
+                            cur_img_box = [0]
+                            cur_failed = [False]
+                            cursor = max(cursor, cur_block["start"])
+                            block_idx += 1
+                        else:
+                            cur_block = None
+                            cur_state = None
+                            cur_img_box = None
+                            cur_failed = None
+                    text = node.get("text", "")
+                    if text and cur_block is not None and cur_state is not None and cur_failed is not None:
+                        allowed = _allowed_kinds_for_leaf(node, next_code_block)
+                        if should_skip_html_tag_leaf(text, cur_block["runs"], cur_state, allowed):
                             return
-                    else:
-                        pos, leaf_end = loc
+                        if cur_block["unprovable"] or cur_failed[0]:
+                            if c_idx < n_changes and changes[c_idx][0] < cur_block["end"]:
+                                fast_ok = False
+                            return
+                        matched, provable = locate_in_runs(cur_block["runs"], text, cursor, allowed, cur_state)
+                        if not matched:
+                            cur_failed[0] = True
+                            if c_idx < n_changes and changes[c_idx][0] < cur_block["end"]:
+                                fast_ok = False
+                            return
+                        if provable is None:
+                            if c_idx < n_changes and changes[c_idx][0] < cur_block["end"]:
+                                fast_ok = False
+                            return
+                        pos, leaf_end, _pieces = provable
                         cursor = leaf_end
                         if c_idx < n_changes and changes[c_idx][0] < pos:
                             fast_ok = False
                             return
                         if c_idx < n_changes and changes[c_idx][0] <= leaf_end:
+                            if leaf_end - pos != len(text):
+                                if changes[c_idx][0] < leaf_end or changes[c_idx][1] > leaf_end:
+                                    fast_ok = False
+                                return
                             pieces: list[str] = []
                             rel = 0
                             while c_idx < n_changes and changes[c_idx][0] <= leaf_end:
@@ -658,18 +724,18 @@ def remap_json(tree: dict | None, old: str, new: str) -> dict:
                             if pieces:
                                 pieces.append(text[rel:])
                                 node["text"] = "".join(pieces)
-                for child in node.get("content", []):
-                    walk(child, next_code_block, cur_block, cur_state, cur_img_box)
-                    if not fast_ok:
-                        return
-                if "content" in node:
-                    node["content"] = [
-                        child for child in node["content"] if child.get("type") != "text" or child.get("text")
-                    ]
+                    for child in node.get("content", []):
+                        walk(child, next_code_block, cur_block, cur_state, cur_img_box, cur_failed)
+                        if not fast_ok:
+                            return
+                    if "content" in node:
+                        node["content"] = [
+                            child for child in node["content"] if child.get("type") != "text" or child.get("text")
+                        ]
 
-            walk(result)
-            if fast_ok and c_idx == n_changes:
-                return result
+                walk(result)
+                if fast_ok and c_idx == n_changes:
+                    return result
 
     preserved: list[dict] = []
     if tree is not None:

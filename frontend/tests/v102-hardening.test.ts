@@ -1063,4 +1063,98 @@ describe('PR #2 re-review regressions (5 P1 + 7 P2)', () => {
       message: '版本冲突',
     })
   })
+
+  it('P1 #07 final: unmapped timeout fallback on version bump disables per-hunk accept and guards handler', async () => {
+    const base = 'A\n\nkeep\n\nC'
+    const proposed = 'B\n\nkeep\n\nD'
+    const fullAnn = makeAnnotation({
+      id: 'ann_f',
+      kind: 'full_doc',
+      quote_text: base,
+      proposal_text: proposed,
+      start: 0,
+      end: base.length,
+      version: 1,
+    })
+    const skippedMap = reactive<Record<string, Record<string, boolean>>>({})
+    const unselectedMap = reactive<Record<string, Record<string, boolean>>>({})
+    const sharedCache = new Map<string, { segments: ReturnType<typeof diffParagraphHunks>; hunks: DiffHunk[] }>()
+
+    const wrapper = mount(CoRevisionPane, {
+      props: {
+        doc: makeDoc({ content_md: base, annotations: [fullAnn] }),
+        diffs: [],
+        busy: false,
+        streaming: false,
+        conflict: false,
+        active: 'ann_f',
+        skippedHunksMap: skippedMap,
+        unselectedHunksMap: unselectedMap,
+        fullDocPlansCache: sharedCache,
+      },
+    })
+
+    // Step 1: skip the first hunk (A -> B) while version=1 has 2 hunks
+    const initialSkips = wrapper.findAll('[data-hunk-skip]')
+    expect(initialSkips).toHaveLength(2)
+    await initialSkips[0]!.trigger('click')
+    await flushPromises()
+    expect(Object.keys(skippedMap.ann_f || {})).toHaveLength(1)
+
+    // Step 2: bump version to 2 (same quote/proposal) while Date.now advances >30ms to force real diffArrays timeout fallback
+    // Keep fakeNow <= real Date.now() so Vue's event-handler attach timestamp never suppresses subsequent clicks
+    let fakeNow = Date.now() - 5000
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => {
+      fakeNow += 50
+      return fakeNow
+    })
+    try {
+      await wrapper.setProps({
+        doc: makeDoc({ content_md: base, annotations: [{ ...fullAnn, version: 2 }] }),
+      })
+      await flushPromises()
+    } finally {
+      nowSpy.mockRestore()
+    }
+
+    expect(wrapper.find('[data-hunk-unmapped-warning]').exists()).toBe(true)
+    expect(wrapper.findAll('[data-proposal-hunk]')).toHaveLength(1)
+
+    const hunkAccept = wrapper.find('[data-hunk-accept]')
+    const hunkSkip = wrapper.find('[data-hunk-skip]')
+    const batchAccept = wrapper.find('[data-batch-accept]')
+    const cardPrimaryAccept = wrapper.find('.co-proposal > .co-actions > .co-primary')
+
+    expect(hunkAccept.exists()).toBe(true)
+    expect((hunkAccept.element as HTMLButtonElement).disabled).toBe(true)
+    expect((hunkSkip.element as HTMLButtonElement).disabled).toBe(true)
+    expect((batchAccept.element as HTMLButtonElement).disabled).toBe(true)
+    expect((cardPrimaryAccept.element as HTMLButtonElement).disabled).toBe(true)
+
+    // Clicking disabled button emits nothing
+    await hunkAccept.trigger('click')
+    expect(wrapper.emitted('partialAccept')).toBeUndefined()
+    expect(wrapper.emitted('accept')).toBeUndefined()
+    expect(wrapper.emitted('batch')).toBeUndefined()
+
+    // Even forcing DOM enabled and invoking handler directly MUST guard and emit nothing
+    ;(hunkAccept.element as HTMLButtonElement).disabled = false
+    await hunkAccept.trigger('click')
+    expect(wrapper.emitted('partialAccept')).toBeUndefined()
+    expect(wrapper.emitted('accept')).toBeUndefined()
+    expect(wrapper.emitted('batch')).toBeUndefined()
+
+    ;(hunkSkip.element as HTMLButtonElement).disabled = false
+    await hunkSkip.trigger('click')
+    expect(wrapper.emitted('partialAccept')).toBeUndefined()
+    expect(wrapper.emitted('reject')).toBeUndefined()
+
+    // Resetting unmapped selection clears warning and re-enables accept button (also proves clicks are not suppressed)
+    await wrapper.find('[data-hunk-reset-selection]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-hunk-unmapped-warning]').exists()).toBe(false)
+    expect((wrapper.find('[data-hunk-accept]').element as HTMLButtonElement).disabled).toBe(false)
+
+    wrapper.unmount()
+  })
 })
