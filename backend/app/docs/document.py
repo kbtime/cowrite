@@ -32,21 +32,81 @@ def _merge_opcodes(ops: list[tuple[str, int, int, int, int]]) -> list[tuple[str,
     for tag, i1, i2, j1, j2 in ops:
         if i1 == i2 and j1 == j2:
             continue
-        if merged and merged[-1][0] == tag and merged[-1][2] == i1 and merged[-1][4] == j1:
+        if merged and merged[-1][2] == i1 and merged[-1][4] == j1:
             pt, pi1, _, pj1, _ = merged[-1]
-            merged[-1] = (pt, pi1, i2, pj1, j2)
-        elif (
-            merged
-            and tag in ("insert", "delete")
-            and merged[-1][0] in ("insert", "delete", "replace")
-            and merged[-1][2] == i1
-            and merged[-1][4] == j1
-        ):
-            _, pi1, _, pj1, _ = merged[-1]
-            merged[-1] = ("replace", pi1, i2, pj1, j2)
-        else:
-            merged.append((tag, i1, i2, j1, j2))
+            if pt == tag:
+                merged[-1] = (pt, pi1, i2, pj1, j2)
+                continue
+            if pt != "equal" and tag != "equal":
+                merged[-1] = ("replace", pi1, i2, pj1, j2)
+                continue
+        merged.append((tag, i1, i2, j1, j2))
     return merged
+
+
+def _is_similar_line(a: str, b: str) -> bool:
+    if not a or not b:
+        return False
+    p, s = _trim_common(a, b)
+    shared = p + s
+    return shared >= 32 or shared * 4 >= min(len(a), len(b))
+
+
+def _refine_line_hunk(
+    a_lines: list[str],
+    b_lines: list[str],
+    a_off: int,
+    b_off: int,
+    budget: list[int],
+) -> list[tuple[str, int, int, int, int]]:
+    if len(a_lines) == 1 and len(b_lines) == 1:
+        return _fine_diff(a_lines[0], b_lines[0], a_off, b_off, budget)
+    if len(a_lines) == len(b_lines) and len(a_lines) > 1:
+        out: list[tuple[str, int, int, int, int]] = []
+        ac, bc = a_off, b_off
+        for al, bl in zip(a_lines, b_lines, strict=True):
+            out.extend(_fine_diff(al, bl, ac, bc, budget))
+            ac += len(al)
+            bc += len(bl)
+        return out
+    a_total = sum(len(x) for x in a_lines)
+    b_total = sum(len(x) for x in b_lines)
+    if max(a_total, b_total) <= _FINE_CHAR_LIMIT:
+        return _fine_diff("".join(a_lines), "".join(b_lines), a_off, b_off, budget)
+    a_start, a_end = 0, len(a_lines)
+    b_start, b_end = 0, len(b_lines)
+    head_ops: list[tuple[str, int, int, int, int]] = []
+    ac, bc = a_off, b_off
+    while a_start < a_end and b_start < b_end and _is_similar_line(a_lines[a_start], b_lines[b_start]):
+        al, bl = a_lines[a_start], b_lines[b_start]
+        head_ops.extend(_fine_diff(al, bl, ac, bc, budget))
+        ac += len(al)
+        bc += len(bl)
+        a_start += 1
+        b_start += 1
+    tail_pairs: list[tuple[str, str]] = []
+    while a_start < a_end and b_start < b_end and _is_similar_line(a_lines[a_end - 1], b_lines[b_end - 1]):
+        tail_pairs.append((a_lines[a_end - 1], b_lines[b_end - 1]))
+        a_end -= 1
+        b_end -= 1
+    tail_pairs.reverse()
+    mid_a = "".join(a_lines[a_start:a_end])
+    mid_b = "".join(b_lines[b_start:b_end])
+    mid_ops: list[tuple[str, int, int, int, int]] = []
+    if mid_a and mid_b:
+        mid_ops.extend(_fine_diff(mid_a, mid_b, ac, bc, budget))
+    elif mid_a:
+        mid_ops.append(("delete", ac, ac + len(mid_a), bc, bc))
+    elif mid_b:
+        mid_ops.append(("insert", ac, ac, bc, bc + len(mid_b)))
+    ac += len(mid_a)
+    bc += len(mid_b)
+    tail_ops: list[tuple[str, int, int, int, int]] = []
+    for al, bl in tail_pairs:
+        tail_ops.extend(_fine_diff(al, bl, ac, bc, budget))
+        ac += len(al)
+        bc += len(bl)
+    return head_ops + mid_ops + tail_ops
 
 
 def _seq_units(
@@ -55,6 +115,7 @@ def _seq_units(
     a_off: int,
     b_off: int,
     refine_fn=None,
+    refine_hunk_fn=None,
 ) -> list[tuple[str, int, int, int, int]]:
     a_pos = [a_off]
     for u in a_units:
@@ -68,7 +129,9 @@ def _seq_units(
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         ai1, ai2 = a_pos[i1], a_pos[i2]
         bj1, bj2 = b_pos[j1], b_pos[j2]
-        if tag == "replace" and refine_fn is not None:
+        if tag == "replace" and refine_hunk_fn is not None:
+            out.extend(refine_hunk_fn(a_units[i1:i2], b_units[j1:j2], ai1, bj1))
+        elif tag == "replace" and refine_fn is not None:
             out.extend(refine_fn("".join(a_units[i1:i2]), "".join(b_units[j1:j2]), ai1, bj1))
         else:
             out.append((tag, ai1, ai2, bj1, bj2))
@@ -170,7 +233,7 @@ def opcodes(before: str, after: str) -> list[tuple[str, int, int, int, int]]:
                     a_lines,
                     prefix,
                     prefix,
-                    refine_fn=lambda xa, xb, xo, yo: _fine_diff(xa, xb, xo, yo, budget),
+                    refine_hunk_fn=lambda xa, xb, xo, yo: _refine_line_hunk(xa, xb, xo, yo, budget),
                 )
             )
         else:
@@ -188,6 +251,8 @@ def manual_diffs(before: str, after: str) -> list[dict]:
     for tag, i1, i2, j1, j2 in opcodes(before, after):
         if j1 > cursor:
             for ch in after[cursor:j1]:
+                if ch == "\r":
+                    continue
                 if ch == "\n":
                     if prev_nl:
                         paragraph += 1
@@ -221,8 +286,11 @@ def mapped_range(start: int, end: int, codes) -> tuple[int, int] | None:
 
 
 def semantic_marks(tree: dict | None, markdown: str) -> list[dict]:
+    from app.docs.markdown_json import extract_frontmatter
+
+    fm, _ = extract_frontmatter(markdown)
     result: list[dict] = []
-    cursor = 0
+    cursor = int(fm["end_offset"]) if fm is not None else 0
     paragraph = 0
 
     def walk(node):
@@ -267,8 +335,10 @@ def replace_json(tree: dict | None, old: str, start: int, end: int, replacement:
     Empty text nodes never reach ProseMirror, and structural proposals preserve
     review semantics in storage before any client reloads the document.
     """
-    from app.docs.markdown_json import parse
+    from app.docs.markdown_json import extract_frontmatter, parse
 
+    fm, _ = extract_frontmatter(old)
+    fm_end = int(fm["end_offset"]) if fm is not None else 0
     new = old[:start] + replacement + old[end:]
     unchanged = [
         (start + left, start + right, new_left - left)
@@ -299,11 +369,13 @@ def replace_json(tree: dict | None, old: str, start: int, end: int, replacement:
     if not tree:
         return parse(new, preserved)
     result = copy.deepcopy(tree)
-    cursor = 0
+    cursor = fm_end
     found = False
 
     def walk(node):
         nonlocal cursor, found
+        if node.get("type") == "frontmatter":
+            return
         text = node.get("text", "")
         if text:
             pos = old.find(text, cursor)
@@ -319,7 +391,8 @@ def replace_json(tree: dict | None, old: str, start: int, end: int, replacement:
 
     walk(result)
     if (
-        found
+        start >= fm_end
+        and found
         and not re.search(r"[\n*_~#`|\[<\\]", replacement)
         and (replacement or not re.search(r"[*_~]", old[max(0, start - 2) : end + 2]))
     ):

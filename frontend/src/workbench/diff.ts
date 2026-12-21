@@ -25,16 +25,63 @@ function isLowSurrogate(str:string,idx:number):boolean {
  return c>=0xdc00&&c<=0xdfff
 }
 
+function isHighSurrogate(str:string,idx:number):boolean {
+ const c=str.charCodeAt(idx)
+ return c>=0xd800&&c<=0xdbff
+}
+
 function trimCommonUtf16(a:string,b:string):{p:number;s:number} {
  const minLen=Math.min(a.length,b.length)
  let p=0
  while(p<minLen&&a.charCodeAt(p)===b.charCodeAt(p))p++
- if(p>0&&p<a.length&&isLowSurrogate(a,p))p--
+ if(p>0&&((p<a.length&&isLowSurrogate(a,p))||(p<b.length&&isLowSurrogate(b,p))||(isHighSurrogate(a,p-1)||isHighSurrogate(b,p-1))))p--
  let s=0
  const maxS=minLen-p
  while(s<maxS&&a.charCodeAt(a.length-1-s)===b.charCodeAt(b.length-1-s))s++
- if(s>0&&a.length-s<a.length&&isLowSurrogate(a,a.length-s))s--
+ if(s>0&&((a.length-s<a.length&&isLowSurrogate(a,a.length-s))||(b.length-s<b.length&&isLowSurrogate(b,b.length-s))))s--
  return {p,s}
+}
+
+function isSimilarLine(a:string,b:string):boolean {
+ if(!a||!b)return false
+ const {p,s}=trimCommonUtf16(a,b)
+ const shared=p+s
+ return shared>=32||shared*4>=Math.min(a.length,b.length)
+}
+
+function refineLineHunk(remLines:string[],addLines:string[],parts:DiffPart[]) {
+ if(remLines.length===1&&addLines.length===1){
+  fineChunkParts(remLines[0]!,addLines[0]!,parts)
+  return
+ }
+ if(remLines.length===addLines.length&&remLines.length>1){
+  for(let k=0;k<remLines.length;k++){
+   fineChunkParts(remLines[k]!,addLines[k]!,parts)
+  }
+  return
+ }
+ const remText=remLines.join(''),addText=addLines.join('')
+ if(Math.max(remText.length,addText.length)<=FINE_CP_LIMIT){
+  fineChunkParts(remText,addText,parts)
+  return
+ }
+ let aStart=0,aEnd=remLines.length,bStart=0,bEnd=addLines.length
+ while(aStart<aEnd&&bStart<bEnd&&isSimilarLine(remLines[aStart]!,addLines[bStart]!)){
+  fineChunkParts(remLines[aStart]!,addLines[bStart]!,parts)
+  aStart++;bStart++
+ }
+ const tailPairs:[string,string][]=[]
+ while(aStart<aEnd&&bStart<bEnd&&isSimilarLine(remLines[aEnd-1]!,addLines[bEnd-1]!)){
+  tailPairs.push([remLines[aEnd-1]!,addLines[bEnd-1]!])
+  aEnd--;bEnd--
+ }
+ tailPairs.reverse()
+ const midRem=remLines.slice(aStart,aEnd).join('')
+ const midAdd=addLines.slice(bStart,bEnd).join('')
+ if(midRem&&midAdd)fineChunkParts(midRem,midAdd,parts)
+ else if(midRem)parts.push({text:midRem,cpLen:cpLength(midRem),removed:true})
+ else if(midAdd)parts.push({text:midAdd,cpLen:cpLength(midAdd),added:true})
+ for(const [al,bl] of tailPairs)fineChunkParts(al,bl,parts)
 }
 
 function splitLinesKeepEnds(str:string):string[] {
@@ -157,15 +204,15 @@ export function manualDiffs(before:string,after:string):LocalDiff[] {
       idx++
       continue
      }
-     let rem='',add=''
+     const remLines:string[]=[],addLines:string[]=[]
      while(idx<lineDiff.length&&(lineDiff[idx]!.added||lineDiff[idx]!.removed)){
-      if(lineDiff[idx]!.removed)rem+=lineDiff[idx]!.value.join('')
-      if(lineDiff[idx]!.added)add+=lineDiff[idx]!.value.join('')
+      if(lineDiff[idx]!.removed)remLines.push(...lineDiff[idx]!.value)
+      if(lineDiff[idx]!.added)addLines.push(...lineDiff[idx]!.value)
       idx++
      }
-     if(rem&&add)fineChunkParts(rem,add,parts)
-     else if(rem)parts.push({text:rem,cpLen:cpLength(rem),removed:true})
-     else if(add)parts.push({text:add,cpLen:cpLength(add),added:true})
+     if(remLines.length&&addLines.length)refineLineHunk(remLines,addLines,parts)
+     else if(remLines.length){const rem=remLines.join('');parts.push({text:rem,cpLen:cpLength(rem),removed:true})}
+     else if(addLines.length){const add=addLines.join('');parts.push({text:add,cpLen:cpLength(add),added:true})}
     }
    }else{
     fineChunkParts(bMid,aMid,parts)
@@ -183,7 +230,9 @@ export function manualDiffs(before:string,after:string):LocalDiff[] {
  let paragraph=1,prevNewline=false
  const advanceParagraph=(text:string)=>{
   for(let k=0;k<text.length;k++){
-   if(text.charCodeAt(k)===10){
+   const code=text.charCodeAt(k)
+   if(code===13)continue
+   if(code===10){
     if(prevNewline){paragraph++;prevNewline=false}
     else prevNewline=true
    }else{

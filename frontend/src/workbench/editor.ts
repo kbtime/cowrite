@@ -32,25 +32,41 @@ const CTRL_OR_SPACE_RE=/[\u0000-\u001f\u007f\s]+/g
 const CTRL_RE=/[\u0000-\u001f\u007f]/
 const STRICT_DATA_CTRL_RE=/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/
 
+function decodeHtmlEntities(text:string):string {
+ return text
+  .replace(/&#(\d+);?/g,(_m,code)=>{const n=Number(code);return n>=0&&n<=0x10ffff?String.fromCodePoint(n):''})
+  .replace(/&#[xX]([0-9a-fA-F]+);?/g,(_m,hex)=>{const n=parseInt(hex,16);return n>=0&&n<=0x10ffff?String.fromCodePoint(n):''})
+  .replace(/&colon;/gi,':')
+  .replace(/&tab;/gi,'\t')
+  .replace(/&newline;/gi,'\n')
+}
+
+function isCandidateImageSrcSafe(trimmed:string):boolean {
+ if(!trimmed)return false
+ const compact=trimmed.replace(CTRL_OR_SPACE_RE,'')
+ if(!compact||compact.startsWith('//'))return false
+ if(/^https?:\/\//i.test(compact)){
+  return /^https?:\/\//i.test(trimmed)&&!CTRL_RE.test(trimmed)
+ }
+ if(SAFE_DATA_IMAGE_RE.test(trimmed)&&!STRICT_DATA_CTRL_RE.test(trimmed))return true
+ if(/^(?:\/(?!\/)|\.\/|\.\.\/)/.test(trimmed)){
+  return !CTRL_RE.test(trimmed)
+ }
+ const schemeEnd=compact.search(/[:/?#]/)
+ if(schemeEnd<0||compact[schemeEnd]!==':'){
+  return !CTRL_RE.test(trimmed)
+ }
+ return false
+}
+
 /** Allow http(s), safe raster base64 data URIs, and relative paths; block XSS schemes. */
 export function sanitizeImageSrc(raw:unknown):string {
  if(typeof raw!=='string')return ''
  const trimmed=raw.trim()
  if(!trimmed)return ''
- const compact=trimmed.replace(CTRL_OR_SPACE_RE,'')
- if(!compact||compact.startsWith('//'))return ''
- if(/^https?:\/\//i.test(compact)){
-  return /^https?:\/\//i.test(trimmed)&&!CTRL_RE.test(trimmed)?trimmed:''
- }
- if(SAFE_DATA_IMAGE_RE.test(trimmed)&&!STRICT_DATA_CTRL_RE.test(trimmed))return trimmed
- if(/^(?:\/(?!\/)|\.\/|\.\.\/)/.test(trimmed)){
-  return !CTRL_RE.test(trimmed)?trimmed:''
- }
- const schemeEnd=compact.search(/[:/?#]/)
- if(schemeEnd<0||compact[schemeEnd]!==':'){
-  return !CTRL_RE.test(trimmed)?trimmed:''
- }
- return ''
+ const unescaped=decodeHtmlEntities(trimmed).trim()
+ if(!isCandidateImageSrcSafe(trimmed)||!isCandidateImageSrcSafe(unescaped))return ''
+ return trimmed
 }
 
 export function isSafeImageSrc(raw:unknown):boolean {

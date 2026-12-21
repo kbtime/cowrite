@@ -470,13 +470,26 @@ describe('Bug 4: lossless images and old-article YAML frontmatter round-trip', (
 
     for (const unsafe of [
       'javascript:alert(1)',
+      'JaVaScRiPt:alert(1)',
+      '  JAVASCRIPT:alert(1)  ',
       'java\tscript:alert(1)',
+      'java\nscript:alert(1)',
+      'java\x00script:alert(1)',
+      'j a v a s c r i p t : alert(1)',
       'vbscript:msgbox(1)',
+      'VbScRiPt:msgbox(1)',
+      'vb\tscript:msgbox(1)',
       'data:text/html,<script>alert(1)</script>',
+      'DATA:TEXT/HTML;base64,PHNjcmlwdD4=',
+      'data:image/svg+xml,<svg onload=alert(1)>',
       'data:image/svg+xml;base64,PHN2Zz4=',
+      'DATA:IMAGE/SVG+XML;base64,PHN2Zz4=',
+      '&#106;avascript:alert(1)',
+      '&#x6a;avascript:alert(1)',
+      'javascript&colon;alert(1)',
       '//evil.example.com/p.png',
     ]) {
-      expect(isSafeImageSrc(unsafe)).toBe(false)
+      expect(isSafeImageSrc(unsafe), `should block ${JSON.stringify(unsafe)}`).toBe(false)
     }
   })
 
@@ -651,6 +664,60 @@ describe('Bug 4: lossless images and old-article YAML frontmatter round-trip', (
     const blocks = splitMarkdownBlocks(twoHrProse)
     expect(blocks.length).toBe(4)
   })
+
+  it('preserves BOM/CRLF/closing delimiter/blank-line gaps and body duplicate-word offsets', () => {
+    for (const closing of ['---', '...'] as const) {
+      for (const gapCount of [0, 1, 2]) {
+        const gap = '\r\n'.repeat(gapCount)
+        const raw =
+          `\uFEFF---\r\ntitle: 架构演进\r\nauthor: 测试\r\n${closing}\r\n` +
+          `${gap}# 架构演进\r\n\r\n目标段落内容。`
+        const ed = createDocumentEditor(raw)
+        try {
+          ed.state.doc.check()
+          const can = markdown(ed)
+          const coords = markdownCoordinates(raw, can, (text) => {
+            const tmp = createDocumentEditor(text)
+            try {
+              return markdown(tmp)
+            } finally {
+              tmp.destroy()
+            }
+          })
+
+          // Body heading '架构演进' duplicates YAML title; offset MUST resolve into body, not YAML
+          let hFrom = -1
+          ed.state.doc.descendants((node, pos) => {
+            if (node.type.name === 'frontmatter') return false
+            if (hFrom < 0 && node.isText && node.text?.includes('架构演进')) {
+              hFrom = pos + node.text.indexOf('架构演进')
+            }
+          })
+          expect(hFrom).toBeGreaterThan(0)
+          const hSel = selectionRange(ed, hFrom, hFrom + 4)
+          expect(hSel?.quote_text).toBe('架构演进')
+          const hRaw = coords.toRaw(hSel!.start, hSel!.end)
+          expect(hRaw).not.toBeNull()
+          const expectedStart = Array.from(raw.slice(0, raw.lastIndexOf('架构演进'))).length
+          expect(hRaw!.start).toBe(expectedStart)
+
+          // Edit body and project back onto raw -> BOM, CRLF, closing delimiter, and exact gap preserved
+          ed.commands.insertContentAt(ed.state.doc.content.size - 1, '已补充')
+          const projected = coords.project(markdown(ed), (text) => {
+            const tmp = createDocumentEditor(text)
+            try {
+              return markdown(tmp)
+            } finally {
+              tmp.destroy()
+            }
+          })
+          expect(projected).toBe(raw + '已补充')
+        } finally {
+          ed.destroy()
+        }
+      }
+    }
+  })
 })
 
 describe('Bug 5: 16k Chinese Markdown diff performance benchmark', () => {
@@ -688,5 +755,60 @@ describe('Bug 5: 16k Chinese Markdown diff performance benchmark', () => {
         expect(undoDiff(after, diffs[0]!)).toBe(before)
       }
     }
+  })
+
+  it('handles repeated paragraphs, 6k single-line mid edits, empty/full/CRLF edge cases', () => {
+    // a) Repeated identical paragraphs
+    const rep = '段落A\n\n段落A\n\n段落A'
+    const repMid = manualDiffs(rep, '段落A\n\n段落B\n\n段落A')
+    expect(repMid).toHaveLength(1)
+    expect(repMid[0]!.before).toBe('A')
+    expect(repMid[0]!.after).toBe('B')
+    expect(undoDiff('段落A\n\n段落B\n\n段落A', repMid[0]!)).toBe(rep)
+
+    const repIns = manualDiffs(rep, '段落A\n\n新增段\n\n段落A\n\n段落A')
+    expect(repIns).toHaveLength(1)
+    expect(undoDiff('段落A\n\n新增段\n\n段落A\n\n段落A', repIns[0]!)).toBe(rep)
+
+    // b) 6,000-char single line with no newlines, 2 chars changed in middle (< 20ms, exact 2-char diff)
+    const bigLine = '甲乙丙丁戊己庚辛壬癸'.repeat(600)
+    const bigLineAfter = bigLine.slice(0, 3000) + '新改' + bigLine.slice(3002)
+    const t0 = performance.now()
+    const singleDiffs = manualDiffs(bigLine, bigLineAfter)
+    const singleMs = performance.now() - t0
+    expect(singleMs).toBeLessThan(20)
+    expect(singleDiffs).toHaveLength(1)
+    expect(singleDiffs[0]!.before).toHaveLength(2)
+    expect(singleDiffs[0]!.after).toBe('新改')
+    expect(undoDiff(bigLineAfter, singleDiffs[0]!)).toBe(bigLine)
+
+    // Mixed edit: adjacent short line changed + 6,000-char line mid 2 chars changed
+    const t1 = performance.now()
+    const mixDiffs = manualDiffs('标题行旧\n' + bigLine, '标题行新\n' + bigLineAfter)
+    const mixMs = performance.now() - t1
+    expect(mixMs).toBeLessThan(20)
+    expect(mixDiffs).toHaveLength(2)
+    expect(mixDiffs[1]!.after).toBe('新改')
+
+    // Mixed edit: short line inserted before 6,000-char line mid 2 chars changed
+    const t2 = performance.now()
+    const insDiffs = manualDiffs(bigLine, '新增短行\n' + bigLineAfter)
+    const insMs = performance.now() - t2
+    expect(insMs).toBeLessThan(20)
+    expect(insDiffs).toHaveLength(2)
+    expect(insDiffs[1]!.after).toBe('新改')
+
+    // c) Empty, full insert, full delete, and CRLF paragraph number
+    expect(manualDiffs('', '')).toEqual([])
+    const fullIns = manualDiffs('', '新增全部\r\n\r\n第二段')
+    expect(fullIns).toHaveLength(1)
+    expect(undoDiff('新增全部\r\n\r\n第二段', fullIns[0]!)).toBe('')
+    const fullDel = manualDiffs('原有全部\r\n\r\n第二段', '')
+    expect(fullDel).toHaveLength(1)
+    expect(undoDiff('', fullDel[0]!)).toBe('原有全部\r\n\r\n第二段')
+    const crlfDiffs = manualDiffs('第一段\r\n\r\n第二段原文\r\n\r\n第三段', '第一段\r\n\r\n第二段改写\r\n\r\n第三段')
+    expect(crlfDiffs).toHaveLength(1)
+    expect(crlfDiffs[0]!.paragraph).toBe(2)
+    expect(undoDiff('第一段\r\n\r\n第二段改写\r\n\r\n第三段', crlfDiffs[0]!)).toBe('第一段\r\n\r\n第二段原文\r\n\r\n第三段')
   })
 })

@@ -322,13 +322,26 @@ def test_bug4_image_sanitization_and_yaml_frontmatter_backend(make_client) -> No
     data_url = "data:image/png;base64,iVBORw0KGgo="
     assert markdown_json.sanitize_image_src(data_url) == data_url
 
-    # Unsafe image schemes blocked
+    # Unsafe image schemes (including case, whitespace, control chars, and HTML entity obfuscation) blocked
     for bad in (
         "javascript:alert(1)",
+        "JaVaScRiPt:alert(1)",
+        "  JAVASCRIPT:alert(1)  ",
         "java\tscript:alert(1)",
+        "java\nscript:alert(1)",
+        "java\x00script:alert(1)",
+        "j a v a s c r i p t : alert(1)",
         "vbscript:msgbox(1)",
+        "VbScRiPt:msgbox(1)",
+        "vb\tscript:msgbox(1)",
         "data:text/html,<script>alert(1)</script>",
+        "DATA:TEXT/HTML;base64,PHNjcmlwdD4=",
+        "data:image/svg+xml,<svg onload=alert(1)>",
         "data:image/svg+xml;base64,PHN2Zz4=",
+        "DATA:IMAGE/SVG+XML;base64,PHN2Zz4=",
+        "&#106;avascript:alert(1)",
+        "&#x6a;avascript:alert(1)",
+        "javascript&colon;alert(1)",
         "//evil.example.com/x.png",
         "file:///etc/passwd",
     ):
@@ -440,3 +453,128 @@ def test_bug5_backend_16k_diff_performance_and_accuracy() -> None:
     big_after = big.replace("版本号 v1.10", "版本号 v2.10", 1).replace("版本号 v1.30", "版本号 v2.30", 1)
     diffs = document.manual_diffs(big, big_after)
     assert len(diffs) == 2
+
+
+def test_review_hardening_diff_edge_cases() -> None:
+    def apply_ops(before: str, after: str, ops: list[tuple[str, int, int, int, int]]) -> str:
+        cur_b = 0
+        cur_a = 0
+        out: list[str] = []
+        for tag, i1, i2, j1, j2 in ops:
+            assert i1 == cur_b and j1 == cur_a
+            if tag == "equal":
+                assert before[i1:i2] == after[j1:j2]
+                out.append(before[i1:i2])
+            else:
+                out.append(after[j1:j2])
+            cur_b, cur_a = i2, j2
+        assert cur_b == len(before) and cur_a == len(after)
+        return "".join(out)
+
+    # a) Repeated identical paragraphs (short & >2000 chars)
+    rep = "段落A\n\n段落A\n\n段落A"
+    for b, a, expected_non_eq in [
+        (rep, "段落A\n\n段落B\n\n段落A", 1),
+        (rep, "段落A\n\n新增段\n\n段落A\n\n段落A", 1),
+        (
+            ("段落A" * 150 + "\n\n") * 5,
+            ("段落X" + "段落A" * 149 + "\n\n") + ("段落A" * 150 + "\n\n") * 3 + ("段落A" * 149 + "段落Y\n\n"),
+            2,
+        ),
+    ]:
+        ops = document.opcodes(b, a)
+        assert apply_ops(b, a, ops) == a
+        assert sum(1 for op in ops if op[0] != "equal") == expected_non_eq
+
+    # b) Single 6,000-char line without newlines, 2 chars modified in middle (<20ms, exact 2-char diff)
+    big_line = "甲乙丙丁戊己庚辛壬癸" * 600
+    big_line_after = big_line[:3000] + "新改" + big_line[3002:]
+    t0 = time.perf_counter()
+    ops_single = document.opcodes(big_line, big_line_after)
+    elapsed_single = (time.perf_counter() - t0) * 1000
+    assert elapsed_single < 20.0, f"6k single line took {elapsed_single:.2f}ms"
+    assert apply_ops(big_line, big_line_after, ops_single) == big_line_after
+    assert [o for o in ops_single if o[0] != "equal"] == [("replace", 3000, 3002, 3000, 3002)]
+
+    # Mixed edit: adjacent short line modified + 6,000-char line mid 2 chars modified
+    b_mix = "标题行旧\n" + big_line
+    a_mix = "标题行新\n" + big_line_after
+    t0 = time.perf_counter()
+    ops_mix = document.opcodes(b_mix, a_mix)
+    elapsed_mix = (time.perf_counter() - t0) * 1000
+    assert elapsed_mix < 20.0, f"6k mixed line took {elapsed_mix:.2f}ms"
+    assert apply_ops(b_mix, a_mix, ops_mix) == a_mix
+    mix_non_eq = [o for o in ops_mix if o[0] != "equal"]
+    assert len(mix_non_eq) == 2
+    assert mix_non_eq[-1] == ("replace", 3005, 3007, 3005, 3007)
+
+    # Mixed edit: short line inserted before 6,000-char line mid 2 chars modified
+    a_ins = "新增短行\n" + big_line_after
+    t0 = time.perf_counter()
+    ops_ins = document.opcodes(big_line, a_ins)
+    elapsed_ins = (time.perf_counter() - t0) * 1000
+    assert elapsed_ins < 20.0, f"6k insert+edit took {elapsed_ins:.2f}ms"
+    assert apply_ops(big_line, a_ins, ops_ins) == a_ins
+    ins_non_eq = [o for o in ops_ins if o[0] != "equal"]
+    assert len(ins_non_eq) == 2
+    assert ins_non_eq[-1] == ("replace", 3000, 3002, 3005, 3007)
+
+    # c) Empty, full delete, full insert, and CRLF paragraph counting
+    assert document.opcodes("", "") == []
+    assert document.manual_diffs("", "") == []
+    full_ins = document.manual_diffs("", "新增全部\r\n\r\n第二段")
+    assert len(full_ins) == 1 and full_ins[0]["after"] == "新增全部\r\n\r\n第二段"
+    full_del = document.manual_diffs("原有全部\r\n\r\n第二段", "")
+    assert len(full_del) == 1 and full_del[0]["before"] == "原有全部\r\n\r\n第二段"
+    crlf_diffs = document.manual_diffs(
+        "第一段\r\n\r\n第二段原文\r\n\r\n第三段", "第一段\r\n\r\n第二段改写\r\n\r\n第三段"
+    )
+    assert len(crlf_diffs) == 1
+    assert crlf_diffs[0]["before"] == "原文"
+    assert crlf_diffs[0]["after"] == "改写"
+    assert crlf_diffs[0]["paragraph"] == 2
+
+
+def test_review_hardening_frontmatter_offsets_and_marks() -> None:
+    for closing in ("---", "..."):
+        for gap_count in (0, 1, 2):
+            gap = "\r\n" * gap_count
+            md = (
+                f"\ufeff---\r\n"
+                f"title: 架构演进\r\n"
+                f"author: 测试\r\n"
+                f"{closing}\r\n"
+                f"{gap}"
+                f"# 架构演进\r\n\r\n"
+                f"正文讨论架构演进细节。\r\n"
+            )
+            fm, rest = markdown_json.extract_frontmatter(md)
+            assert fm is not None
+            assert fm["closing"] == closing
+            assert fm["raw"].startswith("\ufeff---\r\n")
+            assert fm["raw"].endswith(f"{closing}\r\n")
+            assert md[fm["end_offset"] :] == rest
+            assert rest.startswith(gap + "# 架构演进")
+
+            tree = markdown_json.parse(md, [])
+            assert tree["content"][0]["type"] == "frontmatter"
+            assert tree["content"][0]["attrs"]["closing"] == closing
+            # Put highlight mark on body heading '架构演进' (which duplicates YAML title!)
+            tree["content"][1]["content"][0]["marks"] = [{"type": "highlight", "attrs": {"color": "#ffef9f"}}]
+            marks = document.semantic_marks(tree, md)
+            expected_start = md.index("# 架构演进") + 2
+            assert len(marks) == 1
+            assert marks[0]["start"] == expected_start
+            assert marks[0]["end"] == expected_start + len("架构演进")
+
+            exported = document.export_markdown(md, tree, keep=True)
+            assert exported.startswith(fm["raw"] + gap + "# <span ")
+            assert "title: 架构演进" in exported[: fm["end_offset"]]
+
+            # replace_json on duplicated word in body must NOT mutate YAML frontmatter
+            body_word_pos = md.index("正文讨论架构演进") + 4
+            rebuilt = document.replace_json(tree, md, body_word_pos, body_word_pos + 4, "系统升级")
+            assert rebuilt is not None
+            assert rebuilt["content"][0]["content"][0]["text"] == "title: 架构演进\nauthor: 测试"
+            assert rebuilt["content"][1]["content"][0]["text"] == "架构演进"
+            assert rebuilt["content"][2]["content"][0]["text"] == "正文讨论系统升级细节。"

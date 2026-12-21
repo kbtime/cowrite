@@ -23,11 +23,11 @@ function inlineParts(rawBefore:string,rawAfter:string):{value:string;added?:bool
  const minLen=Math.min(before.length,after.length)
  let p=0
  while(p<minLen&&before.charCodeAt(p)===after.charCodeAt(p))p++
- if(p>0&&p<before.length&&before.charCodeAt(p)>=0xdc00&&before.charCodeAt(p)<=0xdfff)p--
+ if(p>0&&((p<before.length&&before.charCodeAt(p)>=0xdc00&&before.charCodeAt(p)<=0xdfff)||(p<after.length&&after.charCodeAt(p)>=0xdc00&&after.charCodeAt(p)<=0xdfff)||before.charCodeAt(p-1)>=0xd800&&before.charCodeAt(p-1)<=0xdbff||after.charCodeAt(p-1)>=0xd800&&after.charCodeAt(p-1)<=0xdbff))p--
  let s=0
  const maxS=minLen-p
  while(s<maxS&&before.charCodeAt(before.length-1-s)===after.charCodeAt(after.length-1-s))s++
- if(s>0&&before.length-s<before.length&&before.charCodeAt(before.length-s)>=0xdc00&&before.charCodeAt(before.length-s)<=0xdfff)s--
+ if(s>0&&((before.length-s<before.length&&before.charCodeAt(before.length-s)>=0xdc00&&before.charCodeAt(before.length-s)<=0xdfff)||(after.length-s<after.length&&after.charCodeAt(after.length-s)>=0xdc00&&after.charCodeAt(after.length-s)<=0xdfff)))s--
  const bMid=before.slice(p,before.length-s),aMid=after.slice(p,after.length-s)
  const out:{value:string;added?:boolean;removed?:boolean}[]=[]
  if(p>0)out.push({value:before.slice(0,p)})

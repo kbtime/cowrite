@@ -1,6 +1,7 @@
 """Rebuild a loadable editor tree and restore only proven unchanged mark ranges."""
 
 import copy
+import html
 import re
 
 from markdown_it import MarkdownIt
@@ -15,6 +16,24 @@ _YAML_KEY_RE = re.compile(
 )
 
 
+def _is_safe_image_src(trimmed: str) -> bool:
+    if not trimmed:
+        return False
+    compact = _CTRL_WS_RE.sub("", trimmed)
+    if not compact or compact.startswith("//"):
+        return False
+    if compact.lower().startswith(("http://", "https://")):
+        return bool(re.match(r"^https?://", trimmed, re.IGNORECASE) and not re.search(r"[\x00-\x1f\x7f]", trimmed))
+    if _SAFE_DATA_IMAGE_RE.match(trimmed) and not re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", trimmed):
+        return True
+    if re.match(r"^(?:/(?!\/)|\./|\.\./)", trimmed):
+        return not re.search(r"[\x00-\x1f\x7f]", trimmed)
+    m = re.search(r"[:/?#]", compact)
+    if m is None or compact[m.start()] != ":":
+        return not re.search(r"[\x00-\x1f\x7f]", trimmed)
+    return False
+
+
 def sanitize_image_src(raw: str | None) -> str:
     """Allow http(s), safe raster base64 data URIs, and relative paths; block XSS schemes."""
     if not isinstance(raw, str):
@@ -22,23 +41,10 @@ def sanitize_image_src(raw: str | None) -> str:
     trimmed = raw.strip()
     if not trimmed:
         return ""
-    compact = _CTRL_WS_RE.sub("", trimmed)
-    if not compact or compact.startswith("//"):
+    unescaped = html.unescape(trimmed).strip()
+    if not _is_safe_image_src(trimmed) or not _is_safe_image_src(unescaped):
         return ""
-    if compact.lower().startswith(("http://", "https://")):
-        return (
-            trimmed
-            if re.match(r"^https?://", trimmed, re.IGNORECASE) and not re.search(r"[\x00-\x1f\x7f]", trimmed)
-            else ""
-        )
-    if _SAFE_DATA_IMAGE_RE.match(trimmed) and not re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", trimmed):
-        return trimmed
-    if re.match(r"^(?:/(?!\/)|\./|\.\./)", trimmed):
-        return trimmed if not re.search(r"[\x00-\x1f\x7f]", trimmed) else ""
-    m = re.search(r"[:/?#]", compact)
-    if m is None or compact[m.start()] != ":":
-        return trimmed if not re.search(r"[\x00-\x1f\x7f]", trimmed) else ""
-    return ""
+    return trimmed
 
 
 def _advance_flow_depth(text: str, depth: int) -> int:
@@ -106,7 +112,16 @@ def extract_frontmatter(markdown: str) -> tuple[dict | None, str]:
     raw_body = match.group(1)
     closing = match.group(2) or "---"
     body_lf = (raw_body or "").replace("\r\n", "\n")
-    return {"text": body_lf, "closing": closing, "empty": raw_body is None}, markdown[match.end() :]
+    return (
+        {
+            "text": body_lf,
+            "closing": closing,
+            "empty": raw_body is None,
+            "raw": match.group(0),
+            "end_offset": match.end(),
+        },
+        markdown[match.end() :],
+    )
 
 
 def canonical_equivalence_key(markdown: str) -> tuple[str | None, str]:
