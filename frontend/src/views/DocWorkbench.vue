@@ -16,11 +16,12 @@ import {createLivePoller} from '../workbench/liveSync'
 import {stripReviewMarks} from '../workbench/markdownClean'
 import {documentSession,type DocumentSession} from '../workbench/session'
 import {docRoutePath,publicBaseUrl} from '../runtimeConfig'
-import {type Annotation,type Doc,type DocStatus,type Folder,type Model,type Summary} from '../workbench/types'
+import {resolveDocSourceLabel,sourceIcons,type Annotation,type Doc,type DocStatus,type Folder,type Model,type Summary} from '../workbench/types'
 const reviewUrl=(doc:Doc)=>/^https?:\/\//.test(doc.review_url||'')?doc.review_url:`${publicBaseUrl()}${docRoutePath(doc.id)}`
 import '../workbench/cowrite.css'
 const route=useRoute(),router=useRouter(),id=String(route.params.docId||route.params.id||'')
 const controller=shallowRef<DocumentSession>(),state=computed(()=>controller.value?.state)
+const docSourceLabel=computed(()=>state.value?resolveDocSourceLabel(state.value.doc):'')
 const error=ref(''),notice=ref(''),noticeTone=ref<'info'|'warning'>('info'),loading=ref(true),source=ref(false),history=ref(false),downloadOpen=ref(false),downloadStripMarks=ref(true),downloadBusy=ref(false),copiedClean=ref(false),mobileRevisions=ref(false),switcher=ref(false),active=ref(''),hasSelection=ref(false)
 const editor=ref<InstanceType<typeof CoEditor>|null>(null),pane=ref<InstanceType<typeof CoRevisionPane>|null>(null),mobilePane=ref<InstanceType<typeof CoRevisionPane>|null>(null)
 const instructionInput=ref<HTMLTextAreaElement|null>(null)
@@ -725,6 +726,11 @@ function showHistory(){flush();history.value=true}
       <option value="finalized">已定稿</option>
      </select>
     </label>
+    <div class="co-meta-field co-meta-source" data-doc-source :title="docSourceLabel">
+     <SourceIcon :name="sourceIcons[state.doc.source_type]"/>
+     <span class="co-meta-label">来源</span>
+     <span class="co-meta-source-value">{{docSourceLabel}}</span>
+    </div>
     <label class="co-meta-field">
      <SourceIcon name="docs-folder"/>
      <span class="co-meta-label">文件夹</span>

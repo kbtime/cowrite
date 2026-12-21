@@ -19,8 +19,10 @@ from app.config import Settings
 from app.core.llm_config import resolve_llm_config
 from app.db import sqlite
 from app.deps import (
+    ActorContext,
     CurrentUser,
     dual_actor,
+    dual_actor_context,
     get_clock,
     get_db,
     get_settings,
@@ -35,6 +37,7 @@ log = logging.getLogger("cowrite.docs")
 
 read_actor = dual_actor("docs:read")
 write_actor = dual_actor("docs:write")
+write_actor_ctx = dual_actor_context("docs:write")
 
 VALID_DOC_PAGE_SIZES = frozenset({20, 50})
 CLI_ASSETS_DIR = Path(__file__).resolve().parent.parent / "cli_assets"
@@ -184,12 +187,19 @@ def list_docs(
 def create_doc(
     body: s.Create,
     background_tasks: BackgroundTasks,
-    actor: str = Depends(write_actor),
+    actor: ActorContext = Depends(write_actor_ctx),
     db: sqlite3.Connection = Depends(get_db),
     settings: Settings = Depends(get_settings),
     clock: Clock = Depends(get_clock),
 ):
-    doc = service.create(db, body, "bot_push" if actor == "bot" else "manual", settings, clock)
+    doc = service.create(
+        db,
+        body,
+        "bot_push" if actor.role == "bot" else "manual",
+        settings,
+        clock,
+        token_name=actor.token_name,
+    )
     _schedule_auto_tag(background_tasks, db, settings, clock, doc)
     return doc
 
@@ -468,17 +478,23 @@ def batch_annotations(
 def proposals(
     doc_id: str,
     body: s.Proposals,
-    _: str = Depends(write_actor),
+    actor: ActorContext = Depends(write_actor_ctx),
     db: sqlite3.Connection = Depends(get_db),
     settings: Settings = Depends(get_settings),
     clock: Clock = Depends(get_clock),
 ):
+    raw_model = (body.model or "").strip()
+    clean_token_name = service.normalize_source_name(actor.token_name)
+    if clean_token_name and raw_model.lower() in {"", "agent", "agent-cli"}:
+        proposal_model = clean_token_name
+    else:
+        proposal_model = raw_model or "agent"
     return service.store_proposals(
         db,
         doc_id,
         body.revision,
         body.proposals,
-        body.model or "agent",
+        proposal_model,
         settings,
         clock,
         content_revision=body.content_revision,

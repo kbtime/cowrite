@@ -1,6 +1,6 @@
 [project]
 name = "cowrite"
-version = "1.0.2"
+version = "1.0.3"
 description = "CoWrite (双写) standalone human-AI Markdown review and revision workbench"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }

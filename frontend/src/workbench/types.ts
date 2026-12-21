@@ -183,10 +183,33 @@ export const statusLabels: Record<DocStatus, string> = {
 }
 
 export const sourceLabels: Record<string, string> = {
-  manual: '新建',
-  upload: '上传',
+  manual: '网页新建',
+  upload: '本地上传',
   ai_draft: 'AI 起草',
-  bot_push: 'Agent 推送',
+  bot_push: 'Agent',
+}
+
+export const sourceIcons: Record<DocSource, string> = {
+  manual: 'docs-pen',
+  upload: 'docs-upload',
+  ai_draft: 'docs-ai',
+  bot_push: 'docs-bot',
+}
+
+export function resolveDocSourceLabel(doc: Pick<Summary, 'source_type' | 'source_meta'>): string {
+  if (doc.source_type === 'upload') return '本地上传'
+  if (doc.source_type === 'manual') return '网页新建'
+  if (doc.source_type === 'ai_draft') return 'AI 起草'
+  if (doc.source_type === 'bot_push') {
+    const meta = doc.source_meta
+    for (const raw of [meta?.agent, meta?.source_agent, meta?.token_name]) {
+      if (typeof raw !== 'string') continue
+      const cleaned = raw.trim()
+      if (cleaned) return cleaned
+    }
+    return 'Agent'
+  }
+  return sourceLabels[doc.source_type] || String(doc.source_type || '')
 }
 
 export function statusLabel(item: Pick<Summary, 'status'>): string {

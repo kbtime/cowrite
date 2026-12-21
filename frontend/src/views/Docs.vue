@@ -13,7 +13,7 @@ import {createFolder,deleteFolder,docsPath,getDocs,getListSync,updateFolder} fro
 import {listQuery,listState,pageNumbers,validateUpload,type ListState} from '../workbench/list'
 import {createLivePoller} from '../workbench/liveSync'
 import {docRoutePath,publicBaseUrl} from '../runtimeConfig'
-import {dateLabel,sourceLabels,statusLabel,type Doc,type Folder,type Listing,type ListSync,type Model,type Summary} from '../workbench/types'
+import {dateLabel,resolveDocSourceLabel,sourceIcons,statusLabel,type Doc,type Folder,type Listing,type ListSync,type Model,type Summary} from '../workbench/types'
 const reviewUrl=(doc:Summary)=>/^https?:\/\//.test(doc.review_url||'')?doc.review_url:`${publicBaseUrl()}${docRoutePath(doc.id)}`
 import '../workbench/cowrite.css'
 const route=useRoute(),router=useRouter()
@@ -35,7 +35,6 @@ const pages=computed(()=>Math.max(1,Math.ceil((data.value?.total||0)/state.value
 const pageItems=computed(()=>pageNumbers(state.value.page,pages.value))
 const range=computed(()=>data.value?.total?String((state.value.page-1)*state.value.page_size+1)+'–'+Math.min(state.value.page*state.value.page_size,data.value.total):'0')
 const statuses=[{key:'',label:'全部'},{key:'pending_review',label:'待审'},{key:'revising',label:'修订中'},{key:'finalized',label:'已定稿'}]
-const sourceIcons={manual:'docs-pen',upload:'docs-upload',ai_draft:'docs-ai',bot_push:'docs-bot'}
 const folders=computed<Folder[]>(()=>data.value?.folders||[])
 const rootFolders=computed(()=>folders.value.filter(f=>!f.parent_id))
 const childrenOf=(parentId:string)=>folders.value.filter(f=>f.parent_id===parentId)
@@ -305,7 +304,7 @@ onBeforeUnmount(()=>{poller.stop();controller?.abort();clearTimeout(searchTimer)
          </div>
         </div>
         <span class="co-state" :class="{'co-state-ok':doc.status==='finalized','co-state-review':doc.status==='pending_review','co-state-revising':doc.status==='revising'}">{{statusLabel(doc)}}</span>
-        <span class="co-source"><SourceIcon :name="sourceIcons[doc.source_type]"/>{{sourceLabels[doc.source_type]}}</span>
+        <span class="co-source" data-doc-source :title="resolveDocSourceLabel(doc)"><SourceIcon :name="sourceIcons[doc.source_type]"/><span class="co-source-text">{{resolveDocSourceLabel(doc)}}</span></span>
         <span class="co-pending">{{doc.pending_count}} <span class="co-mobile-label">条待处理</span></span>
         <time class="co-time" :datetime="doc.updated_at">{{dateLabel(doc.updated_at)}}</time>
         <div class="co-row-actions"><button class="co-icon" :aria-label="'复制 '+doc.title+' 的链接'" @click="copy(doc)"><SourceIcon name="docs-linkDoc"/></button><button class="co-icon co-danger" :aria-label="'删除 '+doc.title" @click="remove=doc"><SourceIcon name="docs-trash"/></button></div>
