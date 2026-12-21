@@ -619,14 +619,52 @@ def _update_baseline_for_diff(baseline: str, old: str, new: str) -> str:
     return updated
 
 
-def create(db, body: Create, source, settings, clock) -> dict:
+MAX_SOURCE_AGENT_LEN = 40
+
+
+def normalize_source_name(raw: str | None, max_len: int = MAX_SOURCE_AGENT_LEN) -> str:
+    if not isinstance(raw, str):
+        return ""
+    cleaned = re.sub(r"[\r\n\t]+", " ", raw)
+    cleaned = "".join(ch for ch in cleaned if ord(ch) >= 32 and ord(ch) != 127)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:max_len].strip()
+
+
+def normalize_doc_source_meta(
+    source_meta: dict[str, str] | None,
+    source: str,
+    *,
+    token_name: str = "",
+) -> dict[str, str]:
+    meta = dict(source_meta or {})
+    clean_token_name = normalize_source_name(token_name)
+
+    for key in ("agent", "source_agent", "token_name"):
+        if key in meta:
+            cleaned = normalize_source_name(meta[key])
+            if cleaned:
+                meta[key] = cleaned
+            else:
+                meta.pop(key, None)
+
+    if source == "bot_push" and clean_token_name:
+        meta["token_name"] = clean_token_name
+        if not meta.get("agent") and not meta.get("source_agent"):
+            meta["agent"] = clean_token_name
+
+    return meta
+
+
+def create(db, body: Create, source, settings, clock, *, token_name: str = "") -> dict:
     title = body.title.strip()
     if not title:
         _, body_md = markdown_json.extract_frontmatter(body.content_md)
         h1 = re.search(r"^#\s+(.+?)\s*#*\s*$", body_md, re.M)
         title = h1.group(1)[:300] if h1 else "未命名文档"
     doc_id, now = uid("doc_"), clock.now_iso()
-    meta = json.dumps(body.source_meta, ensure_ascii=False)
+    normalized_meta = normalize_doc_source_meta(body.source_meta, source, token_name=token_name)
+    meta = json.dumps(normalized_meta, ensure_ascii=False)
     if len(meta.encode()) > 16000:
         raise ApiError(422, "metadata_too_large", "来源信息过大")
     tags_json = json.dumps(body.tags, ensure_ascii=False)

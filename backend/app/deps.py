@@ -7,6 +7,7 @@ import json
 import sqlite3
 from collections.abc import Iterator
 from dataclasses import dataclass
+from typing import Literal
 from urllib.parse import urlsplit
 
 from fastapi import Depends, Request
@@ -41,6 +42,14 @@ class AgentTokenInfo:
     name: str
     agent_name: str
     scopes: frozenset[str]
+
+
+@dataclass(frozen=True)
+class ActorContext:
+    role: Literal["bot", "admin"]
+    token_id: int | None = None
+    token_name: str = ""
+    token_agent_name: str = ""
 
 
 def get_settings(request: Request) -> Settings:
@@ -222,31 +231,45 @@ def touch_agent_token(db: sqlite3.Connection, token_id: int, clock: Clock) -> No
     db.commit()
 
 
-def dual_actor(required_scope: str):
+def dual_actor_context(required_scope: str):
     def actor(
         request: Request,
         db: sqlite3.Connection = Depends(get_db),
         settings: Settings = Depends(get_settings),
         clock: Clock = Depends(get_clock),
-    ) -> str:
+    ) -> ActorContext:
         header = request.headers.get("authorization")
         if header is not None:
             token = resolve_agent_token(db, header)
             if not has_scope(token.scopes, required_scope):
                 raise ApiError(403, "forbidden", f"Token 缺少所需权限 ({required_scope})")
             touch_agent_token(db, token.id, clock)
-            return "bot"
+            return ActorContext(
+                role="bot",
+                token_id=token.id,
+                token_name=token.name,
+                token_agent_name=token.agent_name,
+            )
         if settings.cowrite_auth_mode == "local":
             verify_cookie_csrf(request)
             if (request.headers.get(CLIENT_HEADER_NAME) or "").strip().lower() == "cli":
-                return "bot"
-            return "admin"
+                return ActorContext(role="bot")
+            return ActorContext(role="admin")
         user = session_user(request, db, clock)
         if user is None:
             raise ApiError(401, "unauthorized", "请先登录")
         if user.role != "admin":
             raise ApiError(403, "forbidden", "仅管理员可执行此操作")
         verify_cookie_csrf(request)
-        return "admin"
+        return ActorContext(role="admin")
+
+    return actor
+
+
+def dual_actor(required_scope: str):
+    actor_ctx = dual_actor_context(required_scope)
+
+    def actor(ctx: ActorContext = Depends(actor_ctx)) -> str:
+        return ctx.role
 
     return actor

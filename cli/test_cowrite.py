@@ -323,14 +323,14 @@ class TestCowriteCLI(unittest.TestCase):
             finally:
                 os.chdir(cwd_before)
 
-    def test_cli_version_is_1_0_2(self) -> None:
-        self.assertEqual(cowrite.VERSION, "1.0.2")
+    def test_cli_version_is_1_0_3(self) -> None:
+        self.assertEqual(cowrite.VERSION, "1.0.3")
         buf = io.StringIO()
         with mock.patch("sys.stdout", buf):
             with self.assertRaises(SystemExit) as ctx:
                 cowrite.main(["--version"])
         self.assertEqual(ctx.exception.code, 0)
-        self.assertEqual(buf.getvalue().strip(), "cowrite-cli 1.0.2")
+        self.assertEqual(buf.getvalue().strip(), "cowrite-cli 1.0.3")
 
 
 if __name__ == "__main__":
