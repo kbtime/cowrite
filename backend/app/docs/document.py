@@ -3,6 +3,7 @@
 import copy
 import difflib
 import re
+from bisect import bisect_left
 from html import escape
 
 COLORS = {"#ffe0db": "red", "#ffef9f": "yellow", "#ccf1dd": "green"}
@@ -12,7 +13,7 @@ _FINE_AREA_LIMIT = 400_000
 _FINE_BUDGET_CHARS = 60_000
 _SENTENCE_RE = re.compile(r"[^，。！？；,.!?;:\n]+[，。！？；,.!?;:\n]*|\n+|[\s\S]")
 _LINE_GROUP_RE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)+|[^\r\n]+")
-_INLINE_MARKDOWN_SYNTAX_RE = re.compile(r"[\n*_~#`|\[<\\]")
+_INLINE_MARKDOWN_SYNTAX_RE = re.compile(r"[\n*_~#`|\[<\\&]")
 _COWRITE_COMMENT_RE = re.compile(r"<!--\s*cowrite[\s\S]*?-->")
 _REVIEW_TAG_RE = re.compile(r'<(/?)(span|mark|u)(?=[\s>/])((?:"[^"]*"|\'[^\']*\'|[^>"\'])*)>', re.IGNORECASE)
 _HTML_ATTR_RE = re.compile(r"""([A-Za-z_:][A-Za-z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?""")
@@ -468,6 +469,49 @@ def _mark_from_kind(kind: str) -> dict:
     return {"type": kind} if kind in MARKS else {"type": "highlight", "attrs": {"color": _COLOR_BY_KIND[kind]}}
 
 
+def _clip_interval_against_atomics(a: int, b: int, atomics: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Drop partial overlaps with atomic HTML entities or backslash escapes."""
+    if a >= b:
+        return []
+    if not atomics:
+        return [(a, b)]
+    idx = bisect_left(atomics, (a, 0))
+    if idx > 0 and atomics[idx - 1][1] > a:
+        idx -= 1
+    out: list[tuple[int, int]] = []
+    cur = a
+    n = len(atomics)
+    while idx < n and atomics[idx][0] < b:
+        as_, ae = atomics[idx]
+        if a <= as_ and ae <= b:
+            idx += 1
+            continue
+        if cur < as_:
+            out.append((cur, as_))
+        if ae > cur:
+            cur = ae
+        if cur >= b:
+            return out
+        idx += 1
+    if cur < b:
+        out.append((cur, b))
+    return out
+
+
+def _append_preserved_mark(
+    preserved: list[dict],
+    a: int,
+    b: int,
+    shift: int,
+    mark: dict,
+    old_atomics: list[tuple[int, int]],
+    new_atomics: list[tuple[int, int]],
+) -> None:
+    for ca, cb in _clip_interval_against_atomics(a, b, old_atomics):
+        for ta, tb in _clip_interval_against_atomics(ca + shift, cb + shift, new_atomics):
+            preserved.append({"start": ta, "end": tb, "mark": mark})
+
+
 def replace_json(tree: dict | None, old: str, start: int, end: int, replacement: str) -> dict | None:
     """Replace a plain leaf once, or parse structure and restore unchanged marks.
 
@@ -475,6 +519,7 @@ def replace_json(tree: dict | None, old: str, start: int, end: int, replacement:
     review semantics in storage before any client reloads the document.
     """
     from app.docs.markdown_json import (
+        atomic_raw_ranges,
         block_has_body_nodes,
         body_block_spans,
         extract_frontmatter,
@@ -493,7 +538,12 @@ def replace_json(tree: dict | None, old: str, start: int, end: int, replacement:
         for tag, left, right, new_left, _ in opcodes(old[start:end], replacement)
         if tag == "equal"
     ]
-    preserved = []
+    old_blocks_cache: list[dict] | None = None
+    old_atomics: list[tuple[int, int]] = []
+    if "&" in old or "\\" in old:
+        old_blocks_cache, _flat, _imgs = body_block_spans(old)
+        old_atomics = atomic_raw_ranges(old_blocks_cache)
+    raw_candidates: list[tuple[int, int, int, dict]] = []
     for item in semantic_marks(tree, old):
         left, right = item["start"], item["end"]
         if left is None:
@@ -509,7 +559,14 @@ def replace_json(tree: dict | None, old: str, start: int, end: int, replacement:
         for a, b, shift in segments:
             a, b = max(left, a), min(right, b)
             if a < b:
-                preserved.append({"start": a + shift, "end": b + shift, "mark": mark})
+                raw_candidates.append((a, b, shift, mark))
+    new_atomics: list[tuple[int, int]] = []
+    if raw_candidates and ("&" in new or "\\" in new):
+        new_blocks, _nf, _ni = body_block_spans(new)
+        new_atomics = atomic_raw_ranges(new_blocks)
+    preserved = []
+    for a, b, shift, mark in raw_candidates:
+        _append_preserved_mark(preserved, a, b, shift, mark, old_atomics, new_atomics)
     if not tree:
         return parse(new, preserved)
     can_fast = (
@@ -518,7 +575,9 @@ def replace_json(tree: dict | None, old: str, start: int, end: int, replacement:
         and (bool(replacement) or not re.search(r"[*_~]", old[max(0, start - 2) : end + 2]))
     )
     if can_fast:
-        all_blocks, _flat_spans, _image_spans = body_block_spans(old)
+        if old_blocks_cache is None:
+            old_blocks_cache, _flat_spans, _image_spans = body_block_spans(old)
+        all_blocks = old_blocks_cache
         resolved = resolve_tree_blocks(tree, all_blocks)
         if resolved is not None:
             blocks, filter_body = resolved
@@ -599,6 +658,7 @@ def replace_json(tree: dict | None, old: str, start: int, end: int, replacement:
 def remap_json(tree: dict | None, old: str, new: str) -> dict:
     """Single-pass O(N) tree remap for multi-point edits, retaining unchanged review marks."""
     from app.docs.markdown_json import (
+        atomic_raw_ranges,
         block_has_body_nodes,
         body_block_spans,
         extract_frontmatter,
@@ -616,6 +676,7 @@ def remap_json(tree: dict | None, old: str, new: str) -> dict:
     if not changes:
         return copy.deepcopy(tree) if tree is not None else parse(new, [])
 
+    old_blocks_cache: list[dict] | None = None
     if tree is not None:
         fm, _ = extract_frontmatter(old)
         fm_end = int(fm["end_offset"]) if fm is not None else 0
@@ -626,7 +687,8 @@ def remap_json(tree: dict | None, old: str, new: str) -> dict:
             for i1, i2, j1, j2 in changes
         )
         if all_plain:
-            all_blocks, _flat_spans, _image_spans = body_block_spans(old)
+            old_blocks_cache, _flat_spans, _image_spans = body_block_spans(old)
+            all_blocks = old_blocks_cache
             resolved = resolve_tree_blocks(tree, all_blocks)
             if resolved is not None:
                 blocks, filter_body = resolved
@@ -743,25 +805,35 @@ def remap_json(tree: dict | None, old: str, new: str) -> dict:
             (m for m in semantic_marks(tree, old) if m["start"] is not None and m["end"] is not None),
             key=lambda m: (m["start"], m["end"]),
         )
-        eq_ops = [(i1, i2, j1 - i1) for tag, i1, i2, j1, _ in ops if tag == "equal"]
-        e_idx = 0
-        n_eq = len(eq_ops)
-        for item in marks:
-            kind = item["type"]
-            if kind in {"bold", "italic", "strike"}:
-                continue
-            left, right = item["start"], item["end"]
-            while e_idx < n_eq and eq_ops[e_idx][1] <= left:
-                e_idx += 1
-            mark = _mark_from_kind(kind)
-            k = e_idx
-            while k < n_eq and eq_ops[k][0] < right:
-                ea, eb, shift = eq_ops[k]
-                a = left if left > ea else ea
-                b = right if right < eb else eb
-                if a < b:
-                    preserved.append({"start": a + shift, "end": b + shift, "mark": mark})
-                k += 1
+        if marks:
+            old_atomics: list[tuple[int, int]] = []
+            if "&" in old or "\\" in old:
+                if old_blocks_cache is None:
+                    old_blocks_cache, _of, _oi = body_block_spans(old)
+                old_atomics = atomic_raw_ranges(old_blocks_cache)
+            new_atomics: list[tuple[int, int]] = []
+            if "&" in new or "\\" in new:
+                new_blocks, _nf, _ni = body_block_spans(new)
+                new_atomics = atomic_raw_ranges(new_blocks)
+            eq_ops = [(i1, i2, j1 - i1) for tag, i1, i2, j1, _ in ops if tag == "equal"]
+            e_idx = 0
+            n_eq = len(eq_ops)
+            for item in marks:
+                kind = item["type"]
+                if kind in {"bold", "italic", "strike"}:
+                    continue
+                left, right = item["start"], item["end"]
+                while e_idx < n_eq and eq_ops[e_idx][1] <= left:
+                    e_idx += 1
+                mark = _mark_from_kind(kind)
+                k = e_idx
+                while k < n_eq and eq_ops[k][0] < right:
+                    ea, eb, shift = eq_ops[k]
+                    a = left if left > ea else ea
+                    b = right if right < eb else eb
+                    if a < b:
+                        _append_preserved_mark(preserved, a, b, shift, mark, old_atomics, new_atomics)
+                    k += 1
 
     return parse(new, preserved)
 

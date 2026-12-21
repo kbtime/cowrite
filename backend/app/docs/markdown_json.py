@@ -407,23 +407,27 @@ def _match_raw_text_from(
             if em is not None:
                 raw_ent = em.group(0)
                 unescaped = html.unescape(raw_ent)
-                if unescaped and unescaped != raw_ent and decoded.startswith(unescaped, d):
-                    flush_lit(r, d)
-                    runs.append((unescaped, r, em.end(), True))
-                    r = em.end()
-                    d += len(unescaped)
-                    continue
+                if unescaped and unescaped != raw_ent:
+                    if decoded.startswith(unescaped, d):
+                        flush_lit(r, d)
+                        runs.append((unescaped, r, em.end(), True))
+                        r = em.end()
+                        d += len(unescaped)
+                        continue
+                    return None
+        if text[r] == "\\" and r + 1 < limit and text[r + 1] in _ASCII_PUNCT:
+            if text[r + 1] == decoded[d]:
+                flush_lit(r, d)
+                runs.append((decoded[d], r, r + 2, True))
+                r += 2
+                d += 1
+                continue
+            return None
         if text[r] == decoded[d]:
             if lit_r is None:
                 lit_r = r
                 lit_d = d
             r += 1
-            d += 1
-            continue
-        if text[r] == "\\" and r + 1 < limit and text[r + 1] in _ASCII_PUNCT and text[r + 1] == decoded[d]:
-            flush_lit(r, d)
-            runs.append((decoded[d], r, r + 2, True))
-            r += 2
             d += 1
             continue
         return None
@@ -569,12 +573,94 @@ def _empty_block(start: int, end: int) -> dict:
     return {"runs": [], "image_spans": [], "start": start, "end": end, "unprovable": False}
 
 
+def _strip_line_block_prefix(
+    markdown: str,
+    line_start: int,
+    line_end: int,
+    line_idx: int,
+    containers: list[tuple[str, int, str]],
+) -> tuple[int, int] | None:
+    """Strip Markdown container prefixes from a single source line while preserving offsets."""
+    content_end = line_end
+    if content_end > line_start and markdown[content_end - 1] == "\n":
+        content_end -= 1
+        if content_end > line_start and markdown[content_end - 1] == "\r":
+            content_end -= 1
+    pos = line_start
+    for c_kind, c_start_line, c_markup in containers:
+        if c_kind == "blockquote":
+            m = re.match(r" {0,3}>[ \t]?", markdown[pos:content_end])
+            if m is not None:
+                pos += m.end()
+            elif line_idx == c_start_line:
+                return None
+        elif c_kind == "bullet_item":
+            if line_idx == c_start_line:
+                m = re.match(rf" {{0,3}}{re.escape(c_markup)}(?:[ \t]+|$)", markdown[pos:content_end])
+                if m is None:
+                    return None
+                pos += m.end()
+            else:
+                m = re.match(r"[ \t]*", markdown[pos:content_end])
+                if m is not None:
+                    pos += m.end()
+        elif c_kind == "ordered_item":
+            if line_idx == c_start_line:
+                m = re.match(rf" {{0,3}}\d{{1,9}}{re.escape(c_markup)}(?:[ \t]+|$)", markdown[pos:content_end])
+                if m is None:
+                    return None
+                pos += m.end()
+            else:
+                m = re.match(r"[ \t]*", markdown[pos:content_end])
+                if m is not None:
+                    pos += m.end()
+        elif c_kind == "atx_heading":
+            if line_idx == c_start_line:
+                m = re.match(rf" {{0,3}}{re.escape(c_markup)}(?:[ \t]+|$)", markdown[pos:content_end])
+                if m is None:
+                    return None
+                pos += m.end()
+                close_m = re.search(r"[ \t]+#+[ \t]*$", markdown[pos:content_end])
+                if close_m is not None:
+                    content_end = pos + close_m.start()
+                else:
+                    trail_m = re.search(r"[ \t]+$", markdown[pos:content_end])
+                    if trail_m is not None:
+                        content_end = pos + trail_m.start()
+    lead_m = re.match(r"[ \t]*", markdown[pos:content_end])
+    if lead_m is not None:
+        pos += lead_m.end()
+    return pos, content_end
+
+
+def atomic_raw_ranges(blocks: list[dict]) -> list[tuple[int, int]]:
+    """Return sorted non-overlapping (raw_start, raw_end) intervals for atomic entity/escape runs."""
+    raw: list[tuple[int, int]] = []
+    for blk in blocks:
+        for _kind, _dec, rs, re_, atomic in blk["runs"]:
+            if atomic and rs < re_:
+                raw.append((rs, re_))
+    if not raw:
+        return []
+    raw.sort()
+    merged: list[tuple[int, int]] = [raw[0]]
+    for rs, re_ in raw[1:]:
+        prev_rs, prev_re = merged[-1]
+        if rs < prev_re:
+            if re_ > prev_re:
+                merged[-1] = (prev_rs, re_)
+        else:
+            merged.append((rs, re_))
+    return merged
+
+
 def body_block_spans(markdown: str) -> tuple[list[dict], list[tuple[int, int, str]], list[tuple[int, int]]]:
     """Map Markdown tokens to block-scoped decoded-to-raw character runs.
 
-    Excludes frontmatter, fence info strings, image alt/src/title (only validating real CommonMark
+    Excludes frontmatter, fence info strings, block container prefixes (headings, blockquotes,
+    list markers, task-list checkboxes), image alt/src/title (only validating real CommonMark
     images via inline destination or parsed reference definitions), link destinations/titles,
-    task-list checkboxes, and HTML inline tags. HTML entities and escapes remain atomic runs.
+    and HTML inline tags. HTML entities and escapes remain atomic runs.
     """
     fm, body_md = extract_frontmatter(markdown)
     body_offset = int(fm["end_offset"]) if fm is not None else 0
@@ -606,10 +692,21 @@ def body_block_spans(markdown: str) -> tuple[list[dict], list[tuple[int, int, st
     references = env.get("references") or {}
     list_stack: list[str] = []
     item_para_seen: list[bool] = []
+    containers: list[tuple[str, int, str]] = []
+    heading_pushed_stack: list[bool] = []
     in_first_bullet_item_para = False
+    in_table_cell = False
+    table_cell_idx = -1
 
     for token in tokens:
         ttype = token.type
+        if ttype == "blockquote_open":
+            containers.append(("blockquote", token.map[0] if token.map else -1, ">"))
+            continue
+        if ttype == "blockquote_close":
+            if containers and containers[-1][0] == "blockquote":
+                containers.pop()
+            continue
         if ttype == "bullet_list_open":
             list_stack.append("bullet")
             continue
@@ -622,10 +719,36 @@ def body_block_spans(markdown: str) -> tuple[list[dict], list[tuple[int, int, st
             continue
         if ttype == "list_item_open":
             item_para_seen.append(False)
+            c_kind = "ordered_item" if token.markup in {".", ")"} else "bullet_item"
+            containers.append((c_kind, token.map[0] if token.map else -1, token.markup or "-"))
             continue
         if ttype == "list_item_close":
             if item_para_seen:
                 item_para_seen.pop()
+            if containers and containers[-1][0] in {"bullet_item", "ordered_item"}:
+                containers.pop()
+            continue
+        if ttype == "heading_open":
+            if token.markup and token.markup.startswith("#"):
+                containers.append(("atx_heading", token.map[0] if token.map else -1, token.markup))
+                heading_pushed_stack.append(True)
+            else:
+                heading_pushed_stack.append(False)
+            continue
+        if ttype == "heading_close":
+            if heading_pushed_stack and heading_pushed_stack.pop():
+                if containers and containers[-1][0] == "atx_heading":
+                    containers.pop()
+            continue
+        if ttype == "tr_open":
+            table_cell_idx = -1
+            continue
+        if ttype in {"th_open", "td_open"}:
+            table_cell_idx += 1
+            in_table_cell = True
+            continue
+        if ttype in {"th_close", "td_close"}:
+            in_table_cell = False
             continue
         if ttype == "paragraph_open":
             in_first_bullet_item_para = False
@@ -706,12 +829,66 @@ def body_block_spans(markdown: str) -> tuple[list[dict], list[tuple[int, int, st
                 m0, m1 = token.map
                 line_start = starts[min(m0, max_idx)]
                 line_end = starts[min(m1, max_idx)]
+                line_bounds: list[tuple[int, int]] = []
+                prefix_ok = True
+                if not containers and m1 == m0 + 1:
+                    c_end = line_end
+                    if c_end > line_start and markdown[c_end - 1] == "\n":
+                        c_end -= 1
+                        if c_end > line_start and markdown[c_end - 1] == "\r":
+                            c_end -= 1
+                    c_start = line_start
+                    while c_start < c_end and markdown[c_start] in " \t":
+                        c_start += 1
+                    line_bounds.append((c_start, c_end))
+                else:
+                    for li in range(m0, max(m0 + 1, m1)):
+                        ls = starts[min(li, max_idx)]
+                        le = starts[min(li + 1, max_idx)]
+                        stripped = _strip_line_block_prefix(markdown, ls, le, li, containers)
+                        if stripped is None:
+                            prefix_ok = False
+                            break
+                        line_bounds.append(stripped)
             else:
                 line_start = scan_cursor
                 line_end = len(markdown)
-            p = max(scan_cursor, line_start)
+                line_bounds = [(line_start, line_end)]
+                prefix_ok = True
+            if not prefix_ok or not line_bounds:
+                blk = _empty_block(max(scan_cursor, line_start), max(scan_cursor, line_end))
+                blk["unprovable"] = True
+                blocks.append(blk)
+                scan_cursor = max(scan_cursor, line_end)
+                continue
+            cur_line = 0
+            p = max(scan_cursor, line_bounds[0][0])
             limit = max(p, line_end)
             blk = _empty_block(p, limit)
+            if in_table_cell:
+                cell_limit = max(p, line_bounds[0][1])
+                if table_cell_idx == 0:
+                    cm = re.match(r"[ \t]*\|?[ \t]*", markdown[p:cell_limit])
+                    if cm is not None:
+                        p += cm.end()
+                else:
+                    cm = re.match(r"[ \t]*\|[ \t]*", markdown[p:cell_limit])
+                    if cm is None:
+                        blk["unprovable"] = True
+                        blocks.append(blk)
+                        scan_cursor = max(scan_cursor, p)
+                        continue
+                    p += cm.end()
+                blk["start"] = p
+
+            def sync_line(pos: int, bounds: list[tuple[int, int]] = line_bounds) -> int:
+                nonlocal cur_line
+                while cur_line + 1 < len(bounds) and pos > bounds[cur_line][1]:
+                    cur_line += 1
+                if pos < bounds[cur_line][0]:
+                    return bounds[cur_line][0]
+                return pos
+
             is_first_child = True
             for child in token.children or ():
                 ctype = child.type
@@ -723,25 +900,25 @@ def body_block_spans(markdown: str) -> tuple[list[dict], list[tuple[int, int, st
                         break
                     blk["image_spans"].append(found_img)
                     image_spans.append(found_img)
-                    p = found_img[1]
+                    p = sync_line(found_img[1])
                     continue
                 if ctype == "link_open":
                     is_first_child = False
                     delim = "<" if child.markup == "autolink" else "["
                     idx = _find_unescaped(markdown, delim, p, limit)
                     if idx >= 0:
-                        p = idx + 1
+                        p = sync_line(idx + 1)
                     continue
                 if ctype == "link_close":
                     is_first_child = False
                     if child.markup == "autolink":
                         idx = markdown.find(">", p, limit)
                         if idx >= 0:
-                            p = idx + 1
+                            p = sync_line(idx + 1)
                     else:
                         idx = _find_unescaped(markdown, "]", p, limit)
                         if idx >= 0:
-                            p = _skip_link_destination_or_ref(markdown, idx + 1, limit)
+                            p = sync_line(_skip_link_destination_or_ref(markdown, idx + 1, limit))
                     continue
                 if ctype == "code_inline":
                     is_first_child = False
@@ -756,20 +933,20 @@ def body_block_spans(markdown: str) -> tuple[list[dict], list[tuple[int, int, st
                         break
                     for dec, rs, re_, atomic in code_runs:
                         emit(blk, "code_inline", dec, rs, re_, atomic)
-                    p = after_e
+                    p = sync_line(after_e)
                     continue
                 if ctype == "html_inline":
                     is_first_child = False
                     idx = markdown.find(child.content, p, limit)
                     if idx >= 0:
-                        p = idx + len(child.content)
+                        p = sync_line(idx + len(child.content))
                     continue
                 if ctype in {"strong_open", "strong_close", "em_open", "em_close", "s_open", "s_close"}:
                     is_first_child = False
                     if child.markup:
                         idx = _find_unescaped(markdown, child.markup, p, limit)
                         if idx >= 0:
-                            p = idx + len(child.markup)
+                            p = sync_line(idx + len(child.markup))
                     continue
                 if ctype in {"softbreak", "hardbreak"}:
                     is_first_child = False
@@ -780,12 +957,13 @@ def body_block_spans(markdown: str) -> tuple[list[dict], list[tuple[int, int, st
                                 emit(blk, "text", "\n", nl - 1, nl + 1, True)
                             else:
                                 emit(blk, "text", "\n", nl, nl + 1, False)
-                        p = nl + 1
+                        p = sync_line(nl + 1)
                     continue
                 if ctype == "text" and child.content:
                     check_task = is_first_child and in_first_bullet_item_para
                     is_first_child = False
-                    matched = _match_raw_text_segments(markdown, child.content, p, limit)
+                    line_lim = max(p, line_bounds[cur_line][1])
+                    matched = _match_raw_text_segments(markdown, child.content, p, line_lim)
                     if matched is None:
                         blk["unprovable"] = True
                         break
@@ -1247,7 +1425,10 @@ def parse(markdown: str, preserved: list[dict]) -> dict:
                         marks.append(copy.deepcopy(definitions[key]))
                 if marks:
                     part["marks"] = marks
-                children.append(part)
+                if children and children[-1].get("type") == "text" and children[-1].get("marks") == part.get("marks"):
+                    children[-1]["text"] += part["text"]
+                else:
+                    children.append(part)
         node["content"] = children
 
     restore(root)

@@ -945,3 +945,155 @@ def test_final_p1_item08_html_entities_atomic_mapping_and_no_split(make_client) 
         assert getattr(exc_info.value, "code", None) == "anchor_changed"
     finally:
         conn.close()
+
+
+def test_final_p1_item08_block_prefixes_backslash_and_remap_no_ghost_mark(make_client) -> None:
+    client = make_client(cowrite_auth_mode="password")
+    headers = setup_and_login(client)
+    red = [{"type": "highlight", "attrs": {"color": "#ffe0db"}}]
+
+    def mark_first_text(node: dict) -> bool:
+        if node.get("type") == "text" and node.get("text"):
+            node["marks"] = red
+            return True
+        for child in node.get("content", []):
+            if mark_first_text(child):
+                return True
+        return False
+
+    # 1) Ordered list prefix "1. &#49;" and "1) &#49;", ATX heading "# &#35;", bullet "- &#45;"
+    api_cases = [
+        ("ordered_dot", "1. &#49;", (3, 8), "&#49;", "1. changed", "changed. &#49;"),
+        ("ordered_paren", "1) &#49;", (3, 8), "&#49;", "1) changed", "changed) &#49;"),
+        ("heading_hash", "# &#35;", (2, 7), "&#35;", "# changed", "changed &#35;"),
+        ("bullet_dash", "- &#45;", (2, 7), "&#45;", "- changed", "changed &#45;"),
+        # 2) Blockquote prefix "> &gt;"
+        ("blockquote_gt", "> &gt;", (2, 6), "&gt;", "> changed", "changed &gt;"),
+        # 3) Double backslash "\\\\" -> single decoded "\" mapped atomically to [0, 2)
+        ("double_backslash", "\\\\", (0, 2), "\\\\", "changed", "changed\\"),
+    ]
+    for label, md, exp_range, exp_raw, exp_accepted, forbidden in api_cases:
+        tree = markdown_json.parse(md, [])
+        assert mark_first_text(tree), label
+        marks = document.semantic_marks(tree, md)
+        assert len(marks) == 1, (label, marks)
+        assert (marks[0]["start"], marks[0]["end"]) == exp_range, (label, marks)
+        assert md[exp_range[0] : exp_range[1]] == exp_raw, label
+
+        doc = client.post("/api/docs", json={"title": label, "content_md": md}, headers=headers).json()
+        saved = client.patch(
+            f"/api/docs/{doc['id']}",
+            json={
+                "revision": doc["revision"],
+                "content_revision": doc["content_revision"],
+                "content_md": md,
+                "doc_json": tree,
+            },
+            headers=headers,
+        ).json()
+        prop = client.post(
+            f"/api/docs/{doc['id']}/proposals",
+            json={
+                "revision": saved["revision"],
+                "content_revision": saved["content_revision"],
+                "model": "bot",
+                "proposals": [{"mark_index": 1, "text": "changed", "note": label}],
+            },
+            headers=headers,
+        ).json()
+        ann = prop["annotations"][0]
+        assert (ann["start"], ann["end"]) == exp_range, (label, ann)
+        accepted = client.patch(
+            f"/api/docs/{doc['id']}/annotations/{ann['id']}",
+            json={
+                "revision": prop["revision"],
+                "content_revision": prop["content_revision"],
+                "action": "accept",
+                "expected_version": ann["version"],
+            },
+            headers=headers,
+        ).json()
+        assert accepted["content_md"] == exp_accepted, (label, accepted["content_md"])
+        assert accepted["content_md"] != forbidden, (label, accepted["content_md"])
+        assert document.semantic_marks(accepted["doc_json"], accepted["content_md"]) == [], label
+
+    # Nested blockquote "> > &gt;" and multi-line blockquote "> line1\n> &gt;"
+    md_nested_bq = "> > &gt;"
+    tree_nested = markdown_json.parse(md_nested_bq, [])
+    assert mark_first_text(tree_nested)
+    marks_nested = document.semantic_marks(tree_nested, md_nested_bq)
+    assert len(marks_nested) == 1 and (marks_nested[0]["start"], marks_nested[0]["end"]) == (4, 8)
+
+    md_multi_bq = "> line1\n> &gt;"
+    tree_multi_bq = markdown_json.parse(md_multi_bq, [])
+    para_bq = tree_multi_bq["content"][0]["content"][0]
+    para_bq["content"] = [
+        {"type": "text", "text": "line1\n"},
+        {"type": "text", "text": ">", "marks": red},
+    ]
+    marks_multi_bq = document.semantic_marks(tree_multi_bq, md_multi_bq)
+    assert len(marks_multi_bq) == 1 and (marks_multi_bq[0]["start"], marks_multi_bq[0]["end"]) == (10, 14)
+
+    # 4) "&amp;" -> "changed" must NOT inherit ghost red mark on 'a' via replace_json, remap_json, or API accept
+    md_amp = "&amp;"
+    tree_amp = markdown_json.parse(md_amp, [])
+    tree_amp["content"][0]["content"][0]["marks"] = red
+
+    replaced_amp = document.replace_json(tree_amp, md_amp, 0, 5, "changed")
+    assert replaced_amp is not None
+    assert document.semantic_marks(replaced_amp, "changed") == []
+    assert replaced_amp["content"][0]["content"] == [{"type": "text", "text": "changed"}]
+
+    remapped_amp = document.remap_json(tree_amp, md_amp, "changed")
+    assert document.semantic_marks(remapped_amp, "changed") == []
+    assert remapped_amp["content"][0]["content"] == [{"type": "text", "text": "changed"}]
+
+    doc_amp = client.post("/api/docs", json={"title": "amp_no_ghost", "content_md": md_amp}, headers=headers).json()
+    saved_amp = client.patch(
+        f"/api/docs/{doc_amp['id']}",
+        json={
+            "revision": doc_amp["revision"],
+            "content_revision": doc_amp["content_revision"],
+            "content_md": md_amp,
+            "doc_json": tree_amp,
+        },
+        headers=headers,
+    ).json()
+    prop_amp = client.post(
+        f"/api/docs/{doc_amp['id']}/proposals",
+        json={
+            "revision": saved_amp["revision"],
+            "content_revision": saved_amp["content_revision"],
+            "model": "bot",
+            "proposals": [{"mark_index": 1, "text": "changed", "note": "replace amp"}],
+        },
+        headers=headers,
+    ).json()
+    ann_amp = prop_amp["annotations"][0]
+    acc_amp = client.patch(
+        f"/api/docs/{doc_amp['id']}/annotations/{ann_amp['id']}",
+        json={
+            "revision": prop_amp["revision"],
+            "content_revision": prop_amp["content_revision"],
+            "action": "accept",
+            "expected_version": ann_amp["version"],
+        },
+        headers=headers,
+    ).json()
+    assert acc_amp["content_md"] == "changed"
+    assert acc_amp["semantic_marks"] == []
+
+    # Reverse: "a" marked red -> remap to "&amp;" drops partial entity overlap
+    tree_a = markdown_json.parse("a", [])
+    tree_a["content"][0]["content"][0]["marks"] = red
+    rev_remapped = document.remap_json(tree_a, "a", "&amp;")
+    assert document.semantic_marks(rev_remapped, "&amp;") == []
+
+    # Unchanged entity retains mark when surrounding text is edited
+    md_keep = "x &amp;"
+    tree_keep = markdown_json.parse(md_keep, [])
+    tree_keep["content"][0]["content"] = [{"type": "text", "text": "x "}, {"type": "text", "text": "&", "marks": red}]
+    kept_tree = document.replace_json(tree_keep, md_keep, 0, 1, "y")
+    assert kept_tree is not None
+    kept_marks = document.semantic_marks(kept_tree, "y &amp;")
+    assert len(kept_marks) == 1 and (kept_marks[0]["start"], kept_marks[0]["end"]) == (2, 7)
