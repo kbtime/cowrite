@@ -613,6 +613,7 @@ def revise(
                     return []
                 conn = sqlite.connect(settings.resolved_db_path)
                 try:
+                    persisted_ids: list[str] = []
                     updated_doc = service.store_proposals(
                         conn,
                         doc_id,
@@ -622,17 +623,11 @@ def revise(
                         settings,
                         clock,
                         content_revision=doc["content_revision"],
+                        created_ids_out=persisted_ids,
                     )
                     saved += len(items)
-                    if body.mode == "full_doc":
-                        full_anns = [
-                            ann
-                            for ann in updated_doc["annotations"]
-                            if ann["kind"] == "full_doc" and ann["status"] == "proposed"
-                        ]
-                        return [full_anns[-1]] if full_anns else []
                     ann_by_id = {ann["id"]: ann for ann in updated_doc["annotations"]}
-                    return [ann_by_id[it.annotation_id] for it in items if it.annotation_id in ann_by_id]
+                    return [ann_by_id[aid] for aid in persisted_ids if aid in ann_by_id]
                 finally:
                     conn.close()
 

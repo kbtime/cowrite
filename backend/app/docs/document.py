@@ -27,6 +27,20 @@ _REVIEW_STYLE_PROPS = frozenset(
         "text-decoration-line",
     }
 )
+_REVIEW_BG_VALUES = frozenset(
+    {
+        "#ffe0db",
+        "#ffef9f",
+        "#ccf1dd",
+        "rgb(255,224,219)",
+        "rgb(255,239,159)",
+        "rgb(204,241,221)",
+    }
+)
+_REVIEW_COLOR_VALUES = frozenset({"red", "#ad3434", "#dc2626", "rgb(173,52,52)", "rgb(220,38,38)"})
+_REVIEW_DECO_COLOR_VALUES = frozenset({"#ad3434", "rgb(173,52,52)"})
+_REVIEW_DECO_LINE_VALUES = frozenset({"underline"})
+_REVIEW_DECO_STYLE_VALUES = frozenset({"wavy", "solid"})
 _REVIEW_CLASS_TOKENS = frozenset({"co-wavy", "co-anchor", "co-mark"})
 _COLOR_BY_KIND = {kind: color for color, kind in COLORS.items()}
 _INLINE_TEXT_KINDS = frozenset({"text"})
@@ -330,36 +344,65 @@ def _allowed_kinds_for_leaf(node: dict, in_code_block: bool) -> frozenset[str]:
 
 
 def semantic_marks(tree: dict | None, markdown: str) -> list[dict]:
-    from app.docs.markdown_json import body_text_spans, extract_frontmatter, locate_in_spans
+    from app.docs.markdown_json import (
+        body_block_spans,
+        count_tree_textblocks,
+        extract_frontmatter,
+        is_html_tag_leaf,
+        locate_in_spans,
+    )
 
     fm, _ = extract_frontmatter(markdown)
     result: list[dict] = []
     if not tree:
         return result
-    spans, image_spans = body_text_spans(markdown)
+    blocks, flat_spans, image_spans = body_block_spans(markdown)
+    use_blocks = count_tree_textblocks(tree) == len(blocks)
+    block_idx = 0
     span_state = [0]
     img_idx = 0
     cursor = int(fm["end_offset"]) if fm is not None else 0
     paragraph = 0
 
-    def walk(node, in_code_block: bool = False):
-        nonlocal cursor, paragraph, img_idx
+    def walk(
+        node,
+        in_code_block: bool = False,
+        cur_block: dict | None = None,
+        cur_state: list[int] | None = None,
+        cur_img_box: list[int] | None = None,
+    ):
+        nonlocal cursor, paragraph, img_idx, block_idx
         ntype = node.get("type")
         if ntype == "frontmatter":
             return
         if ntype == "image":
-            if img_idx < len(image_spans):
+            if cur_block is not None and cur_img_box is not None:
+                blk_imgs = cur_block["image_spans"]
+                if not cur_block["unprovable"] and cur_img_box[0] < len(blk_imgs):
+                    cursor = max(cursor, blk_imgs[cur_img_box[0]][1])
+                    cur_img_box[0] += 1
+            elif img_idx < len(image_spans):
                 cursor = max(cursor, image_spans[img_idx][1])
                 img_idx += 1
             return
         next_code_block = in_code_block or ntype == "codeBlock"
         if ntype in {"paragraph", "heading", "codeBlock"}:
             paragraph += 1
+            if use_blocks and block_idx < len(blocks):
+                cur_block = blocks[block_idx]
+                cur_state = [0]
+                cur_img_box = [0]
+                cursor = max(cursor, cur_block["start"])
+            block_idx += 1
         text = node.get("text", "")
         if isinstance(text, str) and text:
-            loc = locate_in_spans(
-                markdown, text, spans, cursor, _allowed_kinds_for_leaf(node, next_code_block), span_state
-            )
+            allowed = _allowed_kinds_for_leaf(node, next_code_block)
+            skip_html = allowed == _INLINE_TEXT_KINDS and is_html_tag_leaf(text)
+            loc = None
+            if not skip_html and not (cur_block is not None and cur_block["unprovable"]):
+                search_spans = cur_block["spans"] if cur_block is not None else flat_spans
+                search_state = cur_state if cur_state is not None else span_state
+                loc = locate_in_spans(markdown, text, search_spans, cursor, allowed, search_state)
             start = loc[0] if loc is not None else None
             end = loc[1] if loc is not None else None
             if end is not None:
@@ -381,7 +424,7 @@ def semantic_marks(tree: dict | None, markdown: str) -> list[dict]:
                         }
                     )
         for child in node.get("content", []):
-            walk(child, next_code_block)
+            walk(child, next_code_block, cur_block, cur_state, cur_img_box)
 
     walk(tree)
     return result
@@ -397,7 +440,14 @@ def replace_json(tree: dict | None, old: str, start: int, end: int, replacement:
     Empty text nodes never reach ProseMirror, and structural proposals preserve
     review semantics in storage before any client reloads the document.
     """
-    from app.docs.markdown_json import body_text_spans, extract_frontmatter, locate_in_spans, parse
+    from app.docs.markdown_json import (
+        body_block_spans,
+        count_tree_textblocks,
+        extract_frontmatter,
+        is_html_tag_leaf,
+        locate_in_spans,
+        parse,
+    )
 
     fm, _ = extract_frontmatter(old)
     fm_end = int(fm["end_offset"]) if fm is not None else 0
@@ -432,37 +482,61 @@ def replace_json(tree: dict | None, old: str, start: int, end: int, replacement:
         and (bool(replacement) or not re.search(r"[*_~]", old[max(0, start - 2) : end + 2]))
     )
     if can_fast:
-        spans, image_spans = body_text_spans(old)
+        blocks, flat_spans, image_spans = body_block_spans(old)
+        use_blocks = count_tree_textblocks(tree) == len(blocks)
+        block_idx = 0
         span_state = [0]
         img_idx = 0
         result = copy.deepcopy(tree)
         cursor = fm_end
         found = False
 
-        def walk(node, in_code_block: bool = False):
-            nonlocal cursor, found, img_idx
+        def walk(
+            node,
+            in_code_block: bool = False,
+            cur_block: dict | None = None,
+            cur_state: list[int] | None = None,
+            cur_img_box: list[int] | None = None,
+        ):
+            nonlocal cursor, found, img_idx, block_idx
             ntype = node.get("type")
             if ntype == "frontmatter":
                 return
             if ntype == "image":
-                if img_idx < len(image_spans):
+                if cur_block is not None and cur_img_box is not None:
+                    blk_imgs = cur_block["image_spans"]
+                    if not cur_block["unprovable"] and cur_img_box[0] < len(blk_imgs):
+                        cursor = max(cursor, blk_imgs[cur_img_box[0]][1])
+                        cur_img_box[0] += 1
+                elif img_idx < len(image_spans):
                     cursor = max(cursor, image_spans[img_idx][1])
                     img_idx += 1
                 return
             next_code_block = in_code_block or ntype == "codeBlock"
+            if ntype in {"paragraph", "heading", "codeBlock"}:
+                if use_blocks and block_idx < len(blocks):
+                    cur_block = blocks[block_idx]
+                    cur_state = [0]
+                    cur_img_box = [0]
+                    cursor = max(cursor, cur_block["start"])
+                block_idx += 1
             text = node.get("text", "")
             if text:
-                loc = locate_in_spans(
-                    old, text, spans, cursor, _allowed_kinds_for_leaf(node, next_code_block), span_state
-                )
-                if loc is not None:
-                    pos, leaf_end = loc
-                    cursor = leaf_end
-                    if not found and pos <= start <= end <= leaf_end:
-                        node["text"] = text[: start - pos] + replacement + text[end - pos :]
-                        found = True
+                allowed = _allowed_kinds_for_leaf(node, next_code_block)
+                if not (allowed == _INLINE_TEXT_KINDS and is_html_tag_leaf(text)) and not (
+                    cur_block is not None and cur_block["unprovable"]
+                ):
+                    search_spans = cur_block["spans"] if cur_block is not None else flat_spans
+                    search_state = cur_state if cur_state is not None else span_state
+                    loc = locate_in_spans(old, text, search_spans, cursor, allowed, search_state)
+                    if loc is not None:
+                        pos, leaf_end = loc
+                        cursor = leaf_end
+                        if not found and pos <= start <= end <= leaf_end:
+                            node["text"] = text[: start - pos] + replacement + text[end - pos :]
+                            found = True
             for child in node.get("content", []):
-                walk(child, next_code_block)
+                walk(child, next_code_block, cur_block, cur_state, cur_img_box)
             if "content" in node:
                 node["content"] = [
                     child for child in node["content"] if child.get("type") != "text" or child.get("text")
@@ -476,7 +550,14 @@ def replace_json(tree: dict | None, old: str, start: int, end: int, replacement:
 
 def remap_json(tree: dict | None, old: str, new: str) -> dict:
     """Single-pass O(N) tree remap for multi-point edits, retaining unchanged review marks."""
-    from app.docs.markdown_json import body_text_spans, extract_frontmatter, locate_in_spans, parse
+    from app.docs.markdown_json import (
+        body_block_spans,
+        count_tree_textblocks,
+        extract_frontmatter,
+        is_html_tag_leaf,
+        locate_in_spans,
+        parse,
+    )
 
     if old == new:
         return copy.deepcopy(tree) if tree is not None else parse(new, [])
@@ -495,7 +576,9 @@ def remap_json(tree: dict | None, old: str, new: str) -> dict:
             for i1, i2, j1, j2 in changes
         )
         if all_plain:
-            spans, image_spans = body_text_spans(old)
+            blocks, flat_spans, image_spans = body_block_spans(old)
+            use_blocks = count_tree_textblocks(tree) == len(blocks)
+            block_idx = 0
             span_state = [0]
             img_idx = 0
             result = copy.deepcopy(tree)
@@ -504,24 +587,49 @@ def remap_json(tree: dict | None, old: str, new: str) -> dict:
             n_changes = len(changes)
             fast_ok = True
 
-            def walk(node, in_code_block: bool = False):
-                nonlocal cursor, c_idx, fast_ok, img_idx
+            def walk(
+                node,
+                in_code_block: bool = False,
+                cur_block: dict | None = None,
+                cur_state: list[int] | None = None,
+                cur_img_box: list[int] | None = None,
+            ):
+                nonlocal cursor, c_idx, fast_ok, img_idx, block_idx
                 if not fast_ok:
                     return
                 ntype = node.get("type")
                 if ntype == "frontmatter":
                     return
                 if ntype == "image":
-                    if img_idx < len(image_spans):
+                    if cur_block is not None and cur_img_box is not None:
+                        blk_imgs = cur_block["image_spans"]
+                        if not cur_block["unprovable"] and cur_img_box[0] < len(blk_imgs):
+                            cursor = max(cursor, blk_imgs[cur_img_box[0]][1])
+                            cur_img_box[0] += 1
+                    elif img_idx < len(image_spans):
                         cursor = max(cursor, image_spans[img_idx][1])
                         img_idx += 1
                     return
                 next_code_block = in_code_block or ntype == "codeBlock"
+                if ntype in {"paragraph", "heading", "codeBlock"}:
+                    if use_blocks and block_idx < len(blocks):
+                        cur_block = blocks[block_idx]
+                        cur_state = [0]
+                        cur_img_box = [0]
+                        cursor = max(cursor, cur_block["start"])
+                    block_idx += 1
                 text = node.get("text", "")
                 if text:
-                    loc = locate_in_spans(
-                        old, text, spans, cursor, _allowed_kinds_for_leaf(node, next_code_block), span_state
-                    )
+                    allowed = _allowed_kinds_for_leaf(node, next_code_block)
+                    if allowed == _INLINE_TEXT_KINDS and is_html_tag_leaf(text):
+                        return
+                    if cur_block is not None and cur_block["unprovable"]:
+                        if c_idx < n_changes and changes[c_idx][0] < cur_block["end"]:
+                            fast_ok = False
+                        return
+                    search_spans = cur_block["spans"] if cur_block is not None else flat_spans
+                    search_state = cur_state if cur_state is not None else span_state
+                    loc = locate_in_spans(old, text, search_spans, cursor, allowed, search_state)
                     if loc is None:
                         if c_idx < n_changes and changes[c_idx][0] < cursor:
                             fast_ok = False
@@ -551,7 +659,7 @@ def remap_json(tree: dict | None, old: str, new: str) -> dict:
                                 pieces.append(text[rel:])
                                 node["text"] = "".join(pieces)
                 for child in node.get("content", []):
-                    walk(child, next_code_block)
+                    walk(child, next_code_block, cur_block, cur_state, cur_img_box)
                     if not fast_ok:
                         return
                 if "content" in node:
@@ -623,9 +731,34 @@ def _is_review_style(style_val: str) -> bool:
     for decl in parts:
         if ":" not in decl:
             return False
-        prop = decl.split(":", 1)[0].strip().lower()
-        if prop not in _REVIEW_STYLE_PROPS:
+        prop, raw_val = decl.split(":", 1)
+        prop = prop.strip().lower()
+        val = re.sub(r"\s+", "", raw_val.strip().lower())
+        if prop not in _REVIEW_STYLE_PROPS or not val:
             return False
+        if prop in {"background", "background-color"}:
+            if val not in _REVIEW_BG_VALUES:
+                return False
+        elif prop == "color":
+            if val not in _REVIEW_COLOR_VALUES:
+                return False
+        elif prop == "text-decoration-line":
+            if val not in _REVIEW_DECO_LINE_VALUES:
+                return False
+        elif prop == "text-decoration-style":
+            if val not in _REVIEW_DECO_STYLE_VALUES:
+                return False
+        elif prop == "text-decoration-color":
+            if val not in _REVIEW_DECO_COLOR_VALUES:
+                return False
+        elif prop == "text-decoration":
+            tokens = [t.strip().lower() for t in re.split(r"\s+", raw_val.strip()) if t.strip()]
+            if not tokens or "underline" not in tokens:
+                return False
+            for tok in tokens:
+                compact = re.sub(r"\s+", "", tok)
+                if compact not in {"underline", "wavy", "solid"} and compact not in _REVIEW_DECO_COLOR_VALUES:
+                    return False
     return True
 
 
@@ -655,6 +788,10 @@ def _is_review_open_tag(tag_lower: str, attr_str: str) -> bool:
         allowed = {"style", "data-color", "data-cowrite-mark"}
         if any(name not in allowed for name in attr_map):
             return False
+        if "data-color" in attr_map:
+            dc = re.sub(r"\s+", "", attr_map["data-color"].strip().lower())
+            if dc not in _REVIEW_BG_VALUES:
+                return False
         if "style" in attr_map and not _is_review_style(attr_map["style"]):
             return False
         return True
@@ -670,11 +807,11 @@ def _is_review_open_tag(tag_lower: str, attr_str: str) -> bool:
     return False
 
 
-def _strip_tags_in_prose(text: str, *, strip_wrappers: bool) -> str:
+def _strip_tags_in_prose(text: str, *, strip_wrappers: bool, stacks: dict[str, list[bool]] | None = None) -> str:
     text = _COWRITE_COMMENT_RE.sub("", text)
     if not strip_wrappers:
         return text
-    stacks: dict[str, list[bool]] = {"span": [], "mark": [], "u": []}
+    active_stacks = stacks if stacks is not None else {"span": [], "mark": [], "u": []}
     out: list[str] = []
     pos = 0
     for m in _REVIEW_TAG_RE.finditer(text):
@@ -683,8 +820,8 @@ def _strip_tags_in_prose(text: str, *, strip_wrappers: bool) -> str:
         tag = m.group(2).lower()
         attr_str = m.group(3)
         if is_close:
-            if stacks[tag]:
-                if not stacks[tag].pop():
+            if active_stacks[tag]:
+                if not active_stacks[tag].pop():
                     out.append(m.group(0))
             else:
                 out.append(m.group(0))
@@ -692,7 +829,7 @@ def _strip_tags_in_prose(text: str, *, strip_wrappers: bool) -> str:
             is_review = _is_review_open_tag(tag, attr_str)
             self_closing = attr_str.rstrip().endswith("/")
             if not self_closing:
-                stacks[tag].append(is_review)
+                active_stacks[tag].append(is_review)
             if not is_review:
                 out.append(m.group(0))
         pos = m.end()
@@ -712,6 +849,8 @@ def _transform_markdown_prose(content: str, transform) -> str:
     in_fence = False
     fence_char = ""
     fence_len = 0
+    in_indented_code = False
+    prev_blank = True
     prose_buf: list[str] = []
 
     def flush_prose() -> None:
@@ -719,6 +858,7 @@ def _transform_markdown_prose(content: str, transform) -> str:
             return
         chunk = "".join(prose_buf)
         prose_buf.clear()
+        stacks: dict[str, list[bool]] = {"span": [], "mark": [], "u": []}
         pos = 0
         length = len(chunk)
         plain_start = 0
@@ -747,7 +887,7 @@ def _transform_markdown_prose(content: str, transform) -> str:
                         close_pos += 1
                 if found_close >= 0:
                     if pos > plain_start:
-                        out.append(transform(chunk[plain_start:pos]))
+                        out.append(transform(chunk[plain_start:pos], stacks))
                     out.append(chunk[pos:found_close])
                     pos = found_close
                     plain_start = pos
@@ -756,24 +896,40 @@ def _transform_markdown_prose(content: str, transform) -> str:
                 continue
             pos += 1
         if plain_start < length:
-            out.append(transform(chunk[plain_start:]))
+            out.append(transform(chunk[plain_start:], stacks))
 
     for line in lines:
         stripped = line.rstrip("\r\n")
+        is_blank = not stripped.strip()
         if in_fence:
             out.append(line)
             if re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", stripped):
                 in_fence = False
+                prev_blank = False
             continue
+        if in_indented_code:
+            if is_blank or stripped.startswith(("    ", "\t")):
+                out.append(line)
+                prev_blank = is_blank
+                continue
+            in_indented_code = False
         fence_match = re.match(r"^ {0,3}(`{3,}|~{3,})", stripped)
         if fence_match:
             flush_prose()
             in_fence = True
             fence_char = fence_match.group(1)[0]
             fence_len = len(fence_match.group(1))
+            prev_blank = False
+            out.append(line)
+            continue
+        if prev_blank and re.match(r"^(?: {4}|\t)\S", stripped):
+            flush_prose()
+            in_indented_code = True
+            prev_blank = False
             out.append(line)
             continue
         prose_buf.append(line)
+        prev_blank = is_blank
 
     flush_prose()
     return "".join(out)
@@ -781,7 +937,9 @@ def _transform_markdown_prose(content: str, transform) -> str:
 
 def strip_review_marks(content: str) -> str:
     """Strip only CoWrite review wrappers and internal comments outside frontmatter and code."""
-    return _transform_markdown_prose(content, lambda seg: _strip_tags_in_prose(seg, strip_wrappers=True))
+    return _transform_markdown_prose(
+        content, lambda seg, stacks: _strip_tags_in_prose(seg, strip_wrappers=True, stacks=stacks)
+    )
 
 
 def export_markdown(content: str, tree: dict | None, keep: bool) -> str:
@@ -808,4 +966,6 @@ def export_markdown(content: str, tree: dict | None, keep: bool) -> str:
             + "</span>"
             + content[end:]
         )
-    return _transform_markdown_prose(content, lambda seg: _strip_tags_in_prose(seg, strip_wrappers=False))
+    return _transform_markdown_prose(
+        content, lambda seg, stacks: _strip_tags_in_prose(seg, strip_wrappers=False, stacks=stacks)
+    )

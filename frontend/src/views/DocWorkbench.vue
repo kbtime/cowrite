@@ -7,7 +7,7 @@ import {SourceIcon} from '../source'
 import CoEditor from '../workbench/CoEditor.vue'
 import CoModal from '../workbench/CoModal.vue'
 import CoTagInput from '../workbench/CoTagInput.vue'
-import CoRevisionPane from '../workbench/CoRevisionPane.vue'
+import CoRevisionPane,{type FullDocPlan} from '../workbench/CoRevisionPane.vue'
 import CoHistory from '../workbench/CoHistory.vue'
 import {autoTagDoc,docPath,downloadDocUrl,getDoc,getDocs,getDocSync,getFolders,patchDocMeta,patchDocStatus} from '../workbench/api'
 import {cpSlice,manualDiffs,undoDiff,type LocalDiff} from '../workbench/diff'
@@ -27,9 +27,10 @@ const instructionInput=ref<HTMLTextAreaElement|null>(null)
 const lastUndo=ref<{snapshotId:string;annotationIds:string[];label:string}|null>(null)
 const quickIntents=['精简','补案例','换口径','重写','删除此段'] as const
 function showNotice(text:string,tone:'info'|'warning'='info'){notice.value=text;noticeTone.value=tone}
-const switchDocs=ref<Summary[]>([]),switchQuery=ref(''),switchBusy=ref(false),copyFallback=ref(''),confirmBaseline=ref(false),deleteAnnotation=ref<Annotation|null>(null),reloadConfirm=ref(false),keptLocal=ref(false),loadLatestConfirm=ref(false),loadLatestBackedUp=ref(false),overwriteBusy=ref(false),reloadBusy=ref(false)
+const switchDocs=ref<Summary[]>([]),switchQuery=ref(''),switchBusy=ref(false),copyFallback=ref(''),confirmBaseline=ref(false),deleteAnnotation=ref<Annotation|null>(null),reloadConfirm=ref(false),keptLocal=ref(false),loadLatestConfirm=ref(false),loadLatestBackedUp=ref(false),overwriteBusy=ref(false),reloadBusy=ref(false),navigating=ref(false)
 const sharedSkippedHunks=reactive<Record<string,Record<string,boolean>>>({})
 const sharedUnselectedHunks=reactive<Record<string,Record<string,boolean>>>({})
+const sharedFullDocPlans=new Map<string,FullDocPlan>()
 const annotationDialog=ref(false),annotationKind=ref<'modify'|'delete'|'insert'>('modify'),instruction=ref(''),handwriting=ref(false),handwritten=ref(''),dialogBusy=ref(false),dialogError=ref(''),existing=ref<Annotation|null>(null),reanchoring=ref(false)
 const metaFolders=ref<Folder[]>([]),metaTags=ref<string[]>([]),metaBusy=ref(false),autoTagBusy=ref(false),foldersLoaded=ref(false),tagsLoaded=ref(false)
 let cleanCopyTimer:ReturnType<typeof setTimeout>|undefined
@@ -414,27 +415,56 @@ function hotkey(event:KeyboardEvent) {
  }
 }
 function beforeUnload(event:BeforeUnloadEvent){
- if(state.value?.dirty||state.value?.pendingInput||editor.value?.hasPendingSource?.()||state.value?.conflict||state.value?.remoteContentChanged){
+ if(controller.value?.needsUnloadGuard()||editor.value?.hasPendingSource?.()){
   event.preventDefault()
   event.returnValue=''
  }
 }
 async function guardBeforeNavigate() {
- if(!controller.value)return true
- flush()
- if(controller.value.state.pendingInput||editor.value?.hasPendingSource?.()){
-  showNotice('源码编辑暂未完成解析或保存，已保留当前页面和本地稿','warning')
+ const session=controller.value
+ if(!session)return true
+ navigating.value=true
+ let allowed=false
+ try{
+  for(let attempt=0;attempt<3;attempt++){
+   flush()
+   if(session.state.pendingInput||editor.value?.hasPendingSource?.()){
+    showNotice('源码编辑暂未完成解析或保存，已保留当前页面和本地稿','warning')
+    return false
+   }
+   if(session.state.conflict||session.state.remoteContentChanged){
+    showNotice('本地稿尚未处理，请先复制并处理远端更新或版本冲突后离开','warning')
+    return false
+   }
+   const epochBeforeSave=session.state.epoch
+   try{await session.save()}
+   catch{
+    showNotice('保存未完成，已保留当前页面和本地稿','warning')
+    return false
+   }
+   flush()
+   if(session.state.pendingInput||editor.value?.hasPendingSource?.()){
+    showNotice('保存期间检测到新的源码输入，已保留当前页面和本地稿','warning')
+    return false
+   }
+   if(session.state.conflict||session.state.remoteContentChanged){
+    showNotice('本地稿尚未处理，请先复制并处理远端更新或版本冲突后离开','warning')
+    return false
+   }
+   if(!session.state.dirty&&!session.state.saving&&session.state.epoch===epochBeforeSave){
+    allowed=true
+    return true
+   }
+  }
+  showNotice('保存期间仍有新改动，已保留当前页面，请稍后再切换','warning')
   return false
+ }finally{
+  if(!allowed)navigating.value=false
  }
- if(controller.value.state.conflict||controller.value.state.remoteContentChanged){
-  showNotice('本地稿尚未处理，请先复制并处理远端更新或版本冲突后离开','warning')
-  return false
- }
- try{await controller.value.save();return true}
- catch{showNotice('保存未完成，已保留当前页面和本地稿','warning');return false}
 }
+const stopAfterEach=router.afterEach(()=>{navigating.value=false})
 onMounted(()=>{void load();window.addEventListener('keydown',hotkey);window.addEventListener('beforeunload',beforeUnload)})
-onBeforeUnmount(()=>{clearTimeout(cleanCopyTimer);clearTimeout(diffTimer);poller.stop();controller.value?.dispose();window.removeEventListener('keydown',hotkey);window.removeEventListener('beforeunload',beforeUnload)})
+onBeforeUnmount(()=>{stopAfterEach();clearTimeout(cleanCopyTimer);clearTimeout(diffTimer);poller.stop();controller.value?.dispose();window.removeEventListener('keydown',hotkey);window.removeEventListener('beforeunload',beforeUnload)})
 onBeforeRouteLeave(guardBeforeNavigate)
 onBeforeRouteUpdate((to,from)=>{
  if(to.params.docId===from.params.docId&&to.path===from.path)return true
@@ -668,7 +698,7 @@ function showHistory(){flush();history.value=true}
   <div v-if="loading" class="co-page co-empty" role="status">正在打开文档…</div>
   <div v-else-if="error" class="co-page co-alert" role="alert">{{error}}<button class="co-button" @click="load">重试</button><button class="co-button" @click="back">返回文档列表</button></div>
   <section v-else-if="state&&controller" class="co-page co-workbench co-focus">
-   <header class="co-work-toolbar"><div class="co-title-tools"><button class="co-button co-back" aria-label="返回文档列表" @click="back"><SourceIcon name="docs-back"/><span>返回列表</span></button><button class="co-icon" aria-label="切换文档" @click="openSwitcher"><SourceIcon name="docs-switcher"/></button><input :value="state.title" class="co-title-input" aria-label="文档标题" maxlength="300" :disabled="locked" @input="controller.edit({title:($event.target as HTMLInputElement).value})"></div>
+   <header class="co-work-toolbar"><div class="co-title-tools"><button class="co-button co-back" aria-label="返回文档列表" @click="back"><SourceIcon name="docs-back"/><span>返回列表</span></button><button class="co-icon" aria-label="切换文档" @click="openSwitcher"><SourceIcon name="docs-switcher"/></button><input :value="state.title" class="co-title-input" aria-label="文档标题" maxlength="300" :disabled="locked||navigating" @input="controller.edit({title:($event.target as HTMLInputElement).value})"></div>
     <div class="co-work-actions"><button class="co-save-status" :class="{'co-danger':state.conflict||state.error||state.remoteContentChanged}" :disabled="locked||state.saving||overwriteBusy||reloadBusy" @click="onSaveStatusClick"><SourceIcon :name="state.conflict||state.remoteContentChanged?'docs-warning':(state.dirty||state.pendingInput)?'docs-save':'docs-done'"/>{{state.conflict?'版本冲突':state.remoteContentChanged?'自动保存已暂停':state.saving?'保存中…':(state.dirty||state.pendingInput)?'未保存':state.error?'保存失败':'已保存'}}</button>
      <div class="co-sync-cluster">
       <span class="co-sync-indicator" data-sync-status :data-sync-state="syncState" :title="syncStatusTitle">
@@ -741,11 +771,11 @@ function showHistory(){flush();history.value=true}
     </div>
    </div>
    <textarea v-if="copyFallback" :value="copyFallback" readonly class="co-input co-copy-fallback" aria-label="手动复制内容" @focus="($event.target as HTMLTextAreaElement).select()"></textarea>
-   <div class="co-work-grid"><main class="co-canvas"><CoEditor ref="editor" :md="state.md" :base-md="state.doc.base_content_md" :json="state.json" :source="source" :annotations="state.doc.annotations" :disabled="state.busy||state.conflict||state.reloading" :suspend="suspended" @change="edit" @pending-change="controller.setPendingInput($event)" @annotate="annotate" @insert="insert" @locate="locateCard" @selection-change="hasSelection=$event" @message="showNotice($event,'warning')"/></main>
-    <aside class="co-desktop-revisions"><CoRevisionPane ref="pane" :doc="state.doc" :diffs="diffs" :busy="state.busy" :streaming="state.streaming" :conflict="state.conflict" :active="active" :has-selection="hasSelection" :unread-ids="unreadProposalSet" :skipped-hunks-map="sharedSkippedHunks" :unselected-hunks-map="sharedUnselectedHunks" @locate="locate" @locate-range="locateRange" @locate-diff="locateDiff" @undo="undo" @baseline="confirmBaseline=true" @save="annotationPatch" @revise="revise" @remove="deleteAnnotation=$event" @accept="decide($event,'accept')" @partial-accept="partialAccept" @reject="decide($event,'reject')" @batch="batch" @reanchor="reanchor" @copy="copy" @handwrite="handwrite" @annotate="annotate()" @mark-read="markProposalRead"/></aside>
+   <div class="co-work-grid"><main class="co-canvas"><CoEditor ref="editor" :md="state.md" :base-md="state.doc.base_content_md" :json="state.json" :source="source" :annotations="state.doc.annotations" :disabled="state.busy||state.conflict||state.reloading||navigating" :suspend="suspended" @change="edit" @pending-change="controller.setPendingInput($event)" @annotate="annotate" @insert="insert" @locate="locateCard" @selection-change="hasSelection=$event" @message="showNotice($event,'warning')"/></main>
+    <aside class="co-desktop-revisions"><CoRevisionPane ref="pane" :doc="state.doc" :diffs="diffs" :busy="state.busy" :streaming="state.streaming" :conflict="state.conflict" :active="active" :has-selection="hasSelection" :unread-ids="unreadProposalSet" :skipped-hunks-map="sharedSkippedHunks" :unselected-hunks-map="sharedUnselectedHunks" :full-doc-plans-cache="sharedFullDocPlans" @locate="locate" @locate-range="locateRange" @locate-diff="locateDiff" @undo="undo" @baseline="confirmBaseline=true" @save="annotationPatch" @revise="revise" @remove="deleteAnnotation=$event" @accept="decide($event,'accept')" @partial-accept="partialAccept" @reject="decide($event,'reject')" @batch="batch" @reanchor="reanchor" @copy="copy" @handwrite="handwrite" @annotate="annotate()" @mark-read="markProposalRead"/></aside>
    </div>
    <footer class="co-mobile-work-actions"><button class="co-button" @click="mobileRevisions=true"><SourceIcon name="docs-comment"/>修订（{{cardCount}}）</button><button type="button" class="co-button" @click="copyCleanMarkdown"><SourceIcon :name="copiedClean?'check':'docs-copy'"/>{{copiedClean?'已复制':'复制 .md'}}</button><button type="button" class="co-button co-primary" @click="openDownloadModal"><SourceIcon name="download"/>下载 .md</button></footer>
-   <CoModal v-if="mobileRevisions" title="修订记录" drawer revision @close="mobileRevisions=false"><CoRevisionPane ref="mobilePane" compact :doc="state.doc" :diffs="diffs" :busy="state.busy" :streaming="state.streaming" :conflict="state.conflict" :active="active" :has-selection="hasSelection" :unread-ids="unreadProposalSet" :skipped-hunks-map="sharedSkippedHunks" :unselected-hunks-map="sharedUnselectedHunks" @locate="locate" @locate-range="locateRange" @locate-diff="locateDiff" @undo="undo" @baseline="confirmBaseline=true" @save="annotationPatch" @revise="revise" @remove="deleteAnnotation=$event" @accept="decide($event,'accept')" @partial-accept="partialAccept" @reject="decide($event,'reject')" @batch="batch" @reanchor="reanchor" @copy="copy" @handwrite="handwrite" @annotate="annotate()" @mark-read="markProposalRead"/></CoModal>
+   <CoModal v-if="mobileRevisions" title="修订记录" drawer revision @close="mobileRevisions=false"><CoRevisionPane ref="mobilePane" compact :doc="state.doc" :diffs="diffs" :busy="state.busy" :streaming="state.streaming" :conflict="state.conflict" :active="active" :has-selection="hasSelection" :unread-ids="unreadProposalSet" :skipped-hunks-map="sharedSkippedHunks" :unselected-hunks-map="sharedUnselectedHunks" :full-doc-plans-cache="sharedFullDocPlans" @locate="locate" @locate-range="locateRange" @locate-diff="locateDiff" @undo="undo" @baseline="confirmBaseline=true" @save="annotationPatch" @revise="revise" @remove="deleteAnnotation=$event" @accept="decide($event,'accept')" @partial-accept="partialAccept" @reject="decide($event,'reject')" @batch="batch" @reanchor="reanchor" @copy="copy" @handwrite="handwrite" @annotate="annotate()" @mark-read="markProposalRead"/></CoModal>
    <CoHistory v-if="history" :controller="controller" @close="history=false" @restored="lastUndo=null"/>
    <CoModal v-if="downloadOpen" title="下载 Markdown" @close="!downloadBusy&&(downloadOpen=false)">
     <div data-download-modal>

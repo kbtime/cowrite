@@ -247,13 +247,47 @@ def _skip_link_destination_or_ref(text: str, pos: int, limit: int) -> int:
     return pos
 
 
-def _skip_image_syntax(text: str, pos: int, limit: int) -> tuple[int, int] | None:
+_HTML_TAG_LEAF_RE = re.compile(r"^(?:</?[A-Za-z][^>]*>|<!--[\s\S]*-->)$")
+_TASK_MARKER_RE = re.compile(r"^\[([ xX])\]\s+")
+_HTML_ENTITY_RE = re.compile(r"&(?:#[0-9]{1,7}|#[xX][0-9a-fA-F]{1,6}|[A-Za-z][A-Za-z0-9]{1,31});")
+_ASCII_PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
+
+
+def is_html_tag_leaf(text: str) -> bool:
+    """Return True when a leaf is strictly an inline HTML tag or comment."""
+    return bool(text and text[0] == "<" and _HTML_TAG_LEAF_RE.match(text))
+
+
+def _normalize_ref_label(label: str) -> str:
+    return re.sub(r"\s+", " ", label.strip()).upper()
+
+
+def _has_ref(label: str, references: dict) -> bool:
+    if not references:
+        return False
+    norm_u = _normalize_ref_label(label)
+    if norm_u in references:
+        return True
+    norm_cf = re.sub(r"\s+", " ", label.strip()).casefold()
+    return norm_cf in references
+
+
+def _skip_inline_dest_strict(text: str, pos: int, limit: int) -> int | None:
+    if pos >= limit or text[pos] != "(":
+        return None
+    end = _skip_link_destination_or_ref(text, pos, limit)
+    return end if end > pos else None
+
+
+def _skip_image_syntax(text: str, pos: int, limit: int, references: dict | None = None) -> tuple[int, int] | None:
+    refs = references or {}
     search = pos
     while search < limit:
         start = _find_unescaped(text, "![", search, limit)
         if start < 0:
             return None
         p = start + 2
+        alt_start = p
         depth = 1
         while p < limit and depth > 0:
             ch = text[p]
@@ -276,8 +310,23 @@ def _skip_image_syntax(text: str, pos: int, limit: int) -> tuple[int, int] | Non
             elif ch == "]":
                 depth -= 1
                 if depth == 0:
-                    end = _skip_link_destination_or_ref(text, p + 1, limit)
-                    return start, end
+                    alt_raw = text[alt_start:p]
+                    after_alt = p + 1
+                    # 1. Inline image: ![alt](dest "title")
+                    inline_end = _skip_inline_dest_strict(text, after_alt, limit)
+                    if inline_end is not None:
+                        return start, inline_end
+                    # 2. Full / collapsed reference image: ![alt][ref] or ![alt][]
+                    if after_alt < limit and text[after_alt] == "[":
+                        ref_end = _skip_link_destination_or_ref(text, after_alt, limit)
+                        if ref_end > after_alt:
+                            ref_label = text[after_alt + 1 : ref_end - 1]
+                            if _has_ref(alt_raw if not ref_label.strip() else ref_label, refs):
+                                return start, ref_end
+                    # 3. Shortcut reference image: ![alt]
+                    if _has_ref(alt_raw, refs):
+                        return start, after_alt
+                    break
             p += 1
         search = start + 2
     return None
@@ -322,33 +371,155 @@ def _advance_escaped_literal(text: str, literal: str, pos: int, limit: int) -> i
     return pos + m.end() if m else None
 
 
-def body_text_spans(markdown: str) -> tuple[list[tuple[int, int, str]], list[tuple[int, int]]]:
-    """Map Markdown tokens to exact body character spans, excluding syntax regions.
+def _match_raw_text_from(
+    text: str, decoded: str, raw_start: int, limit: int
+) -> tuple[list[tuple[int, int]], int] | None:
+    """Match decoded inline text against raw markdown starting strictly at raw_start.
 
-    Excludes frontmatter, fence info strings, image alt/src/title, link destinations/titles,
-    and inline HTML tags so mark/leaf resolution can never match syntax metadata.
+    Returns exact literal subspans (where text[s:e] matches decoded slices byte-for-byte)
+    and the ending raw offset, skipping backslash escapes and HTML entities without emitting
+    misaligned spans.
+    """
+    r = raw_start
+    d = 0
+    d_len = len(decoded)
+    subs: list[tuple[int, int]] = []
+    lit_start: int | None = None
+
+    def flush_lit(end_pos: int) -> None:
+        nonlocal lit_start
+        if lit_start is not None and end_pos > lit_start:
+            subs.append((lit_start, end_pos))
+        lit_start = None
+
+    while d < d_len:
+        if r >= limit:
+            return None
+        if text[r] == "&":
+            em = _HTML_ENTITY_RE.match(text, r, limit)
+            if em is not None:
+                unescaped = html.unescape(em.group(0))
+                if unescaped and decoded.startswith(unescaped, d):
+                    flush_lit(r)
+                    r = em.end()
+                    d += len(unescaped)
+                    continue
+        if text[r] == decoded[d]:
+            if lit_start is None:
+                lit_start = r
+            r += 1
+            d += 1
+            continue
+        if text[r] == "\\" and r + 1 < limit and text[r + 1] in _ASCII_PUNCT and text[r + 1] == decoded[d]:
+            flush_lit(r)
+            r += 2
+            d += 1
+            continue
+        return None
+    flush_lit(r)
+    return subs, r
+
+
+def _match_raw_text_segments(text: str, decoded: str, pos: int, limit: int) -> tuple[list[tuple[int, int]], int] | None:
+    if not decoded:
+        return [], pos
+    idx = text.find(decoded, pos, limit)
+    if idx >= 0:
+        return [(idx, idx + len(decoded))], idx + len(decoded)
+    first = decoded[0]
+    candidate = pos
+    while candidate < limit:
+        ch = text[candidate]
+        if ch == first or (ch == "\\" and candidate + 1 < limit and text[candidate + 1] == first) or ch == "&":
+            res = _match_raw_text_from(text, decoded, candidate, limit)
+            if res is not None:
+                return res
+        candidate += 1
+    return None
+
+
+def _clip_subspans(subs: list[tuple[int, int]], min_start: int) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    for s, e in subs:
+        if e <= min_start:
+            continue
+        out.append((min_start if s < min_start else s, e))
+    return out
+
+
+def _empty_block(start: int, end: int) -> dict:
+    return {"spans": [], "image_spans": [], "start": start, "end": end, "unprovable": False}
+
+
+def body_block_spans(markdown: str) -> tuple[list[dict], list[tuple[int, int, str]], list[tuple[int, int]]]:
+    """Map Markdown tokens to block-scoped exact body character spans.
+
+    Excludes frontmatter, fence info strings, image alt/src/title (only validating real CommonMark
+    images via inline destination or parsed reference definitions), link destinations/titles,
+    task-list checkboxes, HTML inline tags, and unprovable decoded entities/escapes.
     """
     fm, body_md = extract_frontmatter(markdown)
     body_offset = int(fm["end_offset"]) if fm is not None else 0
     if not body_md:
-        return [], []
+        return [], [], []
     starts = _line_starts(body_md, body_offset)
     max_idx = len(starts) - 1
-    spans: list[tuple[int, int, str]] = []
+    blocks: list[dict] = []
+    flat_spans: list[tuple[int, int, str]] = []
     image_spans: list[tuple[int, int]] = []
     scan_cursor = body_offset
 
-    def emit(start: int, end: int, kind: str) -> None:
+    def emit(blk: dict, start: int, end: int, kind: str) -> None:
         if start >= end:
             return
-        if spans and spans[-1][1] == start and spans[-1][2] == kind:
-            spans[-1] = (spans[-1][0], end, kind)
+        blk_spans = blk["spans"]
+        if blk_spans and blk_spans[-1][1] == start and blk_spans[-1][2] == kind:
+            blk_spans[-1] = (blk_spans[-1][0], end, kind)
         else:
-            spans.append((start, end, kind))
+            blk_spans.append((start, end, kind))
+        if flat_spans and flat_spans[-1][1] == start and flat_spans[-1][2] == kind:
+            flat_spans[-1] = (flat_spans[-1][0], end, kind)
+        else:
+            flat_spans.append((start, end, kind))
 
-    tokens = MarkdownIt("commonmark").enable(["table", "strikethrough"]).parse(body_md)
+    env: dict = {}
+    tokens = MarkdownIt("commonmark").enable(["table", "strikethrough"]).parse(body_md, env)
+    references = env.get("references") or {}
+    list_stack: list[str] = []
+    item_para_seen: list[bool] = []
+    in_first_bullet_item_para = False
+
     for token in tokens:
-        if token.type == "fence" and token.map:
+        ttype = token.type
+        if ttype == "bullet_list_open":
+            list_stack.append("bullet")
+            continue
+        if ttype == "ordered_list_open":
+            list_stack.append("ordered")
+            continue
+        if ttype in {"bullet_list_close", "ordered_list_close"}:
+            if list_stack:
+                list_stack.pop()
+            continue
+        if ttype == "list_item_open":
+            item_para_seen.append(False)
+            continue
+        if ttype == "list_item_close":
+            if item_para_seen:
+                item_para_seen.pop()
+            continue
+        if ttype == "paragraph_open":
+            in_first_bullet_item_para = False
+            if item_para_seen and not item_para_seen[-1]:
+                item_para_seen[-1] = True
+                if list_stack and list_stack[-1] == "bullet":
+                    in_first_bullet_item_para = True
+            continue
+        if ttype == "paragraph_close":
+            in_first_bullet_item_para = False
+            continue
+
+        if ttype == "fence" and token.map:
             m0, m1 = token.map
             f_start = starts[min(m0, max_idx)]
             f_end = starts[min(m1, max_idx)]
@@ -361,20 +532,25 @@ def body_text_spans(markdown: str) -> tuple[list[tuple[int, int, str]], list[tup
                 fence_len = max(3, len(token.markup))
                 if re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", last_line):
                     inner_end = last_line_start
+            blk = _empty_block(inner_start, max(inner_start, inner_end))
             if inner_start < inner_end:
-                emit(inner_start, inner_end, "code_block")
+                emit(blk, inner_start, inner_end, "code_block")
+            blocks.append(blk)
             scan_cursor = max(scan_cursor, f_end, f_start)
             continue
 
-        if token.type == "code_block" and token.map:
+        if ttype == "code_block" and token.map:
             m0, m1 = token.map
             cb_start = starts[min(m0, max_idx)]
             cb_end = starts[min(m1, max_idx)]
-            emit(max(scan_cursor, cb_start), cb_end, "code_block")
+            s_pos = max(scan_cursor, cb_start)
+            blk = _empty_block(s_pos, max(s_pos, cb_end))
+            emit(blk, s_pos, cb_end, "code_block")
+            blocks.append(blk)
             scan_cursor = max(scan_cursor, cb_end)
             continue
 
-        if token.type == "inline" and token.children:
+        if ttype == "inline":
             if token.map:
                 m0, m1 = token.map
                 line_start = starts[min(m0, max_idx)]
@@ -384,21 +560,29 @@ def body_text_spans(markdown: str) -> tuple[list[tuple[int, int, str]], list[tup
                 line_end = len(markdown)
             p = max(scan_cursor, line_start)
             limit = max(p, line_end)
-            for child in token.children:
+            blk = _empty_block(p, limit)
+            is_first_child = True
+            for child in token.children or ():
                 ctype = child.type
                 if ctype == "image":
-                    found_img = _skip_image_syntax(markdown, p, limit)
-                    if found_img is not None:
-                        image_spans.append(found_img)
-                        p = found_img[1]
+                    is_first_child = False
+                    found_img = _skip_image_syntax(markdown, p, limit, references)
+                    if found_img is None:
+                        blk["unprovable"] = True
+                        break
+                    blk["image_spans"].append(found_img)
+                    image_spans.append(found_img)
+                    p = found_img[1]
                     continue
                 if ctype == "link_open":
+                    is_first_child = False
                     delim = "<" if child.markup == "autolink" else "["
                     idx = _find_unescaped(markdown, delim, p, limit)
                     if idx >= 0:
                         p = idx + 1
                     continue
                 if ctype == "link_close":
+                    is_first_child = False
                     if child.markup == "autolink":
                         idx = markdown.find(">", p, limit)
                         if idx >= 0:
@@ -409,43 +593,84 @@ def body_text_spans(markdown: str) -> tuple[list[tuple[int, int, str]], list[tup
                             p = _skip_link_destination_or_ref(markdown, idx + 1, limit)
                     continue
                 if ctype == "code_inline":
+                    is_first_child = False
                     found_code = _find_code_inline_span(markdown, child.markup, p, limit)
-                    if found_code is not None:
-                        inner_s, inner_e, after_e = found_code
-                        emit(inner_s, inner_e, "code_inline")
-                        p = after_e
+                    if found_code is None:
+                        blk["unprovable"] = True
+                        break
+                    inner_s, inner_e, after_e = found_code
+                    emit(blk, inner_s, inner_e, "code_inline")
+                    p = after_e
                     continue
                 if ctype == "html_inline":
+                    is_first_child = False
                     idx = markdown.find(child.content, p, limit)
                     if idx >= 0:
                         p = idx + len(child.content)
                     continue
                 if ctype in {"strong_open", "strong_close", "em_open", "em_close", "s_open", "s_close"}:
+                    is_first_child = False
                     if child.markup:
                         idx = _find_unescaped(markdown, child.markup, p, limit)
                         if idx >= 0:
                             p = idx + len(child.markup)
                     continue
                 if ctype in {"softbreak", "hardbreak"}:
+                    is_first_child = False
                     nl = markdown.find("\n", p, limit)
                     if nl >= 0:
                         if ctype == "softbreak":
-                            emit(nl, nl + 1, "text")
+                            emit(blk, nl, nl + 1, "text")
                         p = nl + 1
                     continue
                 if ctype == "text" and child.content:
-                    idx = markdown.find(child.content, p, limit)
-                    if idx >= 0:
-                        end = idx + len(child.content)
-                        emit(idx, end, "text")
-                        p = end
-                    else:
-                        adv = _advance_escaped_literal(markdown, child.content, p, limit)
-                        if adv is not None:
-                            p = adv
+                    check_task = is_first_child and in_first_bullet_item_para
+                    is_first_child = False
+                    matched = _match_raw_text_segments(markdown, child.content, p, limit)
+                    if matched is None:
+                        blk["unprovable"] = True
+                        break
+                    subs, end_pos = matched
+                    if check_task:
+                        task_m = _TASK_MARKER_RE.match(child.content)
+                        if task_m is not None:
+                            prefix_match = _match_raw_text_segments(markdown, task_m.group(0), p, end_pos)
+                            if prefix_match is None:
+                                blk["unprovable"] = True
+                                break
+                            subs = _clip_subspans(subs, prefix_match[1])
+                    for sub_s, sub_e in subs:
+                        emit(blk, sub_s, sub_e, "text")
+                    p = end_pos
+                    continue
+                is_first_child = False
+            blk["end"] = max(blk["start"], p)
+            blocks.append(blk)
             scan_cursor = max(scan_cursor, p)
 
-    return spans, image_spans
+    return blocks, flat_spans, image_spans
+
+
+def body_text_spans(markdown: str) -> tuple[list[tuple[int, int, str]], list[tuple[int, int]]]:
+    """Return flattened body text spans and verified image spans."""
+    _blocks, flat_spans, image_spans = body_block_spans(markdown)
+    return flat_spans, image_spans
+
+
+def count_tree_textblocks(tree: dict | None) -> int:
+    if not tree:
+        return 0
+    total = 0
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        if node.get("type") in {"paragraph", "heading", "codeBlock"}:
+            total += 1
+            continue
+        children = node.get("content")
+        if children:
+            stack.extend(reversed(children))
+    return total
 
 
 def locate_in_spans(
@@ -503,6 +728,8 @@ def parse(markdown: str, preserved: list[dict]) -> dict:
         "td": "tableCell",
     }
 
+    html_leaf_ids: set[int] = set()
+
     def inline(tokens):
         content, marks = [], []
         mark_names = {"strong": "bold", "em": "italic", "s": "strike", "link": "link"}
@@ -530,6 +757,8 @@ def parse(markdown: str, preserved: list[dict]) -> dict:
                     node = {"type": "text", "text": text}
                     if current:
                         node["marks"] = current
+                    if token.type == "html_inline":
+                        html_leaf_ids.add(id(node))
                     content.append(node)
             elif token.type == "hardbreak":
                 content.append({"type": "hardBreak"})
@@ -589,7 +818,9 @@ def parse(markdown: str, preserved: list[dict]) -> dict:
             node["content"] = children
 
     tasks(root)
-    spans, image_spans = body_text_spans(markdown)
+    blocks, flat_spans, image_spans = body_block_spans(markdown)
+    use_blocks = count_tree_textblocks(root) == len(blocks)
+    block_idx = 0
     span_state = [0]
     img_idx = 0
     cursor = body_offset
@@ -597,31 +828,61 @@ def parse(markdown: str, preserved: list[dict]) -> dict:
     intervals = sorted(unique.values(), key=lambda m: (m["start"], m["end"]))
     interval_index, active = 0, []
 
-    def restore(node, in_code_block: bool = False):
-        nonlocal cursor, interval_index, active, img_idx
-        if node.get("type") == "frontmatter":
+    def restore(
+        node,
+        in_code_block: bool = False,
+        cur_block: dict | None = None,
+        cur_state: list[int] | None = None,
+        cur_img_box: list[int] | None = None,
+    ):
+        nonlocal cursor, interval_index, active, img_idx, block_idx
+        ntype = node.get("type")
+        if ntype == "frontmatter":
             return
-        next_code_block = in_code_block or node.get("type") == "codeBlock"
+        if ntype in {"paragraph", "heading", "codeBlock"}:
+            if use_blocks and block_idx < len(blocks):
+                cur_block = blocks[block_idx]
+                cur_state = [0]
+                cur_img_box = [0]
+                cursor = max(cursor, cur_block["start"])
+            block_idx += 1
+        next_code_block = in_code_block or ntype == "codeBlock"
         children = []
         for child in node.get("content", []):
             if child.get("type") == "image":
-                if img_idx < len(image_spans):
+                if cur_block is not None and cur_img_box is not None:
+                    blk_imgs = cur_block["image_spans"]
+                    if not cur_block["unprovable"] and cur_img_box[0] < len(blk_imgs):
+                        cursor = max(cursor, blk_imgs[cur_img_box[0]][1])
+                        cur_img_box[0] += 1
+                elif img_idx < len(image_spans):
                     cursor = max(cursor, image_spans[img_idx][1])
                     img_idx += 1
                 children.append(child)
                 continue
             if child.get("type") != "text":
-                restore(child, next_code_block)
+                restore(child, next_code_block, cur_block, cur_state, cur_img_box)
+                children.append(child)
+                continue
+            if id(child) in html_leaf_ids:
                 children.append(child)
                 continue
             text = child["text"]
             has_code_mark = any(m.get("type") == "code" for m in child.get("marks", []))
+            if not next_code_block and not has_code_mark and is_html_tag_leaf(text):
+                children.append(child)
+                continue
+            if cur_block is not None and cur_block["unprovable"]:
+                children.append(child)
+                continue
             allowed = (
                 frozenset({"code_block"})
                 if next_code_block
                 else (frozenset({"code_inline"}) if has_code_mark else frozenset({"text"}))
             )
-            loc = locate_in_spans(markdown, text, spans, cursor, allowed, span_state)
+            search_spans = cur_block["spans"] if cur_block is not None else flat_spans
+            search_state = cur_state if cur_state is not None else span_state
+            loc = locate_in_spans(markdown, text, search_spans, cursor, allowed, search_state)
             if loc is None:
                 children.append(child)
                 continue

@@ -202,9 +202,69 @@ export function diffParagraphHunks(before: string, after: string, options: DiffP
       maxEditLength: options.maxEditLength ?? 400,
     })
     if (midParts === undefined) {
-      // Budget exceeded: return a faithful block-level diff without blocking the main thread.
-      parts.push({value: oldTexts, removed: true})
-      parts.push({value: newTexts, added: true})
+      // Budget exceeded: return a faithful slice-based diff preserving exact boundary whitespace.
+      let effectivePrefix = prefixCount
+      let effectiveSuffix = suffixCount
+      let spliceStart = effectivePrefix > 0 ? oldBlocks[effectivePrefix - 1]!.end : 0
+      let spliceEnd = effectiveSuffix > 0 ? oldBlocks[oldBlocks.length - effectiveSuffix]!.start : before.length
+      let afterStart = effectivePrefix > 0 ? newBlocks[effectivePrefix - 1]!.end : 0
+      let afterEnd = effectiveSuffix > 0 ? newBlocks[newBlocks.length - effectiveSuffix]!.start : after.length
+      if (before.slice(0, spliceStart) !== after.slice(0, afterStart)) {
+        effectivePrefix = 0
+        spliceStart = 0
+        afterStart = 0
+      }
+      if (before.slice(spliceEnd) !== after.slice(afterEnd)) {
+        effectiveSuffix = 0
+        spliceEnd = before.length
+        afterEnd = after.length
+      }
+      const fallback: DiffSegment[] = []
+      let fSeq = 0
+      if (effectivePrefix > 0) {
+        const firstP = oldBlocks[0]!
+        const lastP = oldBlocks[effectivePrefix - 1]!
+        fallback.push({
+          kind: 'context',
+          id: `ctx-${fSeq++}-0`,
+          count: effectivePrefix,
+          startParagraph: firstP.paragraph,
+          endParagraph: lastP.paragraph,
+          text: before.slice(firstP.start, lastP.end),
+        })
+      }
+      const firstOld = oldBlocks[effectivePrefix]
+      const lastOld = oldBlocks[oldBlocks.length - effectiveSuffix - 1]
+      const replacement = after.slice(afterStart, afterEnd)
+      const oldSlice = before.slice(spliceStart, spliceEnd)
+      const hunkKind: DiffHunk['hunkKind'] =
+        oldSlice && replacement ? 'modify' : replacement ? 'insert' : 'delete'
+      fallback.push({
+        kind: 'hunk',
+        id: `h-fallback-${fSeq++}-${effectivePrefix}-${oldBlocks.length - effectiveSuffix}-${effectivePrefix}-${newBlocks.length - effectiveSuffix}`,
+        hunkKind,
+        paragraph: firstOld ? firstOld.paragraph : 1,
+        cpStart: firstOld ? firstOld.cpStart : cpLen(before.slice(0, spliceStart)),
+        cpEnd: lastOld ? lastOld.cpEnd : cpLen(before.slice(0, spliceEnd)),
+        spliceStart,
+        spliceEnd,
+        replacement,
+        before: oldSlice,
+        after: replacement,
+      })
+      if (effectiveSuffix > 0) {
+        const firstS = oldBlocks[oldBlocks.length - effectiveSuffix]!
+        const lastS = oldBlocks[oldBlocks.length - 1]!
+        fallback.push({
+          kind: 'context',
+          id: `ctx-${fSeq++}-${oldBlocks.length - effectiveSuffix}`,
+          count: effectiveSuffix,
+          startParagraph: firstS.paragraph,
+          endParagraph: lastS.paragraph,
+          text: before.slice(firstS.start, lastS.end),
+        })
+      }
+      return fallback
     } else {
       parts.push(...midParts)
     }

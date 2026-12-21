@@ -562,3 +562,229 @@ def test_item33_and_36_version_parity_and_compose_config(make_client) -> None:
         "OIDC_ALLOWED_EMAILS",
     ):
         assert f"${{{env_key}:" in compose, f"missing {env_key} mapping in docker-compose.yml"
+
+
+def test_rereview_p1_atomic_save_snapshot_before_commit(tmp_path: Path, fake_dist: Path) -> None:
+    from app.config import Settings
+    from app.docs.schemas import Create, Patch
+
+    settings = Settings(data_dir=tmp_path / "data", frontend_dist_dir=fake_dist, cowrite_auth_mode="password")
+    db_path = settings.resolved_db_path
+    clock = Clock()
+    sqlite.init(db_path, clock)
+    conn1 = sqlite.connect(db_path)
+    conn2 = sqlite.connect(db_path)
+    try:
+        created = service.create(conn1, Create(title="并发", content_md="A"), "manual", settings, clock)
+        doc_id = created["id"]
+
+        in_tx_seen: list[bool] = []
+        orig_detail = service.detail
+
+        def spy_detail(db, d_id, st, *, undo_snapshot_id=None):
+            in_tx_seen.append(db.in_transaction)
+            return orig_detail(db, d_id, st, undo_snapshot_id=undo_snapshot_id)
+
+        with mock.patch("app.docs.service.detail", side_effect=spy_detail):
+            saved_b = service.save(
+                conn1,
+                doc_id,
+                Patch(revision=1, content_revision=1, content_md="B"),
+                settings,
+                clock,
+            )
+        # detail() MUST execute while the write transaction is still open (before commit)
+        assert in_tx_seen == [True]
+        assert saved_b["content_md"] == "B"
+        assert saved_b["content_revision"] == 2
+
+        # Another writer committing C/3 afterwards cannot retroactively change saved_b
+        saved_c = service.save(
+            conn2,
+            doc_id,
+            Patch(revision=2, content_revision=2, content_md="C"),
+            settings,
+            clock,
+        )
+        assert saved_c["content_md"] == "C"
+        assert saved_c["content_revision"] == 3
+        assert saved_b["content_md"] == "B"
+        assert saved_b["content_revision"] == 2
+    finally:
+        conn1.close()
+        conn2.close()
+
+
+def test_rereview_p1_item08_entity_fake_image_and_task_checkbox(make_client) -> None:
+    client = make_client(cowrite_auth_mode="password")
+    headers = setup_and_login(client)
+
+    cases = [
+        (
+            "plain_image",
+            "![same](pic.png)same",
+            16,
+            20,
+            "same",
+            "![same](pic.png)changed",
+            "![same](pic.png)<span ",
+        ),
+        (
+            "entity_and_fake_image",
+            "![not] &amp; ![same](pic.png)same",
+            29,
+            33,
+            "same",
+            "![not] &amp; ![same](pic.png)changed",
+            "![not] &amp; ![same](pic.png)<span ",
+        ),
+        (
+            "task_checkbox",
+            "- [x] x",
+            6,
+            7,
+            "x",
+            "- [x] changed",
+            "- [x] <span ",
+        ),
+    ]
+
+    for label, md, exp_s, exp_e, exp_text, exp_accepted, exp_export_prefix in cases:
+        tree = markdown_json.parse(md, [])
+
+        def mark_last_text(node: dict) -> bool:
+            if node.get("type") == "text" and node.get("text"):
+                node["marks"] = [{"type": "highlight", "attrs": {"color": "#ffe0db"}}]
+                return True
+            for child in reversed(node.get("content", [])):
+                if mark_last_text(child):
+                    return True
+            return False
+
+        assert mark_last_text(tree), label
+        marks = document.semantic_marks(tree, md)
+        assert len(marks) == 1, label
+        assert (marks[0]["start"], marks[0]["end"]) == (exp_s, exp_e), (label, marks)
+        assert md[exp_s:exp_e] == exp_text, label
+
+        exported = document.export_markdown(md, tree, keep=True)
+        assert exported.startswith(exp_export_prefix), (label, exported)
+
+        doc = client.post("/api/docs", json={"title": label, "content_md": md}, headers=headers).json()
+        saved = client.patch(
+            f"/api/docs/{doc['id']}",
+            json={
+                "revision": doc["revision"],
+                "content_revision": doc["content_revision"],
+                "content_md": md,
+                "doc_json": tree,
+            },
+            headers=headers,
+        ).json()
+        prop = client.post(
+            f"/api/docs/{doc['id']}/proposals",
+            json={
+                "revision": saved["revision"],
+                "content_revision": saved["content_revision"],
+                "model": "bot",
+                "proposals": [{"mark_index": 1, "text": "changed", "note": "fix"}],
+            },
+            headers=headers,
+        ).json()
+        ann = prop["annotations"][0]
+        assert (ann["start"], ann["end"]) == (exp_s, exp_e), (label, ann)
+        accepted = client.patch(
+            f"/api/docs/{doc['id']}/annotations/{ann['id']}",
+            json={
+                "revision": prop["revision"],
+                "content_revision": prop["content_revision"],
+                "action": "accept",
+                "expected_version": ann["version"],
+            },
+            headers=headers,
+        ).json()
+        assert accepted["content_md"] == exp_accepted, (label, accepted["content_md"])
+
+
+def test_rereview_p2_item23_strict_style_indented_code_and_cross_code_stack() -> None:
+    sample = (
+        '<span style="color:blue">info</span>\n\n    <mark>test</mark>\n\n<span style="color:red">a `code` b</span>\n'
+    )
+    cleaned = document.strip_review_marks(sample)
+    assert '<span style="color:blue">info</span>' in cleaned
+    assert "    <mark>test</mark>" in cleaned
+    assert cleaned.endswith("a `code` b\n")
+    assert cleaned.count("</span>") == 1
+
+
+def test_rereview_p2_item24_html_heavy_600_paragraphs_fast() -> None:
+    paras = [f"段{i}: <span>a</span> <span>b</span> abcdefghijklmno" for i in range(600)]
+    old = "\n\n".join(paras)
+    new = "\n\n".join(p.replace("abc", "xyz", 1) for p in paras)
+    tree = markdown_json.parse(old, [])
+    t0 = time.perf_counter()
+    rebuilt = document.remap_json(tree, old, new)
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+    assert elapsed_ms < 150.0, f"600 HTML-heavy paras remap_json took {elapsed_ms:.1f}ms"
+    assert len(rebuilt["content"]) == 600
+    assert any("xyzdefghijklmno" in n.get("text", "") for n in rebuilt["content"][599]["content"])
+
+
+def test_rereview_p2_item27_sse_full_doc_returns_exact_inserted_id(make_client) -> None:
+    client = make_client(cowrite_auth_mode="password")
+    headers = setup_and_login(client)
+    doc = client.post("/api/docs", json={"title": "全文ID", "content_md": "原始全文"}, headers=headers).json()
+    doc_id = doc["id"]
+
+    # Force same-second timestamps and reverse alphabetical IDs: ann_z inserted first, ann_a second
+    ids_iter = iter(["ann_z", "prop_1", "ann_a", "prop_2"])
+    fixed_clock = Clock()
+    client.app.state.clock = fixed_clock
+
+    async def stream_chunks(chunks: list[str]):
+        for c in chunks:
+            yield c
+
+    with (
+        mock.patch.object(fixed_clock, "now_iso", return_value="2026-01-01T00:00:00+00:00"),
+        mock.patch("app.docs.service.uid", side_effect=lambda prefix: next(ids_iter)),
+        mock.patch("app.api.docs.resolve_llm_config", return_value=_fake_llm_cfg()),
+    ):
+        # Seed first full_doc proposal ann_z with text X
+        conn = sqlite.connect(client.app.state.settings.resolved_db_path)
+        try:
+            service.store_proposals(
+                conn,
+                doc_id,
+                doc["revision"],
+                [Proposal(mode="full_doc", text="X", note="first")],
+                "bot",
+                client.app.state.settings,
+                fixed_clock,
+                content_revision=doc["content_revision"],
+            )
+        finally:
+            conn.close()
+
+        # SSE full_doc revise inserts ann_a with text Y at the exact same timestamp
+        with mock.patch(
+            "app.api.docs.llm_client.generate",
+            return_value=stream_chunks([json.dumps({"mode": "full_doc", "text": "Y", "note": "second"}) + "\n"]),
+        ):
+            resp = client.post(
+                f"/api/docs/{doc_id}/revise",
+                json={
+                    "revision": doc["revision"],
+                    "content_revision": doc["content_revision"],
+                    "mode": "full_doc",
+                    "global_instruction": "重写",
+                    "model": "fast",
+                },
+                headers=headers,
+            )
+            assert resp.status_code == 200
+            evts = _parse_sse(resp.text)
+            prop_evt = next(d for n, d in evts if n == "proposal")
+            assert prop_evt["annotation_id"] == "ann_a"
+            assert prop_evt["annotation"]["id"] == "ann_a"
+            assert prop_evt["annotation"]["proposal_text"] == "Y"

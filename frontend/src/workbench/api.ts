@@ -129,28 +129,33 @@ export async function revise(
   }
   let done = false
   let streamError: ApiError | null = null
-  await readEvents(response.body, (event) => {
-    if (event.event === 'done') done = true
-    if (event.event === 'error') {
-      const code = typeof event.data.code === 'string'
-        ? event.data.code
-        : typeof event.data.error === 'string'
-          ? event.data.error
-          : 'stream_error'
-      const rawStatus = event.data.status
-      const status = typeof rawStatus === 'number'
-        ? rawStatus
-        : code === 'revision_conflict'
-          ? 409
-          : 500
-      streamError = new ApiError(status, {
-        ...event.data,
-        error: code,
-        message: event.data.message || event.data.error || '修订请求失败',
-      })
-    }
-    receive(event)
-  })
+  try {
+    await readEvents(response.body, (event) => {
+      if (event.event === 'done') done = true
+      if (event.event === 'error') {
+        const code = typeof event.data.code === 'string'
+          ? event.data.code
+          : typeof event.data.error === 'string'
+            ? event.data.error
+            : 'stream_error'
+        const rawStatus = event.data.status
+        const status = typeof rawStatus === 'number'
+          ? rawStatus
+          : code === 'revision_conflict'
+            ? 409
+            : 500
+        streamError = new ApiError(status, {
+          ...event.data,
+          error: code,
+          message: event.data.message || event.data.error || '修订请求失败',
+        })
+      }
+      receive(event)
+    })
+  } catch (err) {
+    if (streamError) throw streamError
+    throw err
+  }
   if (streamError) throw streamError
   if (!done) throw new Error('修订连接已中断，已收到的提案会保留，请刷新记录后重试')
 }

@@ -49,7 +49,14 @@ export function documentSession(initial:Doc) {
    clearTimeout(timer)
   }else{
    state.pendingInput=false
+   clearTimeout(timer)
+   if(state.dirty&&!state.conflict&&!state.remoteContentChanged&&!state.saving&&!state.busy&&!state.streaming){
+    timer=setTimeout(()=>void save().catch(()=>{}),650)
+   }
   }
+ }
+ function needsUnloadGuard():boolean {
+  return state.dirty||state.pendingInput||state.saving||state.busy||state.conflict||state.remoteContentChanged
  }
  function adopt(doc:Doc,body=true) {
   state.doc=doc
@@ -72,16 +79,32 @@ export function documentSession(initial:Doc) {
   if(state.conflict)throw new Error(state.error)
   if(state.remoteContentChanged)throw new Error('已忽略远端新版本，自动保存已暂停，请先选择「用本地覆盖保存」或「载入最新」')
   state.saving=true
+  let divergentConflict=false
   try {
    while(state.dirty&&!state.conflict&&!state.remoteContentChanged) {
     const epoch=state.epoch
-    const patch:Patch&{canonical_base_md?:string}={revision:state.doc.revision,content_revision:state.doc.content_revision,title:state.title.trim()||'未命名文档',content_md:state.md,doc_json:state.json}
+    const sentContentRev=state.doc.content_revision
+    const sentTitle=state.title.trim()||'未命名文档'
+    const sentMd=state.md
+    const patch:Patch&{canonical_base_md?:string}={revision:state.doc.revision,content_revision:sentContentRev,title:sentTitle,content_md:sentMd,doc_json:state.json}
     if(state.canonicalBase!==null)patch.canonical_base_md=state.canonicalBase
     const doc=await request<Doc>(docPath(state.doc.id),{method:'PATCH',body:patch})
+    const matchesSubmitted=doc.content_md===sentMd&&doc.title===sentTitle&&(doc.content_revision===sentContentRev||doc.content_revision===sentContentRev+1)
+    if(!matchesSubmitted){
+     divergentConflict=true
+     state.remote=doc
+     state.conflict=true
+     markRemoteContentChanged(doc.content_revision)
+     state.error='保存响应包含其他窗口的新版本。本地编辑已保留，自动保存已暂停，请先对照服务器版本。'
+     throw new ApiError(409,{error:'revision_conflict',message:state.error})
+    }
     adopt(doc,epoch===state.epoch&&!state.pendingInput)
     state.error=''
    }
-  }catch(error){await fail(error);throw error}
+  }catch(error){
+   if(!divergentConflict)await fail(error)
+   throw error
+  }
   finally{state.saving=false}
  }
  function save(){clearTimeout(timer);return serialize(saveNow)}
@@ -270,16 +293,20 @@ export function documentSession(initial:Doc) {
   clearTimeout(timer)
   return serialize(async()=>{
    state.saving=true
+   let divergentConflict=false
    try{
     let lastError:unknown
     for(let attempt=0;attempt<2;attempt++){
      const baseDoc=await getDoc(state.doc.id)
      const epoch=state.epoch
+     const sentContentRev=baseDoc.content_revision
+     const sentTitle=state.title.trim()||'未命名文档'
+     const sentMd=state.md
      const patchBody:Patch&{canonical_base_md?:string}={
       revision:baseDoc.revision,
-      content_revision:baseDoc.content_revision,
-      title:state.title.trim()||'未命名文档',
-      content_md:state.md,
+      content_revision:sentContentRev,
+      title:sentTitle,
+      content_md:sentMd,
       doc_json:state.json,
      }
      if(state.canonicalBase!==null&&baseDoc.base_content_md===state.doc.base_content_md){
@@ -287,24 +314,35 @@ export function documentSession(initial:Doc) {
      }
      try{
       const saved=await request<Doc>(docPath(state.doc.id),{method:'PATCH',body:patchBody})
+      const matchesSubmitted=saved.content_md===sentMd&&saved.title===sentTitle&&(saved.content_revision===sentContentRev||saved.content_revision===sentContentRev+1)
+      if(!matchesSubmitted){
+       divergentConflict=true
+       state.remote=saved
+       state.conflict=true
+       markRemoteContentChanged(saved.content_revision)
+       state.error='保存响应包含其他窗口的新版本。本地编辑已保留，自动保存已暂停，请先对照服务器版本。'
+       throw new ApiError(409,{error:'revision_conflict',message:state.error})
+      }
       state.conflict=false
       state.remote=null
       state.remoteContentChanged=false
       state.remoteContentIgnored=false
       state.error=''
-      adopt(saved,epoch===state.epoch)
-      if(epoch!==state.epoch){
-       recomputeDirty()
-       if(state.dirty)timer=setTimeout(()=>void save().catch(()=>{}),650)
+      adopt(saved,epoch===state.epoch&&!state.pendingInput)
+      if((epoch!==state.epoch||state.pendingInput)&&state.dirty){
+       timer=setTimeout(()=>void save().catch(()=>{}),650)
       }
       return saved
      }catch(error){
       lastError=error
-      if(!isRevisionConflict(error)||attempt===1)throw error
+      if(divergentConflict||!isRevisionConflict(error)||attempt===1)throw error
      }
     }
     throw lastError
-   }catch(error){await fail(error);throw error}
+   }catch(error){
+    if(!divergentConflict)await fail(error)
+    throw error
+   }
    finally{state.saving=false}
   })
  }
@@ -366,14 +404,14 @@ export function documentSession(initial:Doc) {
    state.error=''
    return 'reloaded'
   })
-  activeReloadPromise=run
-  run.finally(()=>{
+  const tracked=run.finally(()=>{
    options.signal?.removeEventListener('abort',onOuterAbort)
-   if(activeReloadPromise===run)activeReloadPromise=null
+   if(activeReloadPromise===tracked)activeReloadPromise=null
   })
-  return run
+  activeReloadPromise=tracked
+  return tracked
  }
  function dispose(){clearTimeout(timer);cancelReload();streamAbort.abort()}
- return {state,edit,setPendingInput,save,mutation,patch,stream,applyMetaSync,mergeDocMeta,markRemoteContentChanged,ignoreRemoteContent,syncRemoteContent,overwriteWithLocal,reload,cancelReload,dispose}
+ return {state,edit,setPendingInput,needsUnloadGuard,save,mutation,patch,stream,applyMetaSync,mergeDocMeta,markRemoteContentChanged,ignoreRemoteContent,syncRemoteContent,overwriteWithLocal,reload,cancelReload,dispose}
 }
 export type DocumentSession=ReturnType<typeof documentSession>

@@ -746,4 +746,321 @@ describe('#25: diffParagraphHunks enforces budget on 4000-paragraph documents', 
     expect(segsSparse.some((s) => s.kind === 'context')).toBe(true)
     expect(applySelectedHunks(sparseBefore, hunksSparse, new Set(hunksSparse.map((h) => h.id)))).toBe(sparseAfter)
   })
+
+  it('preserves trailing newline boundary byte-for-byte on timeout fallback', () => {
+    const before = Array.from({ length: 4000 }, () => '甲甲').join('\n\n')
+    const after = Array.from({ length: 4000 }, () => '乙乙').join('\n\n') + '\n'
+    const segs = diffParagraphHunks(before, after, { maxEditLength: 10 })
+    const hunks = segs.filter((s): s is DiffHunk => s.kind === 'hunk')
+    expect(hunks).toHaveLength(1)
+    const rebuilt = applySelectedHunks(before, hunks, new Set([hunks[0]!.id]))
+    expect(rebuilt.length).toBe(after.length)
+    expect(rebuilt).toBe(after)
+  })
+})
+
+describe('PR #2 re-review regressions (5 P1 + 7 P2)', () => {
+  it('P1-1: pauses with conflict and never emits (3, A) when PATCH(1, B) returns divergent C/3', async () => {
+    const firstPatch = deferred<Response>()
+    const patches: Array<{ content_revision: number; content_md: string }> = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body || '{}'))
+        patches.push({ content_revision: body.content_revision, content_md: body.content_md })
+        return firstPatch.promise
+      }),
+    )
+
+    const session = documentSession(makeDoc({ content_md: 'A', revision: 1, content_revision: 1 }))
+    session.edit({ md: 'B' })
+    const savePromise = session.save()
+    await Promise.resolve()
+    // Revert back to A while B save is in flight
+    session.edit({ md: 'A' })
+    // Simulate stale response containing another window's C/3
+    firstPatch.resolve(jsonResponse(makeDoc({ content_md: 'C', revision: 3, content_revision: 3 })))
+
+    await expect(savePromise).rejects.toMatchObject({ status: 409, code: 'revision_conflict' })
+    expect(patches).toEqual([{ content_revision: 1, content_md: 'B' }])
+    expect(session.state.conflict).toBe(true)
+    expect(session.state.remoteContentChanged).toBe(true)
+    expect(session.state.remote?.content_md).toBe('C')
+    expect(session.state.doc.content_revision).toBe(1)
+    expect(session.state.md).toBe('A')
+    session.dispose()
+  })
+
+  it('P1-2 (#02): route guard re-checks pending source input arriving during save on update and leave', async () => {
+    sessionState.loaded = true
+    sessionState.auth_mode = 'password'
+    const patchGate = deferred<Response>()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        const method = init?.method || 'GET'
+        if (url.includes('/sync')) {
+          return jsonResponse({ changed: false, content_changed: false, meta_changed: false, revision: 1, content_revision: 1, sync_version: 1, updated_at: '' })
+        }
+        if (method === 'GET' && url.endsWith('/api/docs/doc_A')) return jsonResponse(makeDoc({ id: 'doc_A', content_md: 'A' }))
+        if (method === 'GET' && url.endsWith('/api/docs/doc_B')) return jsonResponse(makeDoc({ id: 'doc_B', content_md: 'B' }))
+        if (method === 'PATCH' && url.endsWith('/api/docs/doc_A')) return patchGate.promise
+        return jsonResponse({})
+      }),
+    )
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', component: { template: '<div />' } },
+        { path: '/doc/:docId', component: DocWorkbench },
+      ],
+    })
+    await router.push('/doc/doc_A')
+    await router.isReady()
+    const Host = { components: { RouterView }, template: '<RouterView :key="$route.path" />' }
+    const wrapper = mount(Host, { global: { plugins: [router] } })
+    await flushPromises()
+
+    const wb = wrapper.findComponent(DocWorkbench).vm as unknown as {
+      controller: ReturnType<typeof documentSession>
+    }
+    wb.controller.edit({ md: 'B' })
+    const navUpdate = router.push('/doc/doc_B').catch(() => {})
+    await Promise.resolve()
+    // Source buffer arrives while PATCH(1, B) is in flight
+    wb.controller.setPendingInput(true)
+    patchGate.resolve(jsonResponse(makeDoc({ id: 'doc_A', content_md: 'B', revision: 2, content_revision: 2 })))
+    await navUpdate
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/doc/doc_A')
+    expect(wb.controller.state.pendingInput).toBe(true)
+
+    // Leave route (/doc/A -> /) also remains blocked while pendingInput is true
+    await router.push('/').catch(() => {})
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/doc/doc_A')
+    wrapper.unmount()
+  })
+
+  it('P1-3 (#05): beforeunload blocks closing while saving mid-flight revert until A persists', async () => {
+    sessionState.loaded = true
+    sessionState.auth_mode = 'password'
+    const firstPatch = deferred<Response>()
+    const secondPatch = deferred<Response>()
+    let patchCount = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        const method = init?.method || 'GET'
+        if (url.includes('/sync')) {
+          return jsonResponse({ changed: false, content_changed: false, meta_changed: false, revision: 1, content_revision: 1, sync_version: 1, updated_at: '' })
+        }
+        if (method === 'GET') return jsonResponse(makeDoc({ content_md: 'A', revision: 1, content_revision: 1 }))
+        if (method === 'PATCH') {
+          patchCount += 1
+          return patchCount === 1 ? firstPatch.promise : secondPatch.promise
+        }
+        return jsonResponse({})
+      }),
+    )
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/doc/:docId', component: DocWorkbench }],
+    })
+    await router.push('/doc/doc_1')
+    await router.isReady()
+    const wrapper = mount(DocWorkbench, { global: { plugins: [router] } })
+    await flushPromises()
+
+    const vm = wrapper.vm as unknown as { controller: ReturnType<typeof documentSession> }
+    vm.controller.edit({ md: 'B' })
+    const savePromise = vm.controller.save()
+    await Promise.resolve()
+    // Revert to A while PATCH(1, B) is in flight -> dirty=false, saving=true
+    vm.controller.edit({ md: 'A' })
+    expect(vm.controller.state.dirty).toBe(false)
+    expect(vm.controller.state.saving).toBe(true)
+
+    const evtMid = new Event('beforeunload', { cancelable: true }) as BeforeUnloadEvent
+    window.dispatchEvent(evtMid)
+    expect(evtMid.defaultPrevented).toBe(true)
+
+    firstPatch.resolve(jsonResponse(makeDoc({ content_md: 'B', revision: 2, content_revision: 2 })))
+    await Promise.resolve()
+    secondPatch.resolve(jsonResponse(makeDoc({ content_md: 'A', revision: 3, content_revision: 3 })))
+    await savePromise
+    await flushPromises()
+
+    const evtDone = new Event('beforeunload', { cancelable: true }) as BeforeUnloadEvent
+    window.dispatchEvent(evtDone)
+    expect(evtDone.defaultPrevented).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('P1-4 (#07 + #25): caches shared hunk plan across panes and fails closed on unmapped skip', async () => {
+    const base = 'A\n\nkeep\n\nC'
+    const proposed = 'B\n\nkeep\n\nD'
+    const fullAnn = makeAnnotation({
+      id: 'ann_f',
+      kind: 'full_doc',
+      quote_text: base,
+      proposal_text: proposed,
+      start: 0,
+      end: base.length,
+      version: 1,
+    })
+    const skippedMap = reactive<Record<string, Record<string, boolean>>>({})
+    const unselectedMap = reactive<Record<string, Record<string, boolean>>>({})
+    const sharedCache = new Map<string, { segments: ReturnType<typeof diffParagraphHunks>; hunks: DiffHunk[] }>()
+
+    const desktop = mount(CoRevisionPane, {
+      props: {
+        doc: makeDoc({ content_md: base, annotations: [fullAnn] }),
+        diffs: [],
+        busy: false,
+        streaming: false,
+        conflict: false,
+        active: 'ann_f',
+        skippedHunksMap: skippedMap,
+        unselectedHunksMap: unselectedMap,
+        fullDocPlansCache: sharedCache,
+      },
+    })
+    await desktop.findAll('[data-hunk-skip]')[0]!.trigger('click')
+    await flushPromises()
+
+    // Mounting mobile drawer with sharedCache reuses stable plan without losing skip
+    const mobile = mount(CoRevisionPane, {
+      props: {
+        doc: makeDoc({ content_md: base, annotations: [{ ...fullAnn }] }),
+        diffs: [],
+        busy: false,
+        streaming: false,
+        conflict: false,
+        active: 'ann_f',
+        compact: true,
+        skippedHunksMap: skippedMap,
+        unselectedHunksMap: unselectedMap,
+        fullDocPlansCache: sharedCache,
+      },
+    })
+    await mobile.find('[data-batch-accept]').trigger('click')
+    expect(mobile.emitted('batch')).toBeUndefined()
+    expect(mobile.emitted('partialAccept')?.[0]?.[1]).toBe('A\n\nkeep\n\nD')
+
+    // Unmapped skipped ID (e.g. stale ID after forced re-segmentation) MUST disable both accept buttons
+    const staleSkipped = reactive<Record<string, Record<string, boolean>>>({
+      ann_f: { 'h-stale-timeout-id': true },
+    })
+    const unmapped = mount(CoRevisionPane, {
+      props: {
+        doc: makeDoc({ content_md: base, annotations: [fullAnn] }),
+        diffs: [],
+        busy: false,
+        streaming: false,
+        conflict: false,
+        active: 'ann_f',
+        skippedHunksMap: staleSkipped,
+      },
+    })
+    expect(unmapped.find('[data-hunk-unmapped-warning]').exists()).toBe(true)
+    expect((unmapped.find('[data-batch-accept]').element as HTMLButtonElement).disabled).toBe(true)
+    expect((unmapped.find('.co-proposal > .co-actions > .co-primary').element as HTMLButtonElement).disabled).toBe(true)
+    await unmapped.find('[data-batch-accept]').trigger('click')
+    expect(unmapped.emitted('batch')).toBeUndefined()
+
+    await unmapped.find('[data-hunk-reset-selection]').trigger('click')
+    await flushPromises()
+    expect(unmapped.find('[data-hunk-unmapped-warning]').exists()).toBe(false)
+    expect((unmapped.find('[data-batch-accept]').element as HTMLButtonElement).disabled).toBe(false)
+
+    desktop.unmount()
+    mobile.unmount()
+    unmapped.unmount()
+  })
+
+  it('P2-#03: clearing pendingInput on a dirty draft restarts autosave timer', async () => {
+    vi.useFakeTimers()
+    let patchCalls = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        patchCalls += 1
+        const body = JSON.parse(String(init?.body || '{}'))
+        return jsonResponse(makeDoc({ content_md: body.content_md, revision: 2, content_revision: 2 }))
+      }),
+    )
+
+    const session = documentSession(makeDoc({ content_md: 'A', revision: 1, content_revision: 1 }))
+    session.edit({ md: 'B' })
+    session.setPendingInput(true)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(patchCalls).toBe(0)
+
+    session.setPendingInput(false)
+    await vi.advanceTimersByTimeAsync(700)
+    await flushPromises()
+    expect(patchCalls).toBe(1)
+    expect(session.state.doc.content_md).toBe('B')
+    session.dispose()
+  })
+
+  it('P2-#04: caught reload failure produces zero unhandledRejection', async () => {
+    const unhandled: unknown[] = []
+    const handler = (reason: unknown) => unhandled.push(reason)
+    process.on('unhandledRejection', handler)
+    try {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => jsonResponse({ error: 'boom', message: '载入失败' }, 500)),
+      )
+      const session = documentSession(makeDoc())
+      await expect(session.reload()).rejects.toThrow('载入失败')
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(unhandled).toHaveLength(0)
+      session.dispose()
+    } finally {
+      process.off('unhandledRejection', handler)
+    }
+  })
+
+  it('P2-#23: preserves blue span and 4-space indented code, strips span across inline code cleanly', () => {
+    const sample =
+      '<span style="color:blue">info</span>\n\n' +
+      '    <mark>test</mark>\n\n' +
+      '<span style="color:red">a `code` b</span>\n'
+    const cleaned = stripReviewMarks(sample)
+    expect(cleaned).toContain('<span style="color:blue">info</span>')
+    expect(cleaned).toContain('    <mark>test</mark>')
+    expect(cleaned.endsWith('a `code` b\n')).toBe(true)
+    expect((cleaned.match(/<\/span>/g) || []).length).toBe(1)
+  })
+
+  it('P2-#27: preserves parsed SSE business error even if reader throws socket reset afterwards', async () => {
+    const encoder = new TextEncoder()
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode('event: error\ndata: {"code":"revision_conflict","status":409,"message":"版本冲突"}\n\n'),
+        )
+      },
+      pull() {
+        throw new Error('socket closed')
+      },
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } })),
+    )
+
+    await expect(revise('doc_1', 1, ['ann_1'], 'fast', '', () => {})).rejects.toMatchObject({
+      status: 409,
+      code: 'revision_conflict',
+      message: '版本冲突',
+    })
+  })
 })

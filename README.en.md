@@ -49,6 +49,9 @@ docker compose up -d
 Open `http://127.0.0.1:8092` to create the admin account.
 
 - **Data Volume & Non-Root Ownership**: Defaults to the named volume `cowrite_data:/data`, inheriting `10001:10001` ownership automatically on first start. If switching to a host bind-mount (`./data:/data`), run `mkdir -p data && chown 10001:10001 data` first.
+- **Upgrading from v1.0.0 / v1.0.1**: Legacy `./data:/data` bind mounts are not mounted automatically after upgrading. Keep a backup of `./data` for rollback and choose one option:
+  1. Keep `- ./data:/data` in `docker-compose.yml` (with `chown -R 10001:10001 ./data`);
+  2. Or stop the container (`docker compose down`), back up `./data`, copy BOTH `cowrite.db` (plus `-wal`/`-shm` if present) AND `.secret_key` (`0600`, owner `10001:10001`) into the `cowrite_data` volume, start the service, and verify login, documents, and LLM settings before removing backups.
 - **Headless Admin Setup**: Set `COWRITE_ADMIN_USER` and `COWRITE_ADMIN_PASSWORD` in `.env` (takes effect only in `password` mode when no user exists yet).
 - **Single-Image Subpath Hosting**: Set `BASE_PATH=/cowrite` to mount under a subpath without rebuilding the frontend.
 - **Optional OIDC SSO**: Available in `password` mode only, disabled by default; an empty allowlist (`OIDC_ALLOWED_SUBS` / `OIDC_ALLOWED_EMAILS`) fails closed.
