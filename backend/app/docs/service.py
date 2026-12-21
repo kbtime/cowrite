@@ -3,6 +3,7 @@
 import json
 import re
 import sqlite3
+import unicodedata
 from contextlib import contextmanager
 from typing import Literal
 from uuid import uuid4
@@ -625,8 +626,8 @@ MAX_SOURCE_AGENT_LEN = 40
 def normalize_source_name(raw: str | None, max_len: int = MAX_SOURCE_AGENT_LEN) -> str:
     if not isinstance(raw, str):
         return ""
-    cleaned = re.sub(r"[\r\n\t]+", " ", raw)
-    cleaned = "".join(ch for ch in cleaned if ord(ch) >= 32 and ord(ch) != 127)
+    cleaned = re.sub(r"[\r\n\t\x85]+", " ", raw)
+    cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cc")
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned[:max_len].strip()
 

@@ -69,7 +69,7 @@ def test_bot_push_explicit_agent_wins_and_is_sanitized(make_client) -> None:
         json={
             "title": "草稿 C",
             "content_md": "hello",
-            "source_meta": {"agent": "  Claude\n\tCode\x07  " + "X" * 60},
+            "source_meta": {"agent": "  Claude\n\tCode\x07\x9b\x85Bot  " + "X" * 60},
         },
         headers=bot_headers,
     )
@@ -78,7 +78,9 @@ def test_bot_push_explicit_agent_wins_and_is_sanitized(make_client) -> None:
     assert "\n" not in sanitized_agent
     assert "\t" not in sanitized_agent
     assert "\x07" not in sanitized_agent
-    assert sanitized_agent.startswith("Claude Code ")
+    assert "\x85" not in sanitized_agent
+    assert "\x9b" not in sanitized_agent
+    assert sanitized_agent.startswith("Claude Code Bot ")
     assert len(sanitized_agent) == 40
 
     via_source_agent = client.post(
@@ -164,4 +166,7 @@ def test_proposals_backfill_token_name_for_generic_model(make_client) -> None:
     )
     assert explicit_prop.status_code == 201, explicit_prop.text
     anns = explicit_prop.json()["annotations"]
-    assert anns[-1]["proposal_model"] == "Claude Code"
+    new_anns = [item for item in anns if item["id"] != ann["id"]]
+    assert len(new_anns) == 1
+    assert new_anns[0]["proposal_note"] == "二次润色"
+    assert new_anns[0]["proposal_model"] == "Claude Code"
