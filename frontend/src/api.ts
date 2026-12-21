@@ -6,7 +6,12 @@ export class ApiError extends Error {
   constructor(status: number, body: Record<string, unknown> = {}) {
     super(String(body.message || body.detail || `请求失败 (${status})`))
     this.status = status
-    this.code = typeof body.error === 'string' ? body.error : undefined
+    this.code =
+      typeof body.error === 'string'
+        ? body.error
+        : typeof body.code === 'string'
+          ? body.code
+          : undefined
   }
 }
 

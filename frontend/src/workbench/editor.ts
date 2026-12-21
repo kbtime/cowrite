@@ -27,15 +27,224 @@ export const ReviewAnchor=Mark.create({
  renderHTML:({HTMLAttributes})=>['span',{'data-annotation-id':HTMLAttributes.annotationId,class:'co-anchor'},0],
  renderMarkdown:(node,helpers)=>helpers.renderChildren(node),
 })
-const FRONTMATTER_RE=/^---[ \t]*\r?\n([\s\S]*?)\r?\n(?:---|(?:\.\.\.))[ \t]*(?:\r?\n|$)/
-const YAML_KEY_RE=/^[A-Za-z0-9_.-]+[ \t]*:/
-function looksLikeYamlFrontmatter(body:string):boolean {
- if(!body.trim())return false
- let hasKey=false
+const SAFE_DATA_IMAGE_RE=/^data:image\/(?:png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=\s]+$/i
+const CTRL_OR_SPACE_RE=/[\u0000-\u001f\u007f\s]+/g
+const CTRL_RE=/[\u0000-\u001f\u007f]/
+const STRICT_DATA_CTRL_RE=/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/
+
+function decodeHtmlEntities(text:string):string {
+ return text
+  .replace(/&#(\d+);?/g,(_m,code)=>{const n=Number(code);return n>=0&&n<=0x10ffff?String.fromCodePoint(n):''})
+  .replace(/&#[xX]([0-9a-fA-F]+);?/g,(_m,hex)=>{const n=parseInt(hex,16);return n>=0&&n<=0x10ffff?String.fromCodePoint(n):''})
+  .replace(/&colon;/gi,':')
+  .replace(/&tab;/gi,'\t')
+  .replace(/&newline;/gi,'\n')
+}
+
+function isCandidateImageSrcSafe(trimmed:string):boolean {
+ if(!trimmed)return false
+ const compact=trimmed.replace(CTRL_OR_SPACE_RE,'')
+ if(!compact||compact.startsWith('//'))return false
+ if(/^https?:\/\//i.test(compact)){
+  return /^https?:\/\//i.test(trimmed)&&!CTRL_RE.test(trimmed)
+ }
+ if(SAFE_DATA_IMAGE_RE.test(trimmed)&&!STRICT_DATA_CTRL_RE.test(trimmed))return true
+ if(/^(?:\/(?!\/)|\.\/|\.\.\/)/.test(trimmed)){
+  return !CTRL_RE.test(trimmed)
+ }
+ const schemeEnd=compact.search(/[:/?#]/)
+ if(schemeEnd<0||compact[schemeEnd]!==':'){
+  return !CTRL_RE.test(trimmed)
+ }
+ return false
+}
+
+/** Allow http(s), safe raster base64 data URIs, and relative paths; block XSS schemes. */
+export function sanitizeImageSrc(raw:unknown):string {
+ if(typeof raw!=='string')return ''
+ const trimmed=raw.trim()
+ if(!trimmed)return ''
+ const unescaped=decodeHtmlEntities(trimmed).trim()
+ if(!isCandidateImageSrcSafe(trimmed)||!isCandidateImageSrcSafe(unescaped))return ''
+ return trimmed
+}
+
+export function isSafeImageSrc(raw:unknown):boolean {
+ return sanitizeImageSrc(raw).length>0
+}
+
+function hasUnbalancedParens(text:string):boolean {
+ let depth=0
+ for(const ch of text){
+  if(ch==='(')depth++
+  else if(ch===')'){
+   depth--
+   if(depth<0)return true
+  }
+ }
+ return depth!==0
+}
+
+function formatImageDest(src:string):string {
+ if(!src)return ''
+ if((/[\s\u0000-\u001f\u007f]/.test(src)||hasUnbalancedParens(src))&&!/^<.*>$/.test(src)){
+  return `<${src}>`
+ }
+ return src
+}
+
+const EMPTY_PARAGRAPH_MARKDOWN='&nbsp;'
+const NBSP_CHAR='\xA0'
+
+/** Keep standalone images inside paragraph nodes so inline CoImage always satisfies doc schema. */
+export const CoParagraph=Node.create({
+ name:'paragraph',
+ priority:1000,
+ group:'block',
+ content:'inline*',
+ parseHTML:()=>[{tag:'p'}],
+ renderHTML:({HTMLAttributes})=>['p',mergeAttributes(HTMLAttributes),0],
+ parseMarkdown:(token:{tokens?:Array<{type?:string;raw?:string;text?:string}>},helpers:{parseInline:(tokens:Array<{type?:string;raw?:string;text?:string}>)=>JSONContent[];createNode:(type:string,attrs?:Record<string,unknown>,content?:JSONContent[])=>JSONContent})=>{
+  const tokens=token.tokens||[]
+  const content=helpers.parseInline(tokens)
+  if(
+   tokens.length===1&&tokens[0]?.type==='text'&&
+   (tokens[0].raw===EMPTY_PARAGRAPH_MARKDOWN||tokens[0].text===EMPTY_PARAGRAPH_MARKDOWN||tokens[0].raw===NBSP_CHAR||tokens[0].text===NBSP_CHAR)&&
+   content.length===1&&content[0]?.type==='text'&&
+   (content[0].text===EMPTY_PARAGRAPH_MARKDOWN||content[0].text===NBSP_CHAR)
+  ){
+   return helpers.createNode('paragraph',undefined,[])
+  }
+  return helpers.createNode('paragraph',undefined,content)
+ },
+ renderMarkdown:(node:JSONContent,helpers:{renderChildren:(nodes:JSONContent[])=>string},ctx:{previousNode?:JSONContent|null})=>{
+  const content=Array.isArray(node.content)?node.content:[]
+  if(content.length===0){
+   const prevContent=Array.isArray(ctx?.previousNode?.content)?ctx.previousNode!.content!:[]
+   return ctx?.previousNode?.type==='paragraph'&&prevContent.length===0?EMPTY_PARAGRAPH_MARKDOWN:''
+  }
+  return helpers.renderChildren(content)
+ },
+ addCommands(){
+  return {
+   setParagraph:()=>({commands})=>commands.setNode(this.name),
+  }
+ },
+ addKeyboardShortcuts(){
+  return {'Mod-Alt-0':()=>this.editor.commands.setParagraph()}
+ },
+})
+
+export const CoImage=Node.create({
+ name:'image',
+ inline:true,
+ group:'inline',
+ draggable:false,
+ selectable:true,
+ atom:true,
+ addAttributes:()=>({
+  src:{default:''},
+  alt:{default:''},
+  title:{default:null},
+ }),
+ parseHTML:()=>[{
+  tag:'img[src]',
+  getAttrs:(element:HTMLElement)=>{
+   const src=sanitizeImageSrc(element.getAttribute('src'))
+   if(!src)return false
+   return {
+    src,
+    alt:element.getAttribute('alt')||'',
+    title:element.getAttribute('title')||null,
+   }
+  },
+ }],
+ renderHTML:({HTMLAttributes})=>{
+  const src=sanitizeImageSrc(HTMLAttributes.src)
+  const alt=typeof HTMLAttributes.alt==='string'?HTMLAttributes.alt:''
+  const title=typeof HTMLAttributes.title==='string'&&HTMLAttributes.title?HTMLAttributes.title:undefined
+  if(!src){
+   return [
+    'span',
+    {class:'co-image-blocked','data-blocked-image':'true'},
+    alt?`[已拦截不安全图片：${alt}]`:'[已拦截不安全图片]',
+   ]
+  }
+  const attrs:Record<string,string>={class:'co-image',src,alt}
+  if(title)attrs.title=title
+  return ['img',mergeAttributes(attrs)]
+ },
+ markdownTokenName:'image',
+ parseMarkdown:(token:{href?:string;text?:string;title?:string|null},helpers:{createNode:(type:string,attrs?:Record<string,unknown>,content?:JSONContent[])=>JSONContent})=>{
+  const src=sanitizeImageSrc(token.href||'')
+  return helpers.createNode('image',{
+   src,
+   alt:typeof token.text==='string'?token.text:'',
+   title:typeof token.title==='string'&&token.title?token.title:null,
+  })
+ },
+ renderMarkdown:(node:{attrs?:Record<string,unknown>})=>{
+  const src=sanitizeImageSrc(node.attrs?.src)
+  const alt=typeof node.attrs?.alt==='string'?node.attrs.alt:''
+  const title=typeof node.attrs?.title==='string'&&node.attrs.title?node.attrs.title:null
+  const dest=formatImageDest(src)
+  if(title){
+   const escapedTitle=title.replace(/\\/g,'\\\\').replace(/"/g,'\\"')
+   return `![${alt}](${dest} "${escapedTitle}")`
+  }
+  return `![${alt}](${dest})`
+ },
+})
+
+export const FRONTMATTER_RE=/^(?:\uFEFF)?(?:[ \t]*\r?\n)*---[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?(---|(?:\.\.\.))[ \t]*(?:\r?\n|$)/
+const FRONTMATTER_START_RE=/^(?:\uFEFF)?(?:[ \t]*\r?\n)*---[ \t]*\r?\n/
+const YAML_KEY_RE=/^(?:[A-Za-z0-9_.\u4e00-\u9fff\u00a0-\uffff][^:\r\n]*?|"(?:[^"\\]|\\.)+"|'(?:[^']|'')+')[ \t]*:(?:[ \t]|$)/
+function advanceFlowDepth(text:string,depth:number):number {
+ let inSingle=false,inDouble=false,prev=''
+ for(let i=0;i<text.length;i++){
+  const ch=text[i]!
+  if(ch==="'"&&!inDouble)inSingle=!inSingle
+  else if(ch==='"'&&!inSingle&&prev!=='\\')inDouble=!inDouble
+  else if(!inSingle&&!inDouble){
+   if(ch==='['||ch==='{')depth++
+   else if(ch===']'||ch==='}')depth=Math.max(0,depth-1)
+  }
+  prev=ch
+ }
+ return depth
+}
+export function looksLikeYamlFrontmatter(body:string|undefined):boolean {
+ if(body===undefined||!body.trim())return true
+ let hasKey=false,inBlockScalar=false,blockIndent=0,flowDepth=0
  for(const line of body.split(/\r?\n/)){
   if(!line.trim())continue
-  if(YAML_KEY_RE.test(line)){hasKey=true;continue}
-  if(/^[ \t]+/.test(line)||/^[ \t]*#/.test(line))continue
+  const indent=(line.match(/^[ \t]*/)||[''])[0].length
+  if(inBlockScalar){
+   if(indent>blockIndent)continue
+   inBlockScalar=false
+  }
+  if(flowDepth>0){
+   flowDepth=advanceFlowDepth(line,flowDepth)
+   continue
+  }
+  if(/^[ \t]*#/.test(line))continue
+  if(indent>0)continue
+  if(/^-[ \t]*(?:$|.+)/.test(line)){
+   if(!hasKey)return false
+   continue
+  }
+  const keyMatch=YAML_KEY_RE.exec(line)
+  if(keyMatch){
+   hasKey=true
+   const rest=line.slice(keyMatch[0].length).trim()
+   if(/^[|>][+-]?\d*[+-]?(?:\s+#.*)?$/.test(rest)){
+    inBlockScalar=true
+    blockIndent=indent
+   }else{
+    flowDepth=advanceFlowDepth(rest,0)
+   }
+   continue
+  }
   return false
  }
  return hasKey
@@ -48,27 +257,41 @@ export const Frontmatter=Node.create({
  defining:true,
  isolating:true,
  code:true,
+ addAttributes:()=>({
+  closing:{default:'---'},
+  empty:{default:false},
+ }),
  parseHTML:()=>[{tag:'pre[data-frontmatter]',preserveWhitespace:'full'}],
- renderHTML:()=>['pre',{'data-frontmatter':'true',class:'co-frontmatter'},0],
+ renderHTML:({HTMLAttributes})=>['pre',mergeAttributes({'data-frontmatter':'true',class:'co-frontmatter'},HTMLAttributes),0],
  markdownTokenName:'frontmatter',
  markdownTokenizer:{
   name:'frontmatter',
   level:'block',
-  start(src:string){return src.startsWith('---')?0:-1},
+  start(src:string){return FRONTMATTER_START_RE.test(src)?0:-1},
   tokenize(src,tokens,lexer){
-   if(tokens.length>0||(lexer as {state?:{top?:boolean}}).state?.top===false)return undefined
+   if(tokens.some(t=>t.type!=='space')||(lexer as {state?:{top?:boolean}}).state?.top===false)return undefined
    const match=FRONTMATTER_RE.exec(src)
-   if(!match||!looksLikeYamlFrontmatter(match[1]||''))return undefined
-   return {type:'frontmatter',raw:match[0],text:match[1]||''}
+   if(!match||!looksLikeYamlFrontmatter(match[1]))return undefined
+   const rawBody=match[1]
+   return {
+    type:'frontmatter',
+    raw:match[0],
+    text:rawBody??'',
+    closing:match[2]||'---',
+    empty:rawBody===undefined,
+   }
   },
  },
- parseMarkdown:(token:{text?:string},helpers:{createNode:(type:string,attrs?:Record<string,unknown>,content?:JSONContent[])=>JSONContent;createTextNode:(text:string)=>JSONContent})=>{
-  const content=token.text?[helpers.createTextNode(token.text)]:[]
-  return helpers.createNode('frontmatter',undefined,content)
+ parseMarkdown:(token:{text?:string;closing?:string;empty?:boolean},helpers:{createNode:(type:string,attrs?:Record<string,unknown>,content?:JSONContent[])=>JSONContent;createTextNode:(text:string)=>JSONContent})=>{
+  const text=(token.text||'').replace(/\r\n/g,'\n')
+  const content=text?[helpers.createTextNode(text)]:[]
+  return helpers.createNode('frontmatter',{closing:token.closing==='...'?'...':'---',empty:!!token.empty},content)
  },
- renderMarkdown:(node:{content?:JSONContent[]})=>{
+ renderMarkdown:(node:{attrs?:Record<string,unknown>;content?:JSONContent[]})=>{
   const text=(node.content||[]).map(child=>child.text||'').join('')
-  return `---\n${text}\n---`
+  const close=node.attrs?.closing==='...'?'...':'---'
+  if(!text&&node.attrs?.empty)return `---\n${close}`
+  return `---\n${text}\n${close}`
  },
 })
 export const anchorsKey=new PluginKey<DecorationSet>('cowrite-anchors')
@@ -103,7 +326,9 @@ export function editorExtensions(callbacks:EditorCallbacks={}) {
   }},
  })
  return [
-  StarterKit.configure({heading:{levels:[1,2,3,4]},underline:false,link:{openOnClick:false,autolink:false},trailingNode:false}),
+  StarterKit.configure({paragraph:false,heading:{levels:[1,2,3,4]},underline:false,link:{openOnClick:false,autolink:false},trailingNode:false}),
+  CoParagraph,
+  CoImage,
   // Review-only styles are stored in doc_json and intentionally have no Markdown delimiters.
   Mark.create({name:'underline',parseHTML:()=>[{tag:'u'}],renderHTML:()=>['u',{},0],renderMarkdown:(node,h)=>h.renderChildren(node)}),
   Highlight.extend({renderMarkdown:(node,helpers)=>helpers.renderChildren(node)}).configure({multicolor:true}),

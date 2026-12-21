@@ -9,7 +9,7 @@ import CoModal from '../workbench/CoModal.vue'
 import CoTagInput from '../workbench/CoTagInput.vue'
 import CoRevisionPane from '../workbench/CoRevisionPane.vue'
 import CoHistory from '../workbench/CoHistory.vue'
-import {autoTagDoc,docPath,downloadDocUrl,getDoc,getDocs,getDocSync,getFolders,patchDocMeta} from '../workbench/api'
+import {autoTagDoc,docPath,downloadDocUrl,getDoc,getDocs,getDocSync,getFolders,patchDocMeta,patchDocStatus} from '../workbench/api'
 import {cpSlice,manualDiffs,undoDiff,type LocalDiff} from '../workbench/diff'
 import {listQuery,listState} from '../workbench/list'
 import {createLivePoller} from '../workbench/liveSync'
@@ -27,7 +27,7 @@ const instructionInput=ref<HTMLTextAreaElement|null>(null)
 const lastUndo=ref<{snapshotId:string;annotationIds:string[];label:string}|null>(null)
 const quickIntents=['精简','补案例','换口径','重写','删除此段'] as const
 function showNotice(text:string,tone:'info'|'warning'='info'){notice.value=text;noticeTone.value=tone}
-const switchDocs=ref<Summary[]>([]),switchQuery=ref(''),switchBusy=ref(false),copyFallback=ref(''),confirmBaseline=ref(false),deleteAnnotation=ref<Annotation|null>(null),reloadConfirm=ref(false),keptLocal=ref(false)
+const switchDocs=ref<Summary[]>([]),switchQuery=ref(''),switchBusy=ref(false),copyFallback=ref(''),confirmBaseline=ref(false),deleteAnnotation=ref<Annotation|null>(null),reloadConfirm=ref(false),keptLocal=ref(false),loadLatestConfirm=ref(false),loadLatestBackedUp=ref(false),overwriteBusy=ref(false)
 const annotationDialog=ref(false),annotationKind=ref<'modify'|'delete'|'insert'>('modify'),instruction=ref(''),handwriting=ref(false),handwritten=ref(''),dialogBusy=ref(false),dialogError=ref(''),existing=ref<Annotation|null>(null),reanchoring=ref(false)
 const metaFolders=ref<Folder[]>([]),metaTags=ref<string[]>([]),metaBusy=ref(false),autoTagBusy=ref(false),foldersLoaded=ref(false),tagsLoaded=ref(false)
 let cleanCopyTimer:ReturnType<typeof setTimeout>|undefined
@@ -66,8 +66,10 @@ async function saveStatusMeta(nextStatus:string) {
  if(nextStatus!=='pending_review'&&nextStatus!=='revising'&&nextStatus!=='finalized')return
  metaBusy.value=true
  try{
-  flush()
-  await session.patch({status:nextStatus as DocStatus})
+  const updated=await patchDocStatus(session.state.doc.id,nextStatus as DocStatus)
+  session.state.doc.status=updated.status
+  session.state.doc.sync_version=Math.max(session.state.doc.sync_version,updated.sync_version)
+  session.state.doc.updated_at=updated.updated_at
   const labels:Record<DocStatus,string>={pending_review:'待审阅',revising:'修订中',finalized:'已定稿'}
   showNotice('状态已更新为「'+labels[nextStatus as DocStatus]+'」')
  }catch(e){showNotice(errorMessage(e),'warning')}
@@ -138,17 +140,34 @@ async function runAutoTag() {
 }
 type Range={start:number;end:number;quote_text:string}
 const anchorRange=ref<Range|null>(null),anchorContent=ref('')
-const diffs=computed(()=>state.value?manualDiffs(state.value.canonicalBase??state.value.doc.base_content_md,state.value.md):[])
+const diffs=shallowRef<LocalDiff[]>([])
+let diffTimer:ReturnType<typeof setTimeout>|undefined,lastDiffBase='',lastDiffMd=''
+function computeDiffs(base:string,md:string) {
+ if(base===lastDiffBase&&md===lastDiffMd)return
+ lastDiffBase=base;lastDiffMd=md
+ diffs.value=manualDiffs(base,md)
+}
+watch(()=>state.value?[(state.value.canonicalBase??state.value.doc.base_content_md),state.value.md] as const:null,pair=>{
+ clearTimeout(diffTimer)
+ if(!pair){lastDiffBase='';lastDiffMd='';diffs.value=[];return}
+ const [base,md]=pair
+ if(base===lastDiffBase&&md===lastDiffMd)return
+ const baseChanged=base!==lastDiffBase
+ if(baseChanged||Math.max(base.length,md.length)<=4000){
+  computeDiffs(base,md)
+  return
+ }
+ diffTimer=setTimeout(()=>computeDiffs(base,md),120)
+},{immediate:true})
 const locked=computed(()=>!!state.value&&(state.value.busy||state.value.streaming||state.value.conflict))
 const cardCount=computed(()=>diffs.value.length+(state.value?.doc.annotations.length||0))
-const suspended=computed(()=>annotationDialog.value||history.value||downloadOpen.value||mobileRevisions.value||switcher.value||confirmBaseline.value||!!deleteAnnotation.value||reloadConfirm.value)
+const suspended=computed(()=>annotationDialog.value||history.value||downloadOpen.value||mobileRevisions.value||switcher.value||confirmBaseline.value||!!deleteAnnotation.value||reloadConfirm.value||loadLatestConfirm.value)
 const unreadProposalList=ref<string[]>([])
 const unreadProposalSet=computed(()=>new Set(unreadProposalList.value))
 const syncState=ref<'synced'|'checking'|'reconnecting'>('synced')
 const lastSyncedAt=ref<Date|null>(null)
 const manualRefreshing=ref(false)
 let manualPollError=false
-const remoteBannerDismissed=ref(false),latestRemoteContentRev=ref(0),dismissedRemoteContentRev=ref(0)
 const pad2=(n:number)=>String(n).padStart(2,'0')
 const formatHM=(d:Date)=>`${pad2(d.getHours())}:${pad2(d.getMinutes())}`
 const formatHMS=(d:Date)=>`${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
@@ -194,21 +213,59 @@ async function jumpToIncomingProposal() {
  const targetId=unreadProposalList.value[unreadProposalList.value.length-1]
  if(targetId)await locateCard(targetId)
 }
+async function requestLoadLatest() {
+ const session=controller.value;if(!session)return
+ flush()
+ const locallyDirty=session.state.dirty||!!editor.value?.hasPendingSource?.()
+ if(locallyDirty){
+  loadLatestBackedUp.value=false
+  loadLatestConfirm.value=true
+  return
+ }
+ await loadLatestContent()
+}
+async function copyLocalBeforeLoad() {
+ if(!state.value)return
+ const ok=await copy(state.value.md)
+ if(ok)loadLatestBackedUp.value=true
+}
 async function loadLatestContent() {
  if(!controller.value)return
  try{
   await controller.value.reload()
+  loadLatestConfirm.value=false
+  loadLatestBackedUp.value=false
   lastUndo.value=null
-  remoteBannerDismissed.value=false
-  dismissedRemoteContentRev.value=0
   lastSyncedAt.value=new Date()
   syncState.value='synced'
   showNotice('已载入最新版本')
  }catch(e){showNotice(errorMessage(e),'warning')}
 }
 function dismissRemoteBanner() {
- remoteBannerDismissed.value=true
- dismissedRemoteContentRev.value=latestRemoteContentRev.value
+ controller.value?.ignoreRemoteContent()
+}
+async function overwriteLocalContent() {
+ const session=controller.value;if(!session||overwriteBusy.value)return
+ overwriteBusy.value=true
+ try{
+  flush()
+  await session.overwriteWithLocal()
+  loadLatestConfirm.value=false
+  reloadConfirm.value=false
+  lastUndo.value=null
+  lastSyncedAt.value=new Date()
+  syncState.value='synced'
+  showNotice('已用本地内容覆盖保存，自动保存已恢复')
+ }catch(e){showNotice(errorMessage(e),'warning')}
+ finally{overwriteBusy.value=false}
+}
+function onSaveStatusClick() {
+ const session=controller.value;if(!session)return
+ if(session.state.remoteContentChanged&&!session.state.conflict){
+  showNotice('自动保存已暂停，请点击「用本地覆盖保存」或「载入最新」处理远端更新','warning')
+  return
+ }
+ void safely(()=>session.save())
 }
 const poller=createLivePoller({
  intervalMs:4000,
@@ -245,11 +302,12 @@ const poller=createLivePoller({
   }
   if(!sync.content_changed&&sync.meta_changed){
    if(sync.content_revision<session.state.doc.content_revision)return
-   const {newProposedIds,orgChanged}=session.applyMetaSync(sync,addUnreadProposals)
+   const {newProposedIds,orgChanged,statusChanged}=session.applyMetaSync(sync,addUnreadProposals)
    if(foldersLoaded.value&&sync.folder_id&&!metaFolders.value.some(f=>f.id===sync.folder_id))foldersLoaded.value=false
    if(manual){
     if(newProposedIds.length>0)showNotice(`刚同步到 ${newProposedIds.length} 条新提案`)
     else if(orgChanged)showNotice('已同步最新标签与目录')
+    else if(statusChanged)showNotice('已同步最新文档状态')
     else showNotice('已同步最新修订状态')
    }
    return
@@ -257,10 +315,11 @@ const poller=createLivePoller({
   if(sync.content_changed){
    if(sync.content_revision<=session.state.doc.content_revision){
     if(sync.sync_version>session.state.doc.sync_version){
-     const {newProposedIds,orgChanged}=session.applyMetaSync(sync,addUnreadProposals)
+     const {newProposedIds,orgChanged,statusChanged}=session.applyMetaSync(sync,addUnreadProposals)
      if(manual){
       if(newProposedIds.length>0)showNotice(`刚同步到 ${newProposedIds.length} 条新提案`)
       else if(orgChanged)showNotice('已同步最新标签与目录')
+      else if(statusChanged)showNotice('已同步最新文档状态')
       else showNotice('已是最新，Bot 暂无新推送')
      }
     }else if(manual){
@@ -268,28 +327,23 @@ const poller=createLivePoller({
     }
     return
    }
-   latestRemoteContentRev.value=sync.content_revision
    const locallyDirty=session.state.dirty||!!editor.value?.hasPendingSource?.()||annotationDialog.value
    if(locallyDirty){
-    session.markRemoteContentChanged()
-    if(dismissedRemoteContentRev.value!==sync.content_revision)remoteBannerDismissed.value=false
-    if(manual)showNotice('正文已在别处更新，本地修改已保留','warning')
+    session.markRemoteContentChanged(sync.content_revision)
+    if(manual)showNotice('正文已在别处更新，本地修改已保留（自动保存已暂停）','warning')
     return
    }
    let appliedNewIds:string[]=[]
    const res=await session.syncRemoteContent(signal,ids=>{appliedNewIds=ids;addUnreadProposals(ids)})
    if(res==='applied'){
     lastUndo.value=null
-    remoteBannerDismissed.value=false
-    dismissedRemoteContentRev.value=0
     lastSyncedAt.value=new Date()
     if(manual){
      if(appliedNewIds.length>0)showNotice(`刚同步到 ${appliedNewIds.length} 条新提案`)
      else showNotice('已同步最新正文内容')
     }
    }else if(res==='dirty'){
-    if(dismissedRemoteContentRev.value!==sync.content_revision)remoteBannerDismissed.value=false
-    if(manual)showNotice('正文已在别处更新，本地修改已保留','warning')
+    if(manual)showNotice('正文已在别处更新，本地修改已保留（自动保存已暂停）','warning')
    }
   }
  },
@@ -325,16 +379,22 @@ async function safely(action:()=>Promise<unknown>) {try{flush();await action()}c
 function edit(value:{md:string;json:Record<string,unknown>;canonicalBase?:string}){controller.value?.edit(value)}
 function hotkey(event:KeyboardEvent) {
  if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==='s'){
-  event.preventDefault();if(!suspended.value&&!locked.value)void safely(async()=>{await controller.value?.save();showNotice('草稿已保存')})
+  event.preventDefault()
+  if(suspended.value||locked.value)return
+  if(state.value?.remoteContentChanged){
+   showNotice('自动保存已暂停，请先选择「用本地覆盖保存」或「载入最新」','warning')
+   return
+  }
+  void safely(async()=>{await controller.value?.save();showNotice('草稿已保存')})
  }
 }
-function beforeUnload(event:BeforeUnloadEvent){if(state.value?.dirty||state.value?.conflict){event.preventDefault();event.returnValue=''}}
+function beforeUnload(event:BeforeUnloadEvent){if(state.value?.dirty||state.value?.conflict||state.value?.remoteContentChanged){event.preventDefault();event.returnValue=''}}
 onMounted(()=>{void load();window.addEventListener('keydown',hotkey);window.addEventListener('beforeunload',beforeUnload)})
-onBeforeUnmount(()=>{clearTimeout(cleanCopyTimer);poller.stop();controller.value?.dispose();window.removeEventListener('keydown',hotkey);window.removeEventListener('beforeunload',beforeUnload)})
+onBeforeUnmount(()=>{clearTimeout(cleanCopyTimer);clearTimeout(diffTimer);poller.stop();controller.value?.dispose();window.removeEventListener('keydown',hotkey);window.removeEventListener('beforeunload',beforeUnload)})
 onBeforeRouteLeave(async()=>{
  if(!controller.value)return true
  flush()
- if(state.value?.conflict){showNotice('本地稿尚未处理，请先复制并处理版本冲突后离开','warning');return false}
+ if(state.value?.conflict||state.value?.remoteContentChanged){showNotice('本地稿尚未处理，请先复制并处理远端更新或版本冲突后离开','warning');return false}
  try{await controller.value.save();return true}
  catch{showNotice('保存未完成，已保留当前页面和本地稿','warning');return false}
 })
@@ -404,16 +464,16 @@ async function submitAnnotation(runAI=false) {
    if(!editor.value)throw new Error('编辑器尚未就绪')
    editor.value.replaceMarkdown(cpSlice(text,0,range.start)+'\n\n'+handwritten.value.trim()+'\n\n'+cpSlice(text,range.end))
    await session.save()
-   if(existing.value)await session.mutation(doc=>request<Doc>(docPath(id)+'/annotations/'+encodeURIComponent(existing.value!.id),{method:'DELETE'}))
+   if(existing.value)await session.mutation(()=>request<Doc>(docPath(id)+'/annotations/'+encodeURIComponent(existing.value!.id),{method:'DELETE'}),{localErrors:true})
   }else if(reanchoring.value&&existing.value){
-   await session.mutation(doc=>request<Doc>(docPath(id)+'/annotations/'+encodeURIComponent(existing.value!.id),{method:'PATCH',body:{revision:doc.revision,...range,instruction:instruction.value}}))
+   await session.mutation(doc=>request<Doc>(docPath(id)+'/annotations/'+encodeURIComponent(existing.value!.id),{method:'PATCH',body:{revision:doc.revision,content_revision:doc.content_revision,...range,instruction:instruction.value}}),{localErrors:true})
   }else{
    await session.mutation(async doc=>{
     if(doc.content_md!==anchorContent.value)throw new Error('正文已变化，请重新选择原文')
-    const result=await request<Annotation>(docPath(id)+'/annotations',{method:'POST',body:{revision:doc.revision,kind:annotationKind.value,instruction:instruction.value,...range}})
+    const result=await request<Annotation>(docPath(id)+'/annotations',{method:'POST',body:{revision:doc.revision,content_revision:doc.content_revision,kind:annotationKind.value,instruction:instruction.value,...range}})
     createdId=result.id
     return getDoc(id)
-   })
+   },{localErrors:true})
    if(createdId&&annotationKind.value!=='insert')editor.value?.anchor(createdId,range.start,range.end)
   }
   annotationDialog.value=false
@@ -424,14 +484,14 @@ async function submitAnnotation(runAI=false) {
 }
 async function annotationPatch(annotation:Annotation,instructionText:string) {
  const session=controller.value;if(!session)return
- await safely(()=>session.mutation(doc=>request<Doc>(docPath(id)+'/annotations/'+encodeURIComponent(annotation.id),{method:'PATCH',body:{revision:doc.revision,instruction:instructionText}})))
+ await safely(()=>session.mutation(doc=>request<Doc>(docPath(id)+'/annotations/'+encodeURIComponent(annotation.id),{method:'PATCH',body:{revision:doc.revision,content_revision:doc.content_revision,instruction:instructionText}}),{localErrors:true}))
 }
 async function revise(ids:string[],model:Model,followUp='',instructionText?:string) {
  const session=controller.value;if(!session)return
  await safely(async()=>{
   if(ids.length===1&&instructionText!==undefined){
    const ann=session.state.doc.annotations.find(item=>item.id===ids[0])
-   if(ann&&ann.instruction!==instructionText)await session.mutation(doc=>request<Doc>(docPath(id)+'/annotations/'+encodeURIComponent(ids[0]!),{method:'PATCH',body:{revision:doc.revision,instruction:instructionText}}))
+   if(ann&&ann.instruction!==instructionText)await session.mutation(doc=>request<Doc>(docPath(id)+'/annotations/'+encodeURIComponent(ids[0]!),{method:'PATCH',body:{revision:doc.revision,content_revision:doc.content_revision,instruction:instructionText}}),{localErrors:true})
   }
   await session.stream(ids,model,followUp)
  })
@@ -439,7 +499,7 @@ async function revise(ids:string[],model:Model,followUp='',instructionText?:stri
 async function decide(annotation:Annotation,action:'accept'|'reject') {
  const session=controller.value;if(!session)return
  await safely(async()=>{
-  const updated=await session.mutation(doc=>request<Doc>(docPath(id)+'/annotations/'+encodeURIComponent(annotation.id),{method:'PATCH',body:{revision:doc.revision,action}}))
+  const updated=await session.mutation(doc=>request<Doc>(docPath(id)+'/annotations/'+encodeURIComponent(annotation.id),{method:'PATCH',body:{revision:doc.revision,content_revision:doc.content_revision,action}}),{localErrors:true})
   markProposalRead(annotation.id)
   if(action==='accept'&&updated.undo_snapshot_id){
    lastUndo.value={
@@ -457,11 +517,12 @@ async function partialAccept(annotation:Annotation,partialText:string,remainingP
    method:'PATCH',
    body:{
     revision:doc.revision,
+    content_revision:doc.content_revision,
     action:'accept',
     partial_text:partialText,
     remaining_proposal_text:remainingProposalText,
    },
-  }))
+  }),{localErrors:true})
   markProposalRead(annotation.id)
   if(updated.undo_snapshot_id){
    lastUndo.value={snapshotId:updated.undo_snapshot_id,annotationIds:[annotation.id],label}
@@ -474,8 +535,8 @@ async function batch(action:'accept'|'reject') {
   let eligibleIds:string[]=[]
   const updated=await session.mutation(doc=>{
    eligibleIds=doc.annotations.filter(item=>item.status==='proposed'&&(action==='reject'||item.anchor_valid)).map(item=>item.id)
-   return request<Doc>(docPath(id)+'/annotations/batch',{method:'POST',body:{revision:doc.revision,action,annotation_ids:eligibleIds}})
-  })
+   return request<Doc>(docPath(id)+'/annotations/batch',{method:'POST',body:{revision:doc.revision,content_revision:doc.content_revision,action,annotation_ids:eligibleIds}})
+  },{localErrors:true})
   removeUnreadIds(eligibleIds)
   if(action==='accept'&&updated.undo_snapshot_id&&eligibleIds.length){
    lastUndo.value={
@@ -492,8 +553,8 @@ async function undoLastAccept() {
  await safely(async()=>{
   await session.mutation(doc=>request<Doc>(docPath(id)+'/snapshots/'+encodeURIComponent(undoItem.snapshotId)+'/restore',{
    method:'POST',
-   body:{revision:doc.revision,reopen_annotation_ids:undoItem.annotationIds},
-  }))
+   body:{revision:doc.revision,content_revision:doc.content_revision,reopen_annotation_ids:undoItem.annotationIds},
+  }),{localErrors:true})
   lastUndo.value=null
   showNotice('已撤销此步采纳，提案已还原回待验收状态')
  })
@@ -542,7 +603,7 @@ function showHistory(){flush();history.value=true}
   <div v-else-if="error" class="co-page co-alert" role="alert">{{error}}<button class="co-button" @click="load">重试</button><button class="co-button" @click="back">返回文档列表</button></div>
   <section v-else-if="state&&controller" class="co-page co-workbench co-focus">
    <header class="co-work-toolbar"><div class="co-title-tools"><button class="co-button co-back" aria-label="返回文档列表" @click="back"><SourceIcon name="docs-back"/><span>返回列表</span></button><button class="co-icon" aria-label="切换文档" @click="openSwitcher"><SourceIcon name="docs-switcher"/></button><input :value="state.title" class="co-title-input" aria-label="文档标题" maxlength="300" :disabled="locked" @input="controller.edit({title:($event.target as HTMLInputElement).value})"></div>
-    <div class="co-work-actions"><button class="co-save-status" :class="{'co-danger':state.conflict||state.error}" :disabled="locked||state.saving" @click="safely(()=>controller!.save())"><SourceIcon :name="state.conflict?'docs-warning':state.dirty?'docs-save':'docs-done'"/>{{state.conflict?'版本冲突':state.saving?'保存中…':state.dirty?'未保存':state.error?'保存失败':'已保存'}}</button>
+    <div class="co-work-actions"><button class="co-save-status" :class="{'co-danger':state.conflict||state.error||state.remoteContentChanged}" :disabled="locked||state.saving||overwriteBusy" @click="onSaveStatusClick"><SourceIcon :name="state.conflict||state.remoteContentChanged?'docs-warning':state.dirty?'docs-save':'docs-done'"/>{{state.conflict?'版本冲突':state.remoteContentChanged?'自动保存已暂停':state.saving?'保存中…':state.dirty?'未保存':state.error?'保存失败':'已保存'}}</button>
      <div class="co-sync-cluster">
       <span class="co-sync-indicator" data-sync-status :data-sync-state="syncState" :title="syncStatusTitle">
        <span v-if="syncState==='checking'" class="co-sync-spinner" aria-hidden="true"></span>
@@ -589,12 +650,20 @@ function showHistory(){flush();history.value=true}
      </button>
     </div>
    </div>
-   <div v-if="state.error||state.conflict" class="co-alert" role="alert"><p>{{state.error}}</p><div class="co-actions"><button class="co-button" @click="copyLocal">复制本地稿</button><button v-if="state.conflict" class="co-button" @click="reloadConfirm=true">对照并加载服务器版本</button><button v-else class="co-button" @click="safely(()=>controller!.save())">重试保存</button></div></div>
-   <div v-if="state.remoteContentChanged&&!state.conflict&&!remoteBannerDismissed" class="co-sync-banner" data-remote-content-banner role="status">
-    <span class="co-sync-banner-text"><SourceIcon name="docs-warning"/><span>正文已在别处更新</span></span>
+   <div v-if="state.error||state.conflict" class="co-alert" role="alert"><p>{{state.error}}</p><div class="co-actions"><button class="co-button" @click="copyLocal">复制本地稿</button><button v-if="state.conflict" class="co-button co-primary" data-overwrite-local-btn :disabled="overwriteBusy" @click="overwriteLocalContent">{{overwriteBusy?'保存中…':'用本地覆盖保存'}}</button><button v-if="state.conflict" class="co-button" @click="reloadConfirm=true">对照并加载服务器版本</button><button v-else class="co-button" @click="safely(()=>controller!.save())">重试保存</button></div></div>
+   <div v-if="state.remoteContentChanged&&!state.conflict&&!state.remoteContentIgnored" class="co-sync-banner" data-remote-content-banner role="status">
+    <span class="co-sync-banner-text"><SourceIcon name="docs-warning"/><span>正文已在别处更新，本地未保存修改已保留（自动保存已暂停）</span></span>
     <div class="co-sync-banner-actions">
-     <button type="button" class="co-button co-sync-load-btn" data-load-latest-btn :disabled="locked" @click="loadLatestContent"><SourceIcon name="docs-retry"/>载入最新版本</button>
-     <button type="button" class="co-icon co-sync-dismiss-btn" data-dismiss-remote-banner aria-label="忽略正文更新提示" @click="dismissRemoteBanner"><SourceIcon name="docs-close"/></button>
+     <button type="button" class="co-button co-sync-overwrite-btn" data-overwrite-local-btn :disabled="locked||overwriteBusy" @click="overwriteLocalContent"><SourceIcon name="docs-save"/>{{overwriteBusy?'保存中…':'用本地覆盖保存'}}</button>
+     <button type="button" class="co-button co-sync-load-btn" data-load-latest-btn :disabled="locked||overwriteBusy" @click="requestLoadLatest"><SourceIcon name="docs-retry"/>载入最新版本</button>
+     <button type="button" class="co-button co-sync-keep-btn" data-dismiss-remote-banner :disabled="locked||overwriteBusy" @click="dismissRemoteBanner">先保留本地继续编辑</button>
+    </div>
+   </div>
+   <div v-else-if="state.remoteContentChanged&&!state.conflict&&state.remoteContentIgnored" class="co-sync-banner co-sync-banner-paused" data-autosave-paused-banner role="status">
+    <span class="co-sync-banner-text"><SourceIcon name="docs-warning"/><span>已忽略远端新版本，自动保存已暂停 — 本地修改仅保存在当前页面</span></span>
+    <div class="co-sync-banner-actions">
+     <button type="button" class="co-button co-sync-overwrite-btn" data-overwrite-local-btn :disabled="locked||overwriteBusy" @click="overwriteLocalContent"><SourceIcon name="docs-save"/>{{overwriteBusy?'保存中…':'用本地覆盖保存'}}</button>
+     <button type="button" class="co-button co-sync-load-btn" data-load-latest-btn :disabled="locked||overwriteBusy" @click="requestLoadLatest"><SourceIcon name="docs-retry"/>载入最新</button>
     </div>
    </div>
    <p v-if="notice" class="co-notice" :class="{'co-notice-warn':noticeTone==='warning'}" :role="noticeTone==='warning'?'alert':'status'">{{notice}}</p>
@@ -639,7 +708,17 @@ function showHistory(){flush();history.value=true}
    </CoModal>
    <CoModal v-if="confirmBaseline" title="保存为新基准版本？" @close="confirmBaseline=false"><p>当前 {{diffs.length}} 处手动修改会存入历史版本，下一轮从当前正文开始对比。批注与待验收建议继续保留。</p><template #footer><button class="co-button" @click="confirmBaseline=false">取消</button><button class="co-button co-primary" :disabled="locked" @click="baseline">确认并保存</button></template></CoModal>
    <CoModal v-if="deleteAnnotation" title="删除这条批注？" @close="deleteAnnotation=null"><p>将删除批注意见和关联建议，保留正文。</p><template #footer><button class="co-button" @click="deleteAnnotation=null">取消</button><button class="co-button co-destructive" :disabled="locked" @click="removeAnnotation">删除批注</button></template></CoModal>
-   <CoModal v-if="reloadConfirm" title="处理版本冲突" wide @close="reloadConfirm=false"><p>本地稿仍保留在下方。复制并确认保留后，才会加载服务器版本。</p><div class="co-conflict-grid"><label>本地稿<textarea :value="state.md" class="co-input co-mono" rows="12" readonly @focus="($event.target as HTMLTextAreaElement).select()"></textarea></label><label>服务器稿<textarea :value="state.remote?.content_md||'暂未读取，请重新加载页面前先复制本地稿'" class="co-input co-mono" rows="12" readonly></textarea></label></div><label class="co-check-label"><input v-model="keptLocal" type="checkbox">我已保留需要的本地内容</label><template #footer><button class="co-button" @click="reloadConfirm=false">继续保留本地稿</button><button class="co-button co-primary" :disabled="!keptLocal" @click="reloadServer">加载服务器版本</button></template></CoModal>
+   <CoModal v-if="loadLatestConfirm" title="确认载入最新版本？" @close="loadLatestConfirm=false">
+    <div data-load-latest-modal>
+     <p class="co-warning">当前存在尚未保存的本地修改。直接载入将<strong>丢弃本地未保存修改</strong>并替换为服务器最新版本，建议先备份。</p>
+     <div class="co-actions" style="margin-top:12px">
+      <button type="button" class="co-button" data-copy-local-before-load @click="copyLocalBeforeLoad"><SourceIcon name="docs-copy"/>先复制我的本地正文</button>
+      <span v-if="loadLatestBackedUp" class="co-notice" role="status">已复制本地正文</span>
+     </div>
+    </div>
+    <template #footer><button type="button" class="co-button" @click="loadLatestConfirm=false">取消，保留本地</button><button type="button" class="co-button co-destructive" data-confirm-load-latest @click="loadLatestContent">确认丢弃本地未保存修改并载入最新版本</button></template>
+   </CoModal>
+   <CoModal v-if="reloadConfirm" title="处理版本冲突" wide @close="reloadConfirm=false"><p>本地稿仍保留在下方。复制并确认保留后，才会加载服务器版本，也可直接用本地内容覆盖保存。</p><div class="co-conflict-grid"><label>本地稿<textarea :value="state.md" class="co-input co-mono" rows="12" readonly @focus="($event.target as HTMLTextAreaElement).select()"></textarea></label><label>服务器稿<textarea :value="state.remote?.content_md||'暂未读取，请重新加载页面前先复制本地稿'" class="co-input co-mono" rows="12" readonly></textarea></label></div><label class="co-check-label"><input v-model="keptLocal" type="checkbox">我已保留需要的本地内容</label><template #footer><button class="co-button" @click="reloadConfirm=false">继续保留本地稿</button><button class="co-button" data-overwrite-local-btn :disabled="overwriteBusy" @click="overwriteLocalContent">{{overwriteBusy?'保存中…':'用本地覆盖保存'}}</button><button class="co-button co-primary" :disabled="!keptLocal" @click="reloadServer">加载服务器版本</button></template></CoModal>
    <CoModal v-if="switcher" title="切换文档" drawer @close="switcher=false"><form class="co-inline-form" @submit.prevent="loadSwitcher"><input v-model="switchQuery" class="co-input" placeholder="搜索标题" aria-label="搜索要切换的文档"><button class="co-button" :disabled="switchBusy">搜索</button></form><p v-if="switchBusy" role="status">正在加载…</p><button v-for="item in switchDocs" :key="item.id" class="co-switch-item" :class="{'co-current':item.id===id}" @click="switchDocument(item)"><SourceIcon name="docs-document"/>{{item.title}}</button><button class="co-button" @click="back">查看完整文档列表</button></CoModal>
   </section>
  </Shell>

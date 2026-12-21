@@ -1,6 +1,6 @@
 import { ApiError, request } from '../api'
 import { apiUrl } from '../runtimeConfig'
-import type { AutoTagOut, Doc, DocMetaPatch, DocSync, Folder, FoldersListing, Listing, ListSync, Model } from './types'
+import type { AutoTagOut, Doc, DocMetaPatch, DocStatus, DocSync, Folder, FoldersListing, Listing, ListSync, Model } from './types'
 
 export const docsPath = '/api/docs'
 export const syncPath = '/api/sync'
@@ -30,6 +30,10 @@ export function getDocs(query: Record<string, string>, signal?: AbortSignal) {
 
 export function patchDocMeta(id: string, body: DocMetaPatch) {
   return request<Doc>(`${docPath(id)}/meta`, { method: 'PATCH', body })
+}
+
+export function patchDocStatus(id: string, status: DocStatus) {
+  return request<Doc>(`${docPath(id)}/status`, { method: 'PATCH', body: { status } })
 }
 
 export function autoTagDoc(id: string, mode: 'merge' | 'replace' = 'merge') {

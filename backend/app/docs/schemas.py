@@ -243,6 +243,10 @@ class DocMetaPatch(Input):
         return normalize_tags(value) if value is not None else None
 
 
+class DocStatusPatch(Input):
+    status: Status
+
+
 class AutoTagRequest(Input):
     mode: Literal["merge", "replace"] = "merge"
 

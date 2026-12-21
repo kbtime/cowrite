@@ -1,4 +1,5 @@
 import {diffArrays} from 'diff'
+import {looksLikeYamlFrontmatter} from './editor'
 
 export type MarkdownBlock = {
   text: string
@@ -57,19 +58,37 @@ export function splitMarkdownBlocks(text: string): MarkdownBlock[] {
   const blocks: {start: number; end: number}[] = []
   let idx = 0
 
-  // Keep YAML frontmatter at document start as one atomic block.
-  if (lines.length >= 2 && lines[0]!.raw === '---') {
-    let endIdx = -1
-    for (let k = 1; k < lines.length; k += 1) {
-      if (lines[k]!.raw === '---' || lines[k]!.raw === '...') {
-        endIdx = k
-        break
+  // Keep YAML frontmatter at document start as one atomic block (supports BOM, leading blank lines, ---/...).
+  let fmStart = 0
+  while (fmStart < lines.length) {
+    const rawFirst = fmStart === 0 ? lines[fmStart]!.raw.replace(/^\uFEFF/, '') : lines[fmStart]!.raw
+    if (/^[ \t]*$/.test(rawFirst)) {
+      fmStart += 1
+      continue
+    }
+    if (/^---[ \t]*$/.test(rawFirst)) {
+      let endIdx = -1
+      for (let k = fmStart + 1; k < lines.length; k += 1) {
+        if (/^(?:---|(?:\.\.\.))[ \t]*$/.test(lines[k]!.raw)) {
+          endIdx = k
+          break
+        }
+      }
+      if (endIdx > fmStart) {
+        const fmBody =
+          endIdx === fmStart + 1
+            ? undefined
+            : lines
+                .slice(fmStart + 1, endIdx)
+                .map((l) => l.raw)
+                .join('\n')
+        if (looksLikeYamlFrontmatter(fmBody)) {
+          blocks.push({start: lines[fmStart]!.start, end: lines[endIdx]!.contentEnd})
+          idx = endIdx + 1
+        }
       }
     }
-    if (endIdx > 0) {
-      blocks.push({start: lines[0]!.start, end: lines[endIdx]!.contentEnd})
-      idx = endIdx + 1
-    }
+    break
   }
 
   while (idx < lines.length) {

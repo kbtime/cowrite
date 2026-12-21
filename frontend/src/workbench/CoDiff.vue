@@ -19,7 +19,28 @@ function inlineParts(rawBefore:string,rawAfter:string):{value:string;added?:bool
  const before=props.readable?readableText(rawBefore):rawBefore
  const after=props.readable?readableText(rawAfter):rawAfter
  if(props.readable&&rawBefore!==rawAfter&&before===after)return [{value:before},{value:'（格式调整）',added:true}]
- return (Math.max(before.length,after.length)<=32000?diffWordsWithSpace(before,after,{timeout:30,maxEditLength:3000}):undefined)||[{value:before,removed:true},{value:after,added:true}]
+ if(before===after)return before?[{value:before}]:[]
+ const minLen=Math.min(before.length,after.length)
+ let p=0
+ while(p<minLen&&before.charCodeAt(p)===after.charCodeAt(p))p++
+ if(p>0&&((p<before.length&&before.charCodeAt(p)>=0xdc00&&before.charCodeAt(p)<=0xdfff)||(p<after.length&&after.charCodeAt(p)>=0xdc00&&after.charCodeAt(p)<=0xdfff)||before.charCodeAt(p-1)>=0xd800&&before.charCodeAt(p-1)<=0xdbff||after.charCodeAt(p-1)>=0xd800&&after.charCodeAt(p-1)<=0xdbff))p--
+ let s=0
+ const maxS=minLen-p
+ while(s<maxS&&before.charCodeAt(before.length-1-s)===after.charCodeAt(after.length-1-s))s++
+ if(s>0&&((before.length-s<before.length&&before.charCodeAt(before.length-s)>=0xdc00&&before.charCodeAt(before.length-s)<=0xdfff)||(after.length-s<after.length&&after.charCodeAt(after.length-s)>=0xdc00&&after.charCodeAt(after.length-s)<=0xdfff)))s--
+ const bMid=before.slice(p,before.length-s),aMid=after.slice(p,after.length-s)
+ const out:{value:string;added?:boolean;removed?:boolean}[]=[]
+ if(p>0)out.push({value:before.slice(0,p)})
+ if(!bMid)out.push({value:aMid,added:true})
+ else if(!aMid)out.push({value:bMid,removed:true})
+ else if(Math.max(bMid.length,aMid.length)<=4000){
+  const midParts=diffWordsWithSpace(bMid,aMid,{timeout:30,maxEditLength:3000})||[{value:bMid,removed:true},{value:aMid,added:true}]
+  out.push(...midParts)
+ }else{
+  out.push({value:bMid,removed:true},{value:aMid,added:true})
+ }
+ if(s>0)out.push({value:before.slice(before.length-s)})
+ return out
 }
 
 const segments=computed(()=>props.collapse?diffParagraphHunks(props.before,props.after):[])

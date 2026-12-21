@@ -7,9 +7,7 @@ from contextlib import contextmanager
 from typing import Literal
 from uuid import uuid4
 
-from markdown_it import MarkdownIt
-
-from app.docs import document
+from app.docs import document, markdown_json
 from app.docs.schemas import (
     MAX_TAGS,
     Annotation,
@@ -17,6 +15,7 @@ from app.docs.schemas import (
     Batch,
     Create,
     DocMetaPatch,
+    DocStatusPatch,
     FolderCreate,
     FolderPatch,
     Patch,
@@ -486,6 +485,7 @@ def edit(
     *,
     content_revision: int | None = None,
     bumps_content: bool = True,
+    control: dict[str, bool] | None = None,
 ):
     db.execute("BEGIN IMMEDIATE")
     try:
@@ -504,7 +504,8 @@ def edit(
             )
         yield row
         now = clock.now_iso()
-        if bumps_content:
+        should_bump = control.get("bumps_content", bumps_content) if control is not None else bumps_content
+        if should_bump:
             db.execute(
                 "UPDATE docs SET revision=revision+1,content_revision=content_revision+1,"
                 "sync_version=sync_version+1,updated_at=? WHERE id=?",
@@ -615,7 +616,8 @@ def _update_baseline_for_diff(baseline: str, old: str, new: str) -> str:
 def create(db, body: Create, source, settings, clock) -> dict:
     title = body.title.strip()
     if not title:
-        h1 = re.search(r"^#\s+(.+?)\s*#*\s*$", body.content_md, re.M)
+        _, body_md = markdown_json.extract_frontmatter(body.content_md)
+        h1 = re.search(r"^#\s+(.+?)\s*#*\s*$", body_md, re.M)
         title = h1.group(1)[:300] if h1 else "未命名文档"
     doc_id, now = uid("doc_"), clock.now_iso()
     meta = json.dumps(body.source_meta, ensure_ascii=False)
@@ -765,32 +767,48 @@ def remap_annotations(db, doc_id, old, new, *, exclude_ids: set[str] | None = No
 
 
 def save(db, doc_id, body: Patch, settings, clock) -> dict:
-    with edit(db, doc_id, body.revision, clock, content_revision=body.content_revision, bumps_content=True) as row:
-        if body.canonical_base_md is not None and body.canonical_base_md != row["base_content_md"]:
-            parser = MarkdownIt("commonmark").enable(["table", "strikethrough"])
-            if parser.render(body.canonical_base_md) != parser.render(row["base_content_md"]):
+    control = {"bumps_content": False}
+    with edit(
+        db,
+        doc_id,
+        body.revision,
+        clock,
+        content_revision=body.content_revision,
+        bumps_content=False,
+        control=control,
+    ) as row:
+        base_changed = body.canonical_base_md is not None and body.canonical_base_md != row["base_content_md"]
+        if base_changed:
+            if markdown_json.canonical_equivalence_key(
+                body.canonical_base_md
+            ) != markdown_json.canonical_equivalence_key(row["base_content_md"]):
                 raise ApiError(422, "baseline_not_equivalent", "格式归一化不能改变基准正文；请使用确认新基准操作")
             db.execute("UPDATE docs SET base_content_md=? WHERE id=?", (body.canonical_base_md, doc_id))
+        new_title = body.title if body.title is not None else row["title"]
+        title_changed = new_title != row["title"]
         content = body.content_md if body.content_md is not None else row["content_md"]
         changed = content != row["content_md"]
+        existing_tree = json.loads(row["doc_json"]) if row["doc_json"] else None
+        doc_json_changed = "doc_json" in body.model_fields_set and body.doc_json != existing_tree
+        control["bumps_content"] = (
+            title_changed or changed or doc_json_changed or base_changed or bool(body.commit_baseline)
+        )
         tree = json.dumps(body.doc_json, ensure_ascii=False) if body.doc_json is not None else None
         if changed and body.doc_json is None:
-            rebuilt = document.remap_json(
-                json.loads(row["doc_json"]) if row["doc_json"] else None, row["content_md"], content
-            )
+            rebuilt = document.remap_json(existing_tree, row["content_md"], content)
             tree = json.dumps(rebuilt, ensure_ascii=False)
         if "doc_json" not in body.model_fields_set and not changed:
             tree = row["doc_json"]
         if changed:
             remap_annotations(db, doc_id, row["content_md"], content)
-        elif "doc_json" in body.model_fields_set and document.semantic_marks(
-            body.doc_json, content
-        ) != document.semantic_marks(json.loads(row["doc_json"]) if row["doc_json"] else None, content):
+        elif doc_json_changed and document.semantic_marks(body.doc_json, content) != document.semantic_marks(
+            existing_tree, content
+        ):
             db.execute(
                 "UPDATE doc_annotations SET anchor_valid=0 WHERE doc_id=? AND kind='full_doc' AND status='proposed'",
                 (doc_id,),
             )
-        status = body.status or ("revising" if changed or "doc_json" in body.model_fields_set else row["status"])
+        status = body.status or ("revising" if (changed or doc_json_changed) else row["status"])
         folder_id = row["folder_id"]
         if "folder_id" in body.model_fields_set or "folder_path" in body.model_fields_set:
             folder_id = resolve_folder_input_in_tx(db, body.folder_id, body.folder_path, clock)
@@ -801,7 +819,7 @@ def save(db, doc_id, body: Patch, settings, clock) -> dict:
         )
         db.execute(
             "UPDATE docs SET title=?,content_md=?,doc_json=?,status=?,folder_id=?,tags_json=? WHERE id=?",
-            (body.title or row["title"], content, tree, status, folder_id, tags_json, doc_id),
+            (new_title, content, tree, status, folder_id, tags_json, doc_id),
         )
         if body.commit_baseline:
             snapshot(db, get(db, doc_id), "manual", clock)
@@ -893,6 +911,21 @@ def apply_auto_tags(
         raise
 
 
+def update_status(db: sqlite3.Connection, doc_id: str, body: DocStatusPatch, settings, clock) -> dict:
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        get(db, doc_id)
+        db.execute(
+            "UPDATE docs SET status=?,sync_version=sync_version+1,updated_at=? WHERE id=?",
+            (body.status, clock.now_iso(), doc_id),
+        )
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+    return detail(db, doc_id, settings)
+
+
 def update_meta(db: sqlite3.Connection, doc_id: str, body: DocMetaPatch, settings, clock) -> dict:
     if not (body.model_fields_set & {"folder_id", "folder_path", "tags"}):
         raise ApiError(422, "empty_meta_patch", "请至少指定 folder_id、folder_path 或 tags")
@@ -978,7 +1011,11 @@ def add_annotation(db, doc_id, body: Annotation, clock) -> dict:
             if existing["kind"] == "full_doc":
                 continue
             if anchors_overlap(body.start, body.end, existing["start_pos"], existing["end_pos"]):
-                raise ApiError(409, "anchor_overlap", "此处已有批注，请修改原批注")
+                raise ApiError(
+                    409,
+                    "annotation_overlap",
+                    "该选区与已有批注重叠，请调整范围或直接编辑已有批注",
+                )
         now = clock.now_iso()
         db.execute(
             "INSERT INTO doc_annotations(id,doc_id,kind,anchor_id,quote_text,context_before,"
@@ -1110,18 +1147,22 @@ def apply_partial_full_doc(
 
 def change_annotation(db, doc_id, ann_id, body: AnnotationPatch, settings, clock):
     undo_snapshot_id: str | None = None
+    control = {"bumps_content": body.action == "accept"}
     with edit(
         db,
         doc_id,
         body.revision,
         clock,
         content_revision=body.content_revision,
-        bumps_content=(body.action == "accept"),
+        bumps_content=False,
+        control=control,
     ) as row:
         ann = get_annotation(db, doc_id, ann_id)
         if body.partial_text is not None or body.remaining_proposal_text is not None:
             if body.action != "accept" or ann["kind"] != "full_doc" or body.partial_text is None:
                 raise ApiError(422, "invalid_partial_accept", "部分采纳仅支持对全文提案执行 accept 并传入 partial_text")
+            if body.partial_text == row["content_md"]:
+                control["bumps_content"] = False
             undo_snapshot_id = apply_partial_full_doc(
                 db, doc_id, ann_id, body.partial_text, body.remaining_proposal_text, clock
             )
@@ -1146,7 +1187,11 @@ def change_annotation(db, doc_id, ann_id, body: AnnotationPatch, settings, clock
                     (doc_id, ann_id),
                 ):
                     if anchors_overlap(start, end, other["start_pos"], other["end_pos"]):
-                        raise ApiError(409, "anchor_overlap", "此处已有批注，请修改原批注")
+                        raise ApiError(
+                            409,
+                            "annotation_overlap",
+                            "该选区与已有批注重叠，请调整范围或直接编辑已有批注",
+                        )
                 db.execute(
                     "UPDATE doc_annotations SET start_pos=?,end_pos=?,quote_text=?,context_before=?,"
                     "context_after=?,anchor_valid=1,proposal_text=NULL,proposal_note=NULL,"
@@ -1174,18 +1219,21 @@ def change_annotation(db, doc_id, ann_id, body: AnnotationPatch, settings, clock
 
 def batch_annotations(db, doc_id: str, body: Batch, settings, clock) -> dict:
     undo_snapshot_id: str | None = None
+    control = {"bumps_content": False}
     with edit(
         db,
         doc_id,
         body.revision,
         clock,
         content_revision=body.content_revision,
-        bumps_content=(body.action == "accept"),
+        bumps_content=False,
+        control=control,
     ) as row:
         anns = [get_annotation(db, doc_id, ann_id) for ann_id in dict.fromkeys(body.annotation_ids)]
         eligible = [
             ann for ann in anns if ann["status"] == "proposed" and (body.action == "reject" or ann["anchor_valid"])
         ]
+        control["bumps_content"] = bool(body.action == "accept" and eligible)
         if body.action == "accept" and eligible:
             meta = _snapshot_accept_meta(db, doc_id, [a["id"] for a in eligible], f"批量采纳 {len(eligible)} 条提案")
             undo_snapshot_id = snapshot(db, row, "before_batch_accept", clock, meta=meta)
@@ -1310,7 +1358,11 @@ def _check_local_overlap(db, doc_id: str, start: int, end: int) -> None:
         (doc_id,),
     ):
         if anchors_overlap(start, end, existing["start_pos"], existing["end_pos"]):
-            raise ApiError(409, "anchor_overlap", "此处已有批注或提案，请先处理原批注")
+            raise ApiError(
+                409,
+                "annotation_overlap",
+                "该选区与已有批注或提案重叠，请调整范围或先处理已有批注",
+            )
 
 
 def _insert_local_proposal_annotation(
