@@ -1,0 +1,25 @@
+services:
+  cowrite:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: cowrite:1.0.0
+    container_name: cowrite
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8092:8092"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8092"
+      COWRITE_AUTH_MODE: password
+      DATA_DIR: /data
+      COOKIE_SECURE: "false"
+      # 子路径部署示例（同一镜像无需重编）：
+      # BASE_PATH: /cowrite
+      # PUBLIC_BASE_URL: https://docs.example.com
+      # 可选无头初始化管理员（仅在数据库尚无用户时生效）：
+      # COWRITE_ADMIN_USER: admin
+      # COWRITE_ADMIN_PASSWORD: ChangeMe1234
+    volumes:
+      - ./data:/data
+    mem_limit: 512m

@@ -1,0 +1,26 @@
+# 双写（CoWrite）测试与验收方案（v1.0.0）
+
+## 1. 自动化测试矩阵
+
+| 层级 | 命令 | 核心覆盖范围 |
+| --- | --- | --- |
+| 后端单测与集成 | `cd backend && .venv/bin/pytest -v` | `local` 模式免登/CLI 免 Token/回环 Fail-Closed 拒绝 `0.0.0.0` 启动；`password` 模式首次初始化/无头初始化/登录/限频/退出/CSRF；OIDC Discovery/白名单 fail-closed/回调校验/防循环；Fernet 加密 LLM 配置/永不回显/连通性测试；Token 筛选/分页/`cw_` 前缀/`docs:read`/`docs:write` 严格校验；文档 CRUD/3 态流转/8 类标记/批注/提案/逐段采纳/每步撤销；2 级文件夹与 Bot `400 folder_not_found`；异步自动打标写前空校验与仅增 `sync_version`；纯净 `.md` 下载（`strip_marks=1|0`）；`BASE_PATH=/cowrite` 注入；CLI 资产 SHA-256 一致性。 |
+| 后端代码规范 | `uvx ruff check backend && uvx ruff format --check backend` | 语法、安全规则、导入排序与格式检查零报错。 |
+| 前端单测与构建 | `cd frontend && npm test && npm run build` | Vitest 核心逻辑与组件测试（`stripReviewMarks`、3 态 `listState`、Diff 与逐段采纳撤销、组织侧栏与标签折叠搜索、实时同步、CLI 指引脱敏、`local`/`password` 顶栏模式切换、OIDC 登录防循环）；`vue-tsc --noEmit` 类型校验与 Vite 生产构建。 |
+| CLI 单元测试 | `python3 -m unittest discover -s cli -p 'test_*.py' -v` | 链接/ID 解析（根路径、`/cowrite`、纯 ID）；Token 优先级与 POSIX 权限警告/零回显；回环地址免 Token 直连；全部 7 条子命令（含 `pull` 默认文件名防穿越、`-o` 文件/目录、`--keep-marks --stdout`）与错误码（含 `400 folder_not_found`）。 |
+
+## 2. 本机本地化端到端实测
+
+使用独立本机目录（如 `~/.cowrite-local-verify`）以 `COWRITE_AUTH_MODE=local HOST=127.0.0.1 PORT=8092` 启动常驻 `cowrite-server`：
+
+1. 验证 `/api/healthz -> 200`、`/` 与全部静态 JS/CSS 资源 `200`、`/api/auth/session` 返回 `auth_mode: "local"` 与 `authenticated: true`。
+2. 清除 Token 环境变量后实测 CLI 全部 7 条命令：`check -> push -> list -> read -> propose --quote -> meta --tag -> meta --folder __nonexistent__(400) -> pull`。
+3. 校验下载的纯净 Markdown 不含 review HTML 标签，`pull --keep-marks --stdout` 正常返回。
+4. 预置演示文件夹与带多段红绿 Diff 待验收提案的演练稿，供人工在浏览器开箱验收：免登进入、文件夹与标签、8 类划词标记与批注、红绿 Diff 逐段采纳/跳过与一键撤销、一键复制纯净 Markdown 与下载 `.md`。
+
+## 3. 安全与视觉终扫
+
+- 隐私与去耦合禁词扫描全仓 0 命中。
+- `frontend/src` 检查零低对比度浅灰正文、零外部字体服务引用、零 Emoji 图标。
+- `git log --format='%an <%ae>'` 仅含规范署名。
+- 仓库在老板验收拍板前保持 `PRIVATE` 私有状态。

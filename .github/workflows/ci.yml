@@ -1,0 +1,155 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend (pytest & ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install backend dev dependencies
+        run: python -m pip install --upgrade pip && pip install -e "./backend[dev]"
+      - name: Run pytest
+        working-directory: backend
+        run: pytest -v
+      - name: Run ruff check and format check
+        run: |
+          ruff check backend
+          ruff format --check backend
+
+  frontend:
+    name: Frontend (vitest & build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Run unit tests
+        run: npm test
+      - name: Build production bundle
+        run: npm run build
+
+  cli:
+    name: CLI (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run CLI stdlib unit tests
+        run: python -m unittest discover -s cli -p 'test_*.py' -v
+      - name: Verify CLI assets byte parity
+        run: |
+          python - <<'PY'
+          import hashlib, pathlib, sys
+          pairs = [
+              ("cli/cowrite.py", "backend/app/cli_assets/cowrite.py"),
+              ("cli/SKILL.md", "backend/app/cli_assets/SKILL.md"),
+              ("cli/README.md", "backend/app/cli_assets/README.md"),
+          ]
+          for src, dst in pairs:
+              h1 = hashlib.sha256(pathlib.Path(src).read_bytes()).hexdigest()
+              h2 = hashlib.sha256(pathlib.Path(dst).read_bytes()).hexdigest()
+              if h1 != h2:
+                  print(f"Mismatch: {src} ({h1}) != {dst} ({h2})", file=sys.stderr)
+                  sys.exit(1)
+              print(f"OK: {src} == {dst} ({h1[:12]})")
+          PY
+
+  hygiene:
+    name: Repo Hygiene & Security Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Check tracked files, secret patterns, and font CDNs
+        run: |
+          python - <<'PY'
+          import pathlib, re, subprocess, sys
+
+          files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          errors = []
+
+          banned_file_res = [
+              re.compile(r"(^|/)\.env($|\.(?!example$))"),
+              re.compile(r"(^|/)\._"),
+              re.compile(r"(^|/)\.DS_Store$"),
+              re.compile(r"(^|/)\.secret_key$"),
+              re.compile(r"\.db($|-wal$|-shm$)"),
+          ]
+
+          secret_res = [
+              ("private_key", re.compile(r"BEGIN " + r"[A-Z ]*PRIVATE KEY")),
+              ("github_token", re.compile(r"\b(?:ghp|gho)_" + r"[A-Za-z0-9]{20,}")),
+              ("api_key_prefix", re.compile(r"(?<![A-Za-z0-9_])s" + r"k-" + r"[A-Za-z0-9]{16,}")),
+              ("cowrite_token", re.compile(r"\bcw_" + r"[A-Za-z0-9_-]{24,}")),
+          ]
+
+          font_cdn_res = [
+              re.compile(r"fonts\." + r"googleapis\.com", re.I),
+              re.compile(r"fonts\." + r"gstatic\.com", re.I),
+          ]
+
+          skip_ext = {".png", ".gif", ".jpg", ".jpeg", ".webp", ".ico", ".woff", ".woff2"}
+
+          for rel in files:
+              for rx in banned_file_res:
+                  if rx.search(rel):
+                      errors.append(f"Banned tracked file: {rel}")
+                      break
+
+              path = pathlib.Path(rel)
+              if not path.is_file() or path.is_symlink() or path.suffix.lower() in skip_ext:
+                  continue
+
+              text = path.read_text(encoding="utf-8", errors="ignore")
+              is_test = "/tests/" in f"/{rel}" or rel.endswith("_test.py") or rel.endswith(".test.ts")
+
+              for label, rx in secret_res:
+                  if label == "cowrite_token" and is_test:
+                      continue
+                  if rx.search(text):
+                      errors.append(f"Potential secret ({label}) in: {rel}")
+
+              for rx in font_cdn_res:
+                  if rx.search(text):
+                      errors.append(f"External font CDN reference in: {rel}")
+
+          if errors:
+              for err in errors:
+                  print(err, file=sys.stderr)
+              sys.exit(1)
+
+          print(f"Hygiene OK: scanned {len(files)} tracked files with 0 issues.")
+          PY

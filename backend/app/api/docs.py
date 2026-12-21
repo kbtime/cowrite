@@ -1,0 +1,661 @@
+"""Document collaboration, clean markdown download, and CLI asset endpoints."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import sqlite3
+from pathlib import Path
+from urllib.parse import quote
+
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, Query, Request, Response
+from fastapi.responses import StreamingResponse
+from pydantic import ValidationError
+
+from app.clock import Clock
+from app.config import Settings
+from app.core.llm_config import resolve_llm_config
+from app.db import sqlite
+from app.deps import (
+    CurrentUser,
+    dual_actor,
+    get_clock,
+    get_db,
+    get_settings,
+    require_admin_web,
+)
+from app.docs import document, llm_client, service, upload
+from app.docs import schemas as s
+from app.errors import ApiError
+
+router = APIRouter(prefix="/api", tags=["docs"])
+log = logging.getLogger("cowrite.docs")
+
+read_actor = dual_actor("docs:read")
+write_actor = dual_actor("docs:write")
+
+VALID_DOC_PAGE_SIZES = frozenset({20, 50})
+CLI_ASSETS_DIR = Path(__file__).resolve().parent.parent / "cli_assets"
+
+
+async def _background_auto_tag(settings: Settings, clock: Clock, doc_id: str, title: str, content_md: str) -> None:
+    try:
+
+        def read_context():
+            conn = sqlite.connect(settings.resolved_db_path)
+            try:
+                return (
+                    service.top_existing_tags(conn, limit=50),
+                    resolve_llm_config(conn, settings),
+                )
+            finally:
+                conn.close()
+
+        existing_tags, llm_cfg = await asyncio.to_thread(read_context)
+        if not llm_cfg.configured:
+            return
+        suggested = await llm_client.suggest_tags(llm_cfg, title, content_md, existing_tags)
+        if not suggested:
+            return
+
+        def write_tags() -> None:
+            conn = sqlite.connect(settings.resolved_db_path)
+            try:
+                service.apply_auto_tags(conn, doc_id, suggested, clock, mode="if_empty")
+            finally:
+                conn.close()
+
+        await asyncio.to_thread(write_tags)
+    except ApiError as exc:
+        log.warning("auto-tag skipped for %s: %s", doc_id, exc.code)
+    except Exception as exc:  # pragma: no cover
+        log.warning("auto-tag failed for %s: %s", doc_id, type(exc).__name__)
+
+
+def _schedule_auto_tag(
+    background_tasks: BackgroundTasks,
+    db: sqlite3.Connection,
+    settings: Settings,
+    clock: Clock,
+    doc: dict,
+) -> None:
+    if doc.get("tags"):
+        return
+    if len((doc.get("content_md") or "").strip()) < 20:
+        return
+    if not resolve_llm_config(db, settings).configured:
+        return
+    background_tasks.add_task(_background_auto_tag, settings, clock, doc["id"], doc["title"], doc["content_md"])
+
+
+def _cli_asset_response(filename: str, media_type: str, *, download_name: str | None = None) -> Response:
+    asset = (CLI_ASSETS_DIR / filename).resolve()
+    if asset.parent != CLI_ASSETS_DIR.resolve() or not asset.is_file():
+        raise ApiError(404, "cli_asset_unavailable", "CLI 资产暂不可用")
+    out_name = download_name or filename
+    return Response(
+        content=asset.read_bytes(),
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="{out_name}"',
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.get("/cli/cowrite.py")
+def download_cli_script(_: str = Depends(read_actor)) -> Response:
+    return _cli_asset_response("cowrite.py", "text/x-python; charset=utf-8")
+
+
+@router.get("/cli/SKILL.md")
+def download_cli_skill(_: str = Depends(read_actor)) -> Response:
+    return _cli_asset_response("SKILL.md", "text/markdown; charset=utf-8")
+
+
+@router.get("/cli/README.md")
+def download_cli_readme(_: str = Depends(read_actor)) -> Response:
+    return _cli_asset_response("README.md", "text/markdown; charset=utf-8")
+
+
+@router.get("/folders", response_model=s.FoldersListing)
+def list_folders(_: str = Depends(read_actor), db: sqlite3.Connection = Depends(get_db)):
+    return service.list_folders(db)
+
+
+@router.post("/folders", status_code=201, response_model=s.FolderOut)
+def create_folder(
+    body: s.FolderCreate,
+    _: CurrentUser = Depends(require_admin_web),
+    db: sqlite3.Connection = Depends(get_db),
+    clock: Clock = Depends(get_clock),
+):
+    return service.create_folder(db, body, clock)
+
+
+@router.patch("/folders/{folder_id}", response_model=s.FolderOut)
+def update_folder(
+    folder_id: str,
+    body: s.FolderPatch,
+    _: CurrentUser = Depends(require_admin_web),
+    db: sqlite3.Connection = Depends(get_db),
+    clock: Clock = Depends(get_clock),
+):
+    return service.update_folder(db, folder_id, body, clock)
+
+
+@router.delete("/folders/{folder_id}", status_code=204)
+def delete_folder(
+    folder_id: str,
+    _: CurrentUser = Depends(require_admin_web),
+    db: sqlite3.Connection = Depends(get_db),
+    clock: Clock = Depends(get_clock),
+) -> Response:
+    service.delete_folder(db, folder_id, clock)
+    return Response(status_code=204)
+
+
+@router.get("/sync", response_model=s.ListSync)
+def sync_list(_: str = Depends(read_actor), db: sqlite3.Connection = Depends(get_db)):
+    return service.list_sync(db)
+
+
+@router.get("/docs", response_model=s.Listing)
+def list_docs(
+    q: str = Query(default="", max_length=200),
+    status: str = Query(default="", max_length=32),
+    folder_id: str = Query(default="", max_length=100),
+    tag: str = Query(default="", max_length=60),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20),
+    _: str = Depends(read_actor),
+    db: sqlite3.Connection = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+):
+    if page_size not in VALID_DOC_PAGE_SIZES:
+        raise ApiError(422, "invalid_page_size", "每页条数仅支持 20 或 50")
+    return service.listing(db, settings, page, page_size, status, q, folder_id=folder_id, tag=tag)
+
+
+@router.post("/docs", status_code=201, response_model=s.Doc)
+def create_doc(
+    body: s.Create,
+    background_tasks: BackgroundTasks,
+    actor: str = Depends(write_actor),
+    db: sqlite3.Connection = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    clock: Clock = Depends(get_clock),
+):
+    doc = service.create(db, body, "bot_push" if actor == "bot" else "manual", settings, clock)
+    _schedule_auto_tag(background_tasks, db, settings, clock, doc)
+    return doc
+
+
+@router.post("/docs/upload", status_code=201, response_model=s.Doc)
+async def upload_doc(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    _: CurrentUser = Depends(require_admin_web),
+    db: sqlite3.Connection = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    clock: Clock = Depends(get_clock),
+):
+    name, content, meta = await upload.read_markdown(request)
+    title = "" if re.search(r"^#\s+", content, re.M) else Path(name).stem[:300]
+    try:
+        body = s.Create(
+            title=title,
+            content_md=content,
+            source_meta={"filename": name},
+            folder_id=meta["folder_id"],
+            folder_path=meta["folder_path"],
+            tags=meta["tags"],
+        )
+    except ValidationError as exc:
+        raise ApiError(422, "invalid_metadata", exc.errors()[0]["msg"]) from exc
+    doc = await asyncio.to_thread(service.create, db, body, "upload", settings, clock)
+    _schedule_auto_tag(background_tasks, db, settings, clock, doc)
+    return doc
+
+
+@router.post("/docs/draft", response_model=s.Doc)
+async def draft_doc(
+    body: s.Draft,
+    background_tasks: BackgroundTasks,
+    _: CurrentUser = Depends(require_admin_web),
+    db: sqlite3.Connection = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    clock: Clock = Depends(get_clock),
+):
+    llm_cfg = resolve_llm_config(db, settings)
+    service.validate_folder_hint(db, body.folder_id, body.folder_path)
+    payload = {
+        "model": llm_client.model(llm_cfg, body.model),
+        "max_tokens": 8192,
+        "messages": [
+            {"role": "system", "content": "根据需求起草 Markdown 文档，只输出正文，不输出代码围栏。"},
+            {"role": "user", "content": ("标题：" + body.title + "\n" if body.title else "") + body.instruction},
+        ],
+    }
+    content = "".join([part async for part in llm_client.generate(llm_cfg, payload)])
+    if not content.strip():
+        raise ApiError(503, "llm_empty", "AI 未返回正文，请重试")
+
+    def persist() -> dict:
+        conn = sqlite.connect(settings.resolved_db_path)
+        try:
+            create_body = s.Create(
+                title=body.title,
+                content_md=content,
+                source_meta={"model": payload["model"]},
+                folder_id=body.folder_id,
+                folder_path=body.folder_path,
+                tags=body.tags,
+            )
+            return service.create(conn, create_body, "ai_draft", settings, clock)
+        finally:
+            conn.close()
+
+    doc = await asyncio.to_thread(persist)
+    _schedule_auto_tag(background_tasks, db, settings, clock, doc)
+    return doc
+
+
+@router.get("/docs/{doc_id}/sync", response_model=s.DocSync)
+def sync_doc(
+    doc_id: str,
+    since_content_rev: int = Query(default=0, ge=0),
+    since_sync_ver: int = Query(default=0, ge=0),
+    _: str = Depends(read_actor),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    return service.doc_sync(db, doc_id, since_content_rev=since_content_rev, since_sync_ver=since_sync_ver)
+
+
+@router.get("/docs/{doc_id}", response_model=s.Doc)
+def get_doc(
+    doc_id: str,
+    _: str = Depends(read_actor),
+    db: sqlite3.Connection = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+):
+    return service.detail(db, doc_id, settings)
+
+
+@router.get("/docs/{doc_id}/download")
+def download_doc(
+    doc_id: str,
+    strip_marks: int = Query(default=1, ge=0, le=1),
+    _: str = Depends(read_actor),
+    db: sqlite3.Connection = Depends(get_db),
+) -> Response:
+    row = service.get(db, doc_id)
+    tree = json.loads(row["doc_json"]) if row["doc_json"] else None
+    keep_marks = strip_marks == 0
+    md_text = document.export_markdown(row["content_md"], tree, keep=keep_marks)
+    raw_title = (row["title"] or doc_id).strip()
+    safe_title = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "-", raw_title).strip(" .-") or doc_id
+    if not safe_title.lower().endswith(".md"):
+        safe_title = f"{safe_title[:120]}.md"
+    ascii_fallback = re.sub(r"[^A-Za-z0-9._-]+", "_", safe_title).strip("_") or f"{doc_id}.md"
+    if not ascii_fallback.lower().endswith(".md"):
+        ascii_fallback += ".md"
+    return Response(
+        content=md_text.encode("utf-8"),
+        media_type="text/markdown; charset=utf-8",
+        headers={
+            "Content-Disposition": f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{quote(safe_title)}",
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.patch("/docs/{doc_id}", response_model=s.Doc)
+def patch_doc(
+    doc_id: str,
+    body: s.Patch,
+    _: CurrentUser = Depends(require_admin_web),
+    db: sqlite3.Connection = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    clock: Clock = Depends(get_clock),
+):
+    return service.save(db, doc_id, body, settings, clock)
+
+
+@router.patch("/docs/{doc_id}/meta", response_model=s.Doc)
+def patch_doc_meta(
+    doc_id: str,
+    body: s.DocMetaPatch,
+    _: str = Depends(write_actor),
+    db: sqlite3.Connection = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    clock: Clock = Depends(get_clock),
+):
+    return service.update_meta(db, doc_id, body, settings, clock)
+
+
+@router.post("/docs/{doc_id}/auto-tag", response_model=s.AutoTagOut)
+async def auto_tag_doc(
+    doc_id: str,
+    body: s.AutoTagRequest = Body(default_factory=s.AutoTagRequest),
+    _: CurrentUser = Depends(require_admin_web),
+    settings: Settings = Depends(get_settings),
+    clock: Clock = Depends(get_clock),
+):
+    def read_doc_context():
+        conn = sqlite.connect(settings.resolved_db_path)
+        try:
+            row = service.get(conn, doc_id)
+            return (
+                row["title"],
+                row["content_md"],
+                row["tags_json"],
+                int(row["sync_version"]),
+                int(row["content_revision"]),
+                row["updated_at"],
+                service.top_existing_tags(conn, limit=50),
+                resolve_llm_config(conn, settings),
+            )
+        finally:
+            conn.close()
+
+    title, content_md, raw_tags, sync_ver, content_rev, updated_at, existing_tags, llm_cfg = await asyncio.to_thread(
+        read_doc_context
+    )
+    suggested = await llm_client.suggest_tags(llm_cfg, title, content_md, existing_tags)
+    if not suggested:
+        return {
+            "tags": json.loads(raw_tags or "[]"),
+            "added": [],
+            "sync_version": sync_ver,
+            "content_revision": content_rev,
+            "updated_at": updated_at,
+        }
+
+    def persist_tags() -> dict | None:
+        conn = sqlite.connect(settings.resolved_db_path)
+        try:
+            return service.apply_auto_tags(conn, doc_id, suggested, clock, mode=body.mode)
+        finally:
+            conn.close()
+
+    result = await asyncio.to_thread(persist_tags)
+    if result is None:
+        raise ApiError(404, "not_found", "未找到文档")
+    return result
+
+
+@router.delete("/docs/{doc_id}", status_code=204)
+def delete_doc(
+    doc_id: str,
+    _: CurrentUser = Depends(require_admin_web),
+    db: sqlite3.Connection = Depends(get_db),
+) -> Response:
+    service.get(db, doc_id)
+    db.execute("DELETE FROM docs WHERE id=?", (doc_id,))
+    db.commit()
+    return Response(status_code=204)
+
+
+@router.post("/docs/{doc_id}/annotations", status_code=201, response_model=s.AnnotationOut)
+def add_annotation(
+    doc_id: str,
+    body: s.Annotation,
+    _: CurrentUser = Depends(require_admin_web),
+    db: sqlite3.Connection = Depends(get_db),
+    clock: Clock = Depends(get_clock),
+):
+    return service.add_annotation(db, doc_id, body, clock)
+
+
+@router.patch("/docs/{doc_id}/annotations/{ann_id}", response_model=s.Doc)
+def patch_annotation(
+    doc_id: str,
+    ann_id: str,
+    body: s.AnnotationPatch,
+    _: CurrentUser = Depends(require_admin_web),
+    db: sqlite3.Connection = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    clock: Clock = Depends(get_clock),
+):
+    return service.change_annotation(db, doc_id, ann_id, body, settings, clock)
+
+
+@router.delete("/docs/{doc_id}/annotations/{ann_id}", response_model=s.Doc)
+def delete_annotation(
+    doc_id: str,
+    ann_id: str,
+    _: CurrentUser = Depends(require_admin_web),
+    db: sqlite3.Connection = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    clock: Clock = Depends(get_clock),
+):
+    with service.edit(db, doc_id, None, clock, bumps_content=False):
+        service.get_annotation(db, doc_id, ann_id)
+        db.execute("DELETE FROM doc_annotations WHERE doc_id=? AND id=?", (doc_id, ann_id))
+    return service.detail(db, doc_id, settings)
+
+
+@router.post("/docs/{doc_id}/annotations/batch", response_model=s.Doc)
+def batch_annotations(
+    doc_id: str,
+    body: s.Batch,
+    _: CurrentUser = Depends(require_admin_web),
+    db: sqlite3.Connection = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    clock: Clock = Depends(get_clock),
+):
+    return service.batch_annotations(db, doc_id, body, settings, clock)
+
+
+@router.post("/docs/{doc_id}/proposals", status_code=201, response_model=s.Doc)
+def proposals(
+    doc_id: str,
+    body: s.Proposals,
+    _: str = Depends(write_actor),
+    db: sqlite3.Connection = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    clock: Clock = Depends(get_clock),
+):
+    return service.store_proposals(
+        db,
+        doc_id,
+        body.revision,
+        body.proposals,
+        body.model or "agent",
+        settings,
+        clock,
+        content_revision=body.content_revision,
+    )
+
+
+def _sse_event(name: str, data: dict) -> str:
+    return f"event: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+@router.post("/docs/{doc_id}/revise")
+def revise(
+    doc_id: str,
+    body: s.Revise,
+    _: CurrentUser = Depends(require_admin_web),
+    db: sqlite3.Connection = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    clock: Clock = Depends(get_clock),
+):
+    llm_cfg = resolve_llm_config(db, settings)
+    doc = service.detail(db, doc_id, settings)
+    expected_rev = body.content_revision if body.content_revision is not None else body.revision
+    if doc["content_revision"] != expected_rev:
+        raise ApiError(409, "revision_conflict", "文档已改变，请先重新载入")
+    by_id = {a["id"]: a for a in doc["annotations"]}
+    annotations = [
+        by_id[i]
+        for i in dict.fromkeys(body.annotation_ids)
+        if i in by_id
+        and by_id[i]["kind"] != "full_doc"
+        and by_id[i]["anchor_valid"]
+        and by_id[i]["status"] in {"open", "proposed"}
+        and by_id[i]["instruction"].strip()
+    ]
+    if body.mode == "annotations" and not annotations:
+        raise ApiError(422, "no_annotations", "请选择有指令且位置有效的批注")
+    if body.mode == "full_doc" and not body.global_instruction.strip():
+        raise ApiError(422, "instruction_required", "请填写全文修订要求")
+    if not llm_cfg.configured:
+        raise ApiError(503, "llm_unconfigured", "AI 模型尚未配置，请前往「设置 → AI 模型配置」填写或使用外部 Agent CLI")
+    model_name = llm_client.model(llm_cfg, body.model)
+    payload = llm_client.revision_payload(llm_cfg, doc, annotations, body)
+
+    async def stream():
+        yield _sse_event("start", {"model": model_name, "revision": doc["revision"]})
+        saved = 0
+        try:
+            raw_buffer = ""
+            parts: list[s.Proposal] = []
+
+            def parse_line(line: str) -> s.Proposal | None:
+                clean = line.strip()
+                if not clean or clean.startswith("```") or not clean.startswith("{"):
+                    return None
+                data = json.loads(clean)
+                if not isinstance(data, dict):
+                    return None
+                if body.mode == "full_doc":
+                    return s.Proposal(mode="full_doc", text=str(data.get("text", "")), note=str(data.get("note", "")))
+                return s.Proposal(
+                    annotation_id=str(data["annotation_id"]),
+                    text=str(data.get("text", "")),
+                    note=str(data.get("note", "")),
+                )
+
+            def flush_items(items: list[s.Proposal]) -> None:
+                nonlocal saved
+                if not items:
+                    return
+                conn = sqlite.connect(settings.resolved_db_path)
+                try:
+                    service.store_proposals(
+                        conn,
+                        doc_id,
+                        doc["revision"],
+                        items,
+                        model_name,
+                        settings,
+                        clock,
+                        content_revision=doc["content_revision"],
+                    )
+                    saved += len(items)
+                finally:
+                    conn.close()
+
+            async for chunk in llm_client.generate(llm_cfg, payload):
+                raw_buffer += chunk
+                while "\n" in raw_buffer:
+                    line, raw_buffer = raw_buffer.split("\n", 1)
+                    try:
+                        item = parse_line(line)
+                    except (ValueError, KeyError, ValidationError):
+                        item = None
+                    if item is not None:
+                        parts.append(item)
+                        if body.mode != "full_doc":
+                            flush_items([item])
+                            yield _sse_event(
+                                "proposal",
+                                {
+                                    "annotation_id": item.annotation_id,
+                                    "text": item.text,
+                                    "note": item.note,
+                                    "model": model_name,
+                                },
+                            )
+            if raw_buffer.strip():
+                try:
+                    item = parse_line(raw_buffer)
+                except (ValueError, KeyError, ValidationError):
+                    item = None
+                if item is not None:
+                    parts.append(item)
+                    if body.mode != "full_doc":
+                        flush_items([item])
+                        yield _sse_event(
+                            "proposal",
+                            {
+                                "annotation_id": item.annotation_id,
+                                "text": item.text,
+                                "note": item.note,
+                                "model": model_name,
+                            },
+                        )
+            if body.mode == "full_doc" and parts:
+                flush_items([parts[-1]])
+                yield _sse_event(
+                    "proposal",
+                    {"mode": "full_doc", "text": parts[-1].text, "note": parts[-1].note, "model": model_name},
+                )
+            if not saved:
+                yield _sse_event("error", {"code": "llm_empty", "message": "AI 未生成有效提案，请重试"})
+            yield _sse_event("done", {"saved": saved, "model": model_name})
+        except ApiError as exc:
+            yield _sse_event("error", {"code": exc.code, "message": exc.message})
+        except Exception as exc:  # pragma: no cover
+            log.warning("revise stream failed for %s: %s", doc_id, type(exc).__name__)
+            yield _sse_event("error", {"code": "llm_unavailable", "message": "修订流中断，已收到的提案已保存"})
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.get("/docs/{doc_id}/snapshots", response_model=s.Snapshots)
+def snapshots(
+    doc_id: str,
+    _: CurrentUser = Depends(require_admin_web),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    service.get(db, doc_id)
+    items = []
+    for row in db.execute("SELECT * FROM doc_snapshots WHERE doc_id=? ORDER BY version_no DESC", (doc_id,)):
+        item = dict(row)
+        item["doc_json"] = json.loads(item["doc_json"]) if item["doc_json"] else None
+        meta_raw = item.pop("meta_json", None)
+        item.pop("base_content_md", None)
+        meta = json.loads(meta_raw) if meta_raw else {}
+        item["summary"] = meta.get("summary", "") if isinstance(meta, dict) else ""
+        items.append(item)
+    return {"items": items}
+
+
+@router.post("/docs/{doc_id}/snapshots", status_code=201, response_model=s.Doc)
+def save_snapshot(
+    doc_id: str,
+    body: s.Version,
+    _: CurrentUser = Depends(require_admin_web),
+    db: sqlite3.Connection = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    clock: Clock = Depends(get_clock),
+):
+    with service.edit(
+        db, doc_id, body.revision, clock, content_revision=body.content_revision, bumps_content=False
+    ) as r:
+        service.snapshot(db, r, "manual", clock, meta={"summary": "手动保存快照"})
+    return service.detail(db, doc_id, settings)
+
+
+@router.post("/docs/{doc_id}/snapshots/{snap_id}/restore", response_model=s.Doc)
+def restore_snapshot(
+    doc_id: str,
+    snap_id: str,
+    body: s.RestoreSnapshot,
+    _: CurrentUser = Depends(require_admin_web),
+    db: sqlite3.Connection = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    clock: Clock = Depends(get_clock),
+):
+    return service.restore_snapshot(db, doc_id, snap_id, body, settings, clock)
