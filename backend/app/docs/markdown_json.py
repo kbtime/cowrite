@@ -1415,6 +1415,7 @@ def parse(markdown: str, preserved: list[dict]) -> dict:
                             events.setdefault(dl, []).append((key, 1))
                             events.setdefault(dr, []).append((key, -1))
             boundaries, counts = sorted(events), {}
+            part_nodes: list[dict] = []
             for left, right in zip(boundaries, boundaries[1:], strict=False):
                 for key, delta in events[left]:
                     counts[key] = counts.get(key, 0) + delta
@@ -1425,10 +1426,11 @@ def parse(markdown: str, preserved: list[dict]) -> dict:
                         marks.append(copy.deepcopy(definitions[key]))
                 if marks:
                     part["marks"] = marks
-                if children and children[-1].get("type") == "text" and children[-1].get("marks") == part.get("marks"):
-                    children[-1]["text"] += part["text"]
+                if part_nodes and part_nodes[-1].get("marks") == part.get("marks"):
+                    part_nodes[-1]["text"] += part["text"]
                 else:
-                    children.append(part)
+                    part_nodes.append(part)
+            children.extend(part_nodes)
         node["content"] = children
 
     restore(root)

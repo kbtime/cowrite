@@ -512,6 +512,16 @@ def _append_preserved_mark(
             preserved.append({"start": ta, "end": tb, "mark": mark})
 
 
+def _change_touches_entity_or_escape(old: str, new: str, i1: int, i2: int, j1: int, j2: int) -> bool:
+    """Return True when a change sits within entity/escape range in either old or new text."""
+    pad = 36
+    old_win = old[max(0, i1 - pad) : min(len(old), i2 + pad)]
+    if "&" in old_win or "\\" in old_win:
+        return True
+    new_win = new[max(0, j1 - pad) : min(len(new), j2 + pad)]
+    return "&" in new_win or "\\" in new_win
+
+
 def replace_json(tree: dict | None, old: str, start: int, end: int, replacement: str) -> dict | None:
     """Replace a plain leaf once, or parse structure and restore unchanged marks.
 
@@ -573,6 +583,7 @@ def replace_json(tree: dict | None, old: str, start: int, end: int, replacement:
         start >= fm_end
         and not _INLINE_MARKDOWN_SYNTAX_RE.search(replacement)
         and (bool(replacement) or not re.search(r"[*_~]", old[max(0, start - 2) : end + 2]))
+        and not _change_touches_entity_or_escape(old, new, start, end, start, start + len(replacement))
     )
     if can_fast:
         if old_blocks_cache is None:
@@ -684,6 +695,7 @@ def remap_json(tree: dict | None, old: str, new: str) -> dict:
             i1 >= fm_end
             and not _INLINE_MARKDOWN_SYNTAX_RE.search(new[j1:j2])
             and (j1 < j2 or not re.search(r"[*_~]", old[max(0, i1 - 2) : i2 + 2]))
+            and not _change_touches_entity_or_escape(old, new, i1, i2, j1, j2)
             for i1, i2, j1, j2 in changes
         )
         if all_plain:

@@ -1097,3 +1097,136 @@ def test_final_p1_item08_block_prefixes_backslash_and_remap_no_ghost_mark(make_c
     assert kept_tree is not None
     kept_marks = document.semantic_marks(kept_tree, "y &amp;")
     assert len(kept_marks) == 1 and (kept_marks[0]["start"], kept_marks[0]["end"]) == (2, 7)
+
+
+def test_final_regression_html_leaf_boundary_and_entity_completion_remap(make_client) -> None:
+    client = make_client(cowrite_auth_mode="password")
+    headers = setup_and_login(client)
+    red = [{"type": "highlight", "attrs": {"color": "#ffe0db"}}]
+
+    # P1: "keep<br>hello\n\n&amp;\n\n&gt;" must keep <br> and hello as distinct leaves across restores
+    md = "keep<br>hello\n\n&amp;\n\n&gt;"
+    tree = markdown_json.parse(md, [])
+    tree["content"][0]["content"][0]["marks"] = red
+    tree["content"][1]["content"][0]["marks"] = red
+    tree["content"][2]["content"][0]["marks"] = red
+
+    doc = client.post("/api/docs", json={"title": "html_leaf_boundary", "content_md": md}, headers=headers).json()
+    saved = client.patch(
+        f"/api/docs/{doc['id']}",
+        json={
+            "revision": doc["revision"],
+            "content_revision": doc["content_revision"],
+            "content_md": md,
+            "doc_json": tree,
+        },
+        headers=headers,
+    ).json()
+    assert [(m["start"], m["end"]) for m in saved["semantic_marks"]] == [(0, 4), (15, 20), (22, 26)]
+
+    # Accept &amp; -> AMP_OK
+    prop1 = client.post(
+        f"/api/docs/{doc['id']}/proposals",
+        json={
+            "revision": saved["revision"],
+            "content_revision": saved["content_revision"],
+            "model": "bot",
+            "proposals": [{"mark_index": 2, "text": "AMP_OK", "note": "amp"}],
+        },
+        headers=headers,
+    ).json()
+    ann1 = prop1["annotations"][0]
+    acc1 = client.patch(
+        f"/api/docs/{doc['id']}/annotations/{ann1['id']}",
+        json={
+            "revision": prop1["revision"],
+            "content_revision": prop1["content_revision"],
+            "action": "accept",
+            "expected_version": ann1["version"],
+        },
+        headers=headers,
+    ).json()
+    p0_leaves = acc1["doc_json"]["content"][0]["content"]
+    assert [n["text"] for n in p0_leaves] == ["keep", "<br>", "hello"]
+    assert acc1["semantic_marks"][0]["start"] == 0 and acc1["semantic_marks"][0]["end"] == 4
+
+    # Accept &gt; -> GT_OK
+    prop2 = client.post(
+        f"/api/docs/{doc['id']}/proposals",
+        json={
+            "revision": acc1["revision"],
+            "content_revision": acc1["content_revision"],
+            "model": "bot",
+            "proposals": [{"mark_index": 2, "text": "GT_OK", "note": "gt"}],
+        },
+        headers=headers,
+    ).json()
+    ann2 = next(a for a in prop2["annotations"] if a["status"] == "proposed")
+    acc2 = client.patch(
+        f"/api/docs/{doc['id']}/annotations/{ann2['id']}",
+        json={
+            "revision": prop2["revision"],
+            "content_revision": prop2["content_revision"],
+            "action": "accept",
+            "expected_version": ann2["version"],
+        },
+        headers=headers,
+    ).json()
+    assert len(acc2["semantic_marks"]) == 1
+    assert (acc2["semantic_marks"][0]["start"], acc2["semantic_marks"][0]["end"]) == (0, 4)
+    assert acc2["semantic_marks"][0]["text"] == "keep"
+
+    # Continue proposing & accepting keep -> KEEP_OK
+    prop3 = client.post(
+        f"/api/docs/{doc['id']}/proposals",
+        json={
+            "revision": acc2["revision"],
+            "content_revision": acc2["content_revision"],
+            "model": "bot",
+            "proposals": [{"mark_index": 1, "text": "KEEP_OK", "note": "keep"}],
+        },
+        headers=headers,
+    ).json()
+    ann3 = next(a for a in prop3["annotations"] if a["status"] == "proposed")
+    acc3 = client.patch(
+        f"/api/docs/{doc['id']}/annotations/{ann3['id']}",
+        json={
+            "revision": prop3["revision"],
+            "content_revision": prop3["content_revision"],
+            "action": "accept",
+            "expected_version": ann3["version"],
+        },
+        headers=headers,
+    ).json()
+    assert acc3["content_md"] == "KEEP_OK<br>hello\n\nAMP_OK\n\nGT_OK"
+
+    # P2: completing or breaking an HTML entity ("&amp x" <-> "&amp; x") forces full parse
+    old_incomplete = "&amp x"
+    new_complete = "&amp; x"
+    tree_inc = markdown_json.parse(old_incomplete, [])
+    tree_inc["content"][0]["content"] = [
+        {"type": "text", "text": "&amp "},
+        {"type": "text", "text": "x", "marks": red},
+    ]
+    remapped_inc = document.remap_json(tree_inc, old_incomplete, new_complete)
+    assert "".join(n.get("text", "") for n in remapped_inc["content"][0]["content"]) == "& x"
+    marks_inc = document.semantic_marks(remapped_inc, new_complete)
+    assert len(marks_inc) == 1 and (marks_inc[0]["start"], marks_inc[0]["end"]) == (6, 7)
+    assert new_complete[6:7] == "x"
+
+    replaced_inc = document.replace_json(tree_inc, old_incomplete, 4, 4, ";")
+    assert replaced_inc is not None
+    assert "".join(n.get("text", "") for n in replaced_inc["content"][0]["content"]) == "& x"
+    marks_rep = document.semantic_marks(replaced_inc, new_complete)
+    assert len(marks_rep) == 1 and (marks_rep[0]["start"], marks_rep[0]["end"]) == (6, 7)
+
+    # Reverse: breaking "&amp; x" -> "&amp x"
+    tree_cmp = markdown_json.parse(new_complete, [])
+    tree_cmp["content"][0]["content"] = [
+        {"type": "text", "text": "& "},
+        {"type": "text", "text": "x", "marks": red},
+    ]
+    remapped_cmp = document.remap_json(tree_cmp, new_complete, old_incomplete)
+    assert "".join(n.get("text", "") for n in remapped_cmp["content"][0]["content"]) == "&amp x"
+    marks_cmp = document.semantic_marks(remapped_cmp, old_incomplete)
+    assert len(marks_cmp) == 1 and (marks_cmp[0]["start"], marks_cmp[0]["end"]) == (5, 6)
