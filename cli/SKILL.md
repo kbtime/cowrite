@@ -29,7 +29,7 @@ cowrite pull <url-or-id> [-o out.md] [--force] [--keep-marks] [--stdout]
 
 ## 重要约束
 
-1. 收到带标记或批注的文档时，先 `cowrite read <id> --json` 检查 `semantic_marks` 与 `annotations`；优先提交局部提案（`--ann` / `--mark` / `--quote`），避免无故提交全文覆盖。
+1. 收到带标记或批注的文档时，先 `cowrite read <id> --json` 检查 `mark_semantics`、`semantic_marks` 与 `annotations`；每条标记携带当前生效的 `label` 与 `instruction`，请严格按自定义指令提交局部提案（`--ann` / `--mark` / `--quote`），指令留空的标记仅作视觉强调（除非另有批注无需改写），避免无故提交全文覆盖。
 2. 文件夹仅限人类管理员在网页端维护；若 `push`/`meta` 返回 `folder_not_found`，留为未归档或仅打标签，提醒用户先建目录。
 3. 标签最多 8 个，尽量复用已有标签。
 4. 定稿交付时使用 `cowrite pull <id> -o 目标路径.md`，默认剥离审阅彩标输出纯净 Markdown，且默认不覆盖已存在的本地文件（显式覆盖需加 `--force`）。

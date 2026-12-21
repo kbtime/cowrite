@@ -8,6 +8,13 @@ import {
   posixRemoteInstallScript,
   windowsRemoteInstallScript,
 } from '../workbench/cliGuide'
+import { getMarkSemantics, resetMarkSemantics, updateMarkSemantics } from '../workbench/api'
+import {
+  cloneDefaultMarkSemantics,
+  MAX_MARK_INSTRUCTION_LEN,
+  MAX_MARK_LABEL_LEN,
+} from '../workbench/markSemantics'
+import type { MarkKey, MarkSemanticItem } from '../workbench/types'
 import { getRuntimeConfig, publicBaseUrl } from '../runtimeConfig'
 import AppIcon from '../components/AppIcon.vue'
 import AppShell from '../components/AppShell.vue'
@@ -46,7 +53,7 @@ interface TokenListing {
 
 const runtime = getRuntimeConfig()
 const isLocalMode = computed(() => (sessionState.loaded ? sessionState.auth_mode : runtime.authMode) === 'local')
-const activeTab = ref<'llm' | 'tokens'>('llm')
+const activeTab = ref<'llm' | 'marks' | 'tokens'>('llm')
 const base = computed(() => publicBaseUrl())
 const endpoint = computed(() => cowriteApiEndpoint(base.value))
 
@@ -137,7 +144,86 @@ async function testLLM() {
   }
 }
 
-// --- Tab 2: Agent Tokens ---
+// --- Tab 2: Review Mark Semantics ---
+const markIconByKey: Record<MarkKey, string> = {
+  red: 'docs-swatch',
+  yellow: 'docs-swatch',
+  green: 'docs-swatch',
+  bold: 'docs-bold',
+  italic: 'docs-italic',
+  underline: 'docs-underline',
+  wavyUnderline: 'docs-wave',
+  strike: 'docs-strike',
+}
+const markItems = ref<MarkSemanticItem[]>(cloneDefaultMarkSemantics())
+const marksIsDefault = ref(true)
+const marksLoading = ref(false)
+const marksBusy = ref(false)
+const marksResetting = ref(false)
+const marksMessage = ref('')
+const marksError = ref('')
+
+function applyMarksResponse(data: { items?: MarkSemanticItem[]; is_default?: boolean } | null | undefined) {
+  if (data && Array.isArray(data.items) && data.items.length > 0) {
+    markItems.value = data.items.map((item) => ({ ...item }))
+    marksIsDefault.value = Boolean(data.is_default)
+  } else {
+    markItems.value = cloneDefaultMarkSemantics()
+    marksIsDefault.value = true
+  }
+}
+
+async function loadMarks() {
+  marksLoading.value = true
+  marksError.value = ''
+  try {
+    const data = await getMarkSemantics()
+    applyMarksResponse(data)
+  } catch (e) {
+    markItems.value = cloneDefaultMarkSemantics()
+    marksIsDefault.value = true
+    marksError.value = errorMessage(e)
+  } finally {
+    marksLoading.value = false
+  }
+}
+
+async function saveMarks() {
+  marksBusy.value = true
+  marksError.value = ''
+  marksMessage.value = ''
+  try {
+    const payload = markItems.value.map((item) => ({
+      key: item.key,
+      label: item.label.trim(),
+      instruction: item.instruction.trim(),
+    }))
+    const data = await updateMarkSemantics(payload)
+    applyMarksResponse(data)
+    marksMessage.value = '审阅标记指令已保存，工作台浮条、内置 AI 与 CLI 将自动生效'
+  } catch (e) {
+    marksError.value = errorMessage(e)
+  } finally {
+    marksBusy.value = false
+  }
+}
+
+async function resetMarks() {
+  marksResetting.value = true
+  marksError.value = ''
+  marksMessage.value = ''
+  try {
+    const data = await resetMarkSemantics()
+    applyMarksResponse(data)
+    marksMessage.value = '已恢复默认审阅标记配置'
+  } catch (e) {
+    marksError.value = errorMessage(e)
+  } finally {
+    marksResetting.value = false
+  }
+}
+
+// --- Tab 3: Agent Tokens ---
 const tokenData = ref<TokenListing>({
   items: [],
   total: 0,
@@ -293,6 +379,7 @@ function formatDate(iso: string | null): string {
 
 onMounted(() => {
   void loadLLM()
+  void loadMarks()
   void loadTokens()
 })
 </script>
@@ -302,7 +389,7 @@ onMounted(() => {
     <div class="cw-settings-wrap">
       <div class="cw-settings-head">
         <h1>系统设置</h1>
-        <p class="cw-hint" style="margin:0">配置 OpenAI 兼容模型（API Key 经 Fernet 加密落库）及外部 AI Agent 接入凭据。</p>
+        <p class="cw-hint" style="margin:0">配置 OpenAI 兼容模型（API Key 经 Fernet 加密落库）、8 类审阅标记 AI 指令及外部 Agent 接入凭据。</p>
       </div>
 
       <div class="cw-tabs" role="tablist">
@@ -316,6 +403,17 @@ onMounted(() => {
           @click="activeTab = 'llm'"
         >
           <AppIcon name="sliders" />AI 模型配置
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="cw-tab"
+          :class="{ active: activeTab === 'marks' }"
+          :aria-selected="activeTab === 'marks'"
+          data-tab="marks"
+          @click="activeTab = 'marks'"
+        >
+          <AppIcon name="docs-pen" />审阅标记指令
         </button>
         <button
           type="button"
@@ -396,7 +494,76 @@ onMounted(() => {
         </form>
       </section>
 
-      <!-- Tab 2: Agent 接入与凭据 -->
+      <!-- Tab 2: 审阅标记指令配置 -->
+      <section v-else-if="activeTab === 'marks'" class="cw-card" data-panel="marks">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px">
+          <div>
+            <h2 style="margin:0;font-size:16px">审阅标记指令配置</h2>
+            <p class="cw-hint" style="margin:4px 0 0">一处配置，工作台划词浮条、内置 AI 修订与外部 Agent CLI 自动同步生效。指令留空表示仅作视觉强调。</p>
+          </div>
+          <span class="cw-badge" :class="marksIsDefault ? 'cw-badge-off' : 'cw-badge-ok'" data-marks-status-badge>
+            {{ marksIsDefault ? '默认配置' : '已自定义' }}
+          </span>
+        </div>
+
+        <p v-if="marksLoading" class="cw-hint">加载审阅标记配置…</p>
+        <form v-else class="cw-form" @submit.prevent="saveMarks">
+          <p v-if="marksError" class="cw-alert" role="alert">{{ marksError }}</p>
+          <p v-if="marksMessage" class="cw-ok" role="status" data-marks-feedback>{{ marksMessage }}</p>
+
+          <div class="cw-mark-list">
+            <div v-for="item in markItems" :key="item.key" class="cw-mark-row" :data-mark-row="item.key">
+              <div class="cw-mark-preview">
+                <span class="cw-mark-icon" aria-hidden="true">
+                  <AppIcon :name="markIconByKey[item.key]" />
+                </span>
+                <span class="cw-mark-sample" :class="`cw-mark-sample-${item.key}`">
+                  {{ item.label.trim() || item.default_label }}
+                </span>
+              </div>
+
+              <label class="cw-field cw-mark-field">
+                <span class="cw-label">短标签</span>
+                <input
+                  v-model="item.label"
+                  class="cw-input"
+                  required
+                  :maxlength="MAX_MARK_LABEL_LEN"
+                  :data-mark-label="item.key"
+                  :aria-label="`${item.default_label}短标签`"
+                  :placeholder="item.default_label"
+                />
+              </label>
+
+              <label class="cw-field cw-mark-field">
+                <span class="cw-mark-field-head">
+                  <span class="cw-label">给 AI 的指令</span>
+                  <span class="cw-mark-char-count">{{ item.instruction.length }}/{{ MAX_MARK_INSTRUCTION_LEN }}</span>
+                </span>
+                <input
+                  v-model="item.instruction"
+                  class="cw-input"
+                  :maxlength="MAX_MARK_INSTRUCTION_LEN"
+                  :data-mark-instruction="item.key"
+                  :aria-label="`${item.default_label}AI 修订指令`"
+                  placeholder="留空表示仅作视觉强调（例如：全面改写、再细化、直接删除）"
+                />
+              </label>
+            </div>
+          </div>
+
+          <div style="display:flex;gap:10px;flex-wrap:wrap;padding-top:4px">
+            <button type="submit" class="cw-btn cw-btn-primary" data-save-marks :disabled="marksBusy || marksResetting">
+              <AppIcon name="check" />{{ marksBusy ? '保存中…' : '保存配置' }}
+            </button>
+            <button type="button" class="cw-btn" data-reset-marks :disabled="marksBusy || marksResetting" @click="resetMarks">
+              <AppIcon name="refresh" />{{ marksResetting ? '恢复中…' : '恢复默认' }}
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <!-- Tab 3: Agent 接入与凭据 -->
       <section v-else class="cw-card" data-panel="tokens">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px">
           <div>

@@ -22,7 +22,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Optional, Tuple
 
-VERSION = "1.0.3"
+VERSION = "1.1.0"
 DEFAULT_BASE_URL = "http://127.0.0.1:8092"
 DEFAULT_TIMEOUT = 30
 MAX_BYTES = 2 * 1024 * 1024
@@ -53,9 +53,9 @@ KIND_LABELS = {
 }
 
 MARK_LABELS = {
-    "red": "红字",
-    "yellow": "黄底高亮",
-    "green": "绿底",
+    "red": "标红",
+    "yellow": "标黄",
+    "green": "标绿",
     "bold": "加粗",
     "italic": "斜体",
     "underline": "下划线",
@@ -489,10 +489,22 @@ def cmd_read(args: argparse.Namespace, base_url: str, token: Optional[str]) -> i
         f"文件夹：{doc.get('folder_path') or '未归档'} | 标签：{', '.join(doc.get('tags') or []) or '无'}",
     ]
     if marks:
+        mark_semantics = doc.get("mark_semantics") if isinstance(doc.get("mark_semantics"), dict) else {}
         lines.append(f"语义标记（{len(marks)} 处）：")
         for idx, mark in enumerate(marks, 1):
-            label = MARK_LABELS.get(mark.get("type", ""), mark.get("type", ""))
-            lines.append(f"  #{idx} [{label}] {mark.get('text', '')!r}")
+            mtype = str(mark.get("type") or "")
+            spec = mark_semantics.get(mtype) if isinstance(mark_semantics.get(mtype), dict) else {}
+            label = str(mark.get("label") or spec.get("label") or MARK_LABELS.get(mtype, mtype))
+            raw_inst = (
+                mark.get("instruction")
+                if "instruction" in mark and mark.get("instruction") is not None
+                else spec.get("instruction", "")
+            )
+            instruction = str(raw_inst or "").strip()
+            if instruction:
+                lines.append(f"  #{idx} [{label}] {mark.get('text', '')!r} -> 指令：{instruction}")
+            else:
+                lines.append(f"  #{idx} [{label}] {mark.get('text', '')!r}")
     if anns:
         lines.append(f"批注（{len(anns)} 条）：")
         for ann in anns:

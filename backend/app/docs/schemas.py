@@ -342,6 +342,11 @@ class ManualDiff(BaseModel):
     paragraph: int
 
 
+class MarkSemanticBrief(BaseModel):
+    label: str
+    instruction: str
+
+
 class SemanticMark(BaseModel):
     type: Literal["red", "yellow", "green", "bold", "italic", "underline", "wavyUnderline", "strike"]
     text: str
@@ -350,6 +355,8 @@ class SemanticMark(BaseModel):
     end: int | None
     context_before: str
     context_after: str
+    label: str = ""
+    instruction: str = ""
 
 
 class DocSummary(BaseModel):
@@ -377,6 +384,7 @@ class Doc(DocSummary):
     annotations: list[AnnotationOut]
     manual_diffs: list[ManualDiff]
     semantic_marks: list[SemanticMark]
+    mark_semantics: dict[str, MarkSemanticBrief] = Field(default_factory=dict)
     snapshot_count: int
     undo_snapshot_id: str | None = None
 

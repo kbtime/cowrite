@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -323,14 +324,73 @@ class TestCowriteCLI(unittest.TestCase):
             finally:
                 os.chdir(cwd_before)
 
-    def test_cli_version_is_1_0_3(self) -> None:
-        self.assertEqual(cowrite.VERSION, "1.0.3")
+    def test_cmd_read_displays_custom_mark_instructions_and_json_passthrough(self) -> None:
+        doc_payload = {
+            "id": "doc_marks",
+            "title": "标记文档",
+            "status": "revising",
+            "content_revision": 2,
+            "sync_version": 3,
+            "folder_path": None,
+            "tags": [],
+            "content_md": "红标句和黄标句与加粗句。",
+            "mark_semantics": {
+                "red": {"label": "红标", "instruction": "全面改写"},
+                "yellow": {"label": "标黄", "instruction": "再细化"},
+                "bold": {"label": "加粗", "instruction": ""},
+            },
+            "semantic_marks": [
+                {"type": "red", "text": "红标句", "paragraph": 1, "start": 0, "end": 3, "label": "红标", "instruction": "全面改写"},
+                {"type": "yellow", "text": "黄标句", "paragraph": 1, "start": 4, "end": 7},
+                {"type": "bold", "text": "加粗句", "paragraph": 1, "start": 8, "end": 11, "label": "加粗", "instruction": ""},
+            ],
+            "annotations": [],
+        }
+
+        def fake_req(base_url, token, method, path, **kwargs):
+            return doc_payload
+
+        text_buf = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"COWRITE_TOKEN": "cw_tok", "COWRITE_BASE_URL": "http://127.0.0.1:8092"}),
+            mock.patch.object(cowrite, "_api_request", side_effect=fake_req),
+            mock.patch("sys.stdout", text_buf),
+        ):
+            rc = cowrite.main(["read", "doc_marks", "--no-body"])
+        self.assertEqual(rc, 0)
+        text_out = text_buf.getvalue()
+        self.assertIn("#1 [红标] '红标句' -> 指令：全面改写", text_out)
+        self.assertIn("#2 [标黄] '黄标句' -> 指令：再细化", text_out)
+        self.assertIn("#3 [加粗] '加粗句'", text_out)
+        self.assertNotIn("加粗句' -> 指令", text_out)
+
+        json_buf = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"COWRITE_TOKEN": "cw_tok", "COWRITE_BASE_URL": "http://127.0.0.1:8092"}),
+            mock.patch.object(cowrite, "_api_request", side_effect=fake_req),
+            mock.patch("sys.stdout", json_buf),
+        ):
+            rc2 = cowrite.main(["--json", "read", "doc_marks"])
+        self.assertEqual(rc2, 0)
+        parsed = json.loads(json_buf.getvalue())
+        self.assertEqual(parsed["mark_semantics"]["red"]["instruction"], "全面改写")
+        self.assertEqual(parsed["semantic_marks"][0]["instruction"], "全面改写")
+
+    def test_cli_assets_sha256_parity(self) -> None:
+        assets_dir = CLI_DIR.parent / "backend" / "app" / "cli_assets"
+        for name in ("cowrite.py", "SKILL.md", "README.md"):
+            cli_hash = hashlib.sha256((CLI_DIR / name).read_bytes()).hexdigest()
+            asset_hash = hashlib.sha256((assets_dir / name).read_bytes()).hexdigest()
+            self.assertEqual(cli_hash, asset_hash, f"{name} mismatch between cli/ and backend/app/cli_assets/")
+
+    def test_cli_version_is_1_1_0(self) -> None:
+        self.assertEqual(cowrite.VERSION, "1.1.0")
         buf = io.StringIO()
         with mock.patch("sys.stdout", buf):
             with self.assertRaises(SystemExit) as ctx:
                 cowrite.main(["--version"])
         self.assertEqual(ctx.exception.code, 0)
-        self.assertEqual(buf.getvalue().strip(), "cowrite-cli 1.0.3")
+        self.assertEqual(buf.getvalue().strip(), "cowrite-cli 1.1.0")
 
 
 if __name__ == "__main__":

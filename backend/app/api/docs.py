@@ -611,7 +611,7 @@ def revise(
     if not llm_cfg.configured:
         raise ApiError(503, "llm_unconfigured", "AI 模型尚未配置，请前往「设置 → AI 模型配置」填写或使用外部 Agent CLI")
     model_name = llm_client.model(llm_cfg, body.model)
-    payload = llm_client.revision_payload(llm_cfg, doc, annotations, body)
+    payload = llm_client.revision_payload(llm_cfg, doc, annotations, body, mark_semantics=doc["mark_semantics"])
 
     allowed_ids = {a["id"] for a in annotations}
 

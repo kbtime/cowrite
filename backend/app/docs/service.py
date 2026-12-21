@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from typing import Literal
 from uuid import uuid4
 
+from app.core.mark_semantics import resolve_mark_semantics_map
 from app.docs import document, markdown_json
 from app.docs.schemas import (
     MAX_TAGS,
@@ -388,13 +389,25 @@ def annotation_out(row) -> dict:
 def detail(db, doc_id: str, settings, *, undo_snapshot_id: str | None = None) -> dict:
     row = get(db, doc_id)
     tree = json.loads(row["doc_json"]) if row["doc_json"] else None
+    semantics_map = resolve_mark_semantics_map(db)
+    enriched_marks = []
+    for mark in document.semantic_marks(tree, row["content_md"]):
+        spec = semantics_map.get(mark["type"], {})
+        enriched_marks.append(
+            {
+                **mark,
+                "label": spec.get("label", MARK_LABELS.get(mark["type"], mark["type"])),
+                "instruction": spec.get("instruction", ""),
+            }
+        )
     return {
         **summary(db, row, settings),
         "content_md": row["content_md"],
         "base_content_md": row["base_content_md"],
         "doc_json": tree,
         "manual_diffs": document.manual_diffs(row["base_content_md"], row["content_md"]),
-        "semantic_marks": document.semantic_marks(tree, row["content_md"]),
+        "semantic_marks": enriched_marks,
+        "mark_semantics": semantics_map,
         "annotations": [
             annotation_out(r)
             for r in db.execute("SELECT * FROM doc_annotations WHERE doc_id=? ORDER BY created_at,id", (doc_id,))
@@ -1517,6 +1530,7 @@ def store_proposals(
     ) as row:
         content = row["content_md"]
         marks: list[dict] | None = None
+        semantics_map: dict[str, dict[str, str]] | None = None
         seen = set()
         for prop in proposals:
             target_count = sum(
@@ -1571,8 +1585,16 @@ def store_proposals(
                 ):
                     raise ApiError(409, "anchor_changed", "标记位置已变动，请重新读取文档")
                 type_ordinal = sum(1 for m in marks[: prop.mark_index] if m["type"] == mark["type"])
-                label = MARK_LABELS.get(mark["type"], mark["type"])
-                instruction = f"[针对{label}第 {type_ordinal} 处]"
+                if semantics_map is None:
+                    semantics_map = resolve_mark_semantics_map(db)
+                spec = semantics_map.get(mark["type"], {})
+                label = spec.get("label") or MARK_LABELS.get(mark["type"], mark["type"])
+                custom_inst = (spec.get("instruction") or "").strip()
+                instruction = (
+                    f"[针对{label}第 {type_ordinal} 处：{custom_inst}]"
+                    if custom_inst
+                    else f"[针对{label}第 {type_ordinal} 处]"
+                )
                 ann_id = _insert_local_proposal_annotation(
                     db, doc_id, content, start, end, raw_slice, instruction, clock
                 )

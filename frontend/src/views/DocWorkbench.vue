@@ -9,19 +9,22 @@ import CoModal from '../workbench/CoModal.vue'
 import CoTagInput from '../workbench/CoTagInput.vue'
 import CoRevisionPane,{type FullDocPlan} from '../workbench/CoRevisionPane.vue'
 import CoHistory from '../workbench/CoHistory.vue'
-import {autoTagDoc,docPath,downloadDocUrl,getDoc,getDocs,getDocSync,getFolders,patchDocMeta,patchDocStatus} from '../workbench/api'
+import {autoTagDoc,docPath,downloadDocUrl,getDoc,getDocs,getDocSync,getFolders,getMarkSemantics,patchDocMeta,patchDocStatus} from '../workbench/api'
 import {cpSlice,manualDiffs,undoDiff,type LocalDiff} from '../workbench/diff'
 import {listQuery,listState} from '../workbench/list'
 import {createLivePoller} from '../workbench/liveSync'
+import {markSemanticsFromList,resolveMarkSemanticsMap} from '../workbench/markSemantics'
 import {stripReviewMarks} from '../workbench/markdownClean'
 import {documentSession,type DocumentSession} from '../workbench/session'
 import {docRoutePath,publicBaseUrl} from '../runtimeConfig'
-import {resolveDocSourceLabel,sourceIcons,type Annotation,type Doc,type DocStatus,type Folder,type Model,type Summary} from '../workbench/types'
+import {resolveDocSourceLabel,sourceIcons,type Annotation,type Doc,type DocStatus,type Folder,type MarkSemanticsMap,type Model,type Summary} from '../workbench/types'
 const reviewUrl=(doc:Doc)=>/^https?:\/\//.test(doc.review_url||'')?doc.review_url:`${publicBaseUrl()}${docRoutePath(doc.id)}`
 import '../workbench/cowrite.css'
 const route=useRoute(),router=useRouter(),id=String(route.params.docId||route.params.id||'')
 const controller=shallowRef<DocumentSession>(),state=computed(()=>controller.value?.state)
 const docSourceLabel=computed(()=>state.value?resolveDocSourceLabel(state.value.doc):'')
+const fetchedMarkSemantics=ref<MarkSemanticsMap|null>(null)
+const effectiveMarkSemantics=computed(()=>resolveMarkSemanticsMap(fetchedMarkSemantics.value??state.value?.doc.mark_semantics))
 const error=ref(''),notice=ref(''),noticeTone=ref<'info'|'warning'>('info'),loading=ref(true),source=ref(false),history=ref(false),downloadOpen=ref(false),downloadStripMarks=ref(true),downloadBusy=ref(false),copiedClean=ref(false),mobileRevisions=ref(false),switcher=ref(false),active=ref(''),hasSelection=ref(false)
 const editor=ref<InstanceType<typeof CoEditor>|null>(null),pane=ref<InstanceType<typeof CoRevisionPane>|null>(null),mobilePane=ref<InstanceType<typeof CoRevisionPane>|null>(null)
 const instructionInput=ref<HTMLTextAreaElement|null>(null)
@@ -369,12 +372,21 @@ const poller=createLivePoller({
   }
  },
 })
+async function refreshMarkSemantics() {
+ try{
+  const res=await getMarkSemantics()
+  if(Array.isArray(res?.items))fetchedMarkSemantics.value=markSemanticsFromList(res.items)
+ }catch{/* Keep last known mark semantics when silent refresh fails. */}
+}
+function onVisibilityChange() {
+ if(document.visibilityState==='visible'&&!loading.value&&controller.value)void refreshMarkSemantics()
+}
 async function manualRefresh() {
  if(manualRefreshing.value||loading.value||!controller.value)return
  manualRefreshing.value=true
  manualPollError=false
  try{
-  const ran=await poller.refreshNow()
+  const [ran]=await Promise.all([poller.refreshNow(),refreshMarkSemantics()])
   if(!ran&&manualPollError){
    showNotice('同步检查失败，正在自动重连','warning')
   }else if(!ran&&syncState.value==='reconnecting'){
@@ -386,6 +398,7 @@ async function manualRefresh() {
 }
 async function load() {
  loading.value=true;error.value=''
+ fetchedMarkSemantics.value=null
  try{
   controller.value=documentSession(await getDoc(id))
   lastSyncedAt.value=new Date()
@@ -464,8 +477,8 @@ async function guardBeforeNavigate() {
  }
 }
 const stopAfterEach=router.afterEach(()=>{navigating.value=false})
-onMounted(()=>{void load();window.addEventListener('keydown',hotkey);window.addEventListener('beforeunload',beforeUnload)})
-onBeforeUnmount(()=>{stopAfterEach();clearTimeout(cleanCopyTimer);clearTimeout(diffTimer);poller.stop();controller.value?.dispose();window.removeEventListener('keydown',hotkey);window.removeEventListener('beforeunload',beforeUnload)})
+onMounted(()=>{void load();window.addEventListener('keydown',hotkey);window.addEventListener('beforeunload',beforeUnload);document.addEventListener('visibilitychange',onVisibilityChange)})
+onBeforeUnmount(()=>{stopAfterEach();clearTimeout(cleanCopyTimer);clearTimeout(diffTimer);poller.stop();controller.value?.dispose();window.removeEventListener('keydown',hotkey);window.removeEventListener('beforeunload',beforeUnload);document.removeEventListener('visibilitychange',onVisibilityChange)})
 onBeforeRouteLeave(guardBeforeNavigate)
 onBeforeRouteUpdate((to,from)=>{
  if(to.params.docId===from.params.docId&&to.path===from.path)return true
@@ -777,7 +790,7 @@ function showHistory(){flush();history.value=true}
     </div>
    </div>
    <textarea v-if="copyFallback" :value="copyFallback" readonly class="co-input co-copy-fallback" aria-label="手动复制内容" @focus="($event.target as HTMLTextAreaElement).select()"></textarea>
-   <div class="co-work-grid"><main class="co-canvas"><CoEditor ref="editor" :md="state.md" :base-md="state.doc.base_content_md" :json="state.json" :source="source" :annotations="state.doc.annotations" :disabled="state.busy||state.conflict||state.reloading||navigating" :suspend="suspended" @change="edit" @pending-change="controller.setPendingInput($event)" @annotate="annotate" @insert="insert" @locate="locateCard" @selection-change="hasSelection=$event" @message="showNotice($event,'warning')"/></main>
+   <div class="co-work-grid"><main class="co-canvas"><CoEditor ref="editor" :md="state.md" :base-md="state.doc.base_content_md" :json="state.json" :source="source" :annotations="state.doc.annotations" :mark-semantics="effectiveMarkSemantics" :disabled="state.busy||state.conflict||state.reloading||navigating" :suspend="suspended" @change="edit" @pending-change="controller.setPendingInput($event)" @annotate="annotate" @insert="insert" @locate="locateCard" @selection-change="hasSelection=$event" @message="showNotice($event,'warning')"/></main>
     <aside class="co-desktop-revisions"><CoRevisionPane ref="pane" :doc="state.doc" :diffs="diffs" :busy="state.busy" :streaming="state.streaming" :conflict="state.conflict" :active="active" :has-selection="hasSelection" :unread-ids="unreadProposalSet" :skipped-hunks-map="sharedSkippedHunks" :unselected-hunks-map="sharedUnselectedHunks" :full-doc-plans-cache="sharedFullDocPlans" @locate="locate" @locate-range="locateRange" @locate-diff="locateDiff" @undo="undo" @baseline="confirmBaseline=true" @save="annotationPatch" @revise="revise" @remove="deleteAnnotation=$event" @accept="decide($event,'accept')" @partial-accept="partialAccept" @reject="decide($event,'reject')" @batch="batch" @reanchor="reanchor" @copy="copy" @handwrite="handwrite" @annotate="annotate()" @mark-read="markProposalRead"/></aside>
    </div>
    <footer class="co-mobile-work-actions"><button class="co-button" @click="mobileRevisions=true"><SourceIcon name="docs-comment"/>修订（{{cardCount}}）</button><button type="button" class="co-button" @click="copyCleanMarkdown"><SourceIcon :name="copiedClean?'check':'docs-copy'"/>{{copiedClean?'已复制':'复制 .md'}}</button><button type="button" class="co-button co-primary" @click="openDownloadModal"><SourceIcon name="download"/>下载 .md</button></footer>

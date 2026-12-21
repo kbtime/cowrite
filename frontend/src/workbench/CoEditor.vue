@@ -8,7 +8,8 @@ import {canonicalMarkdown,colors,createDocumentEditor,markdown,pmRange,reparseMa
 import {markdownCoordinates} from './markdownCoordinates'
 import {bubblePosition,type SelectionRect} from './bubble'
 import {cpSlice,undoDiff,type LocalDiff} from './diff'
-import type {Annotation} from './types'
+import {formatMarkTooltip} from './markSemantics'
+import type {Annotation,MarkKey,MarkSemanticBrief} from './types'
 type RangeResult={ok:true;range:{start:number;end:number;quote_text:string}}|{ok:false;reason:'empty'|'unmappable'}
 function sameJson(a:unknown,b:unknown):boolean {
  if(Object.is(a,b))return true
@@ -24,7 +25,7 @@ function sameJson(a:unknown,b:unknown):boolean {
  for(const k of ka)if(!Object.prototype.hasOwnProperty.call(ob,k)||!sameJson(oa[k],ob[k]))return false
  return true
 }
-const props=defineProps<{md:string;baseMd:string;json:Record<string,unknown>|null;annotations:Annotation[];source:boolean;disabled?:boolean;suspend?:boolean}>()
+const props=defineProps<{md:string;baseMd:string;json:Record<string,unknown>|null;annotations:Annotation[];source:boolean;disabled?:boolean;suspend?:boolean;markSemantics?:Partial<Record<MarkKey,MarkSemanticBrief>>|null}>()
 const emit=defineEmits<{
  change:[value:{md:string;json:Record<string,unknown>;canonicalBase?:string}];locate:[id:string];insert:[range:{start:number;end:number;quote_text:string}];message:[text:string];annotate:[intent:string];selectionChange:[hasSelection:boolean];pendingChange:[pending:boolean]
 }>()
@@ -58,6 +59,10 @@ const hasEditorSelection=computed(()=>props.source?sourceHasSelection.value:hasS
 watch(hasEditorSelection,value=>emit('selectionChange',value),{immediate:true})
 const colorTools=[{name:'red',label:'标红',icon:'swatch'},{name:'yellow',label:'标黄',icon:'swatch'},{name:'green',label:'标绿',icon:'swatch'}] as const
 const styleTools=[{name:'bold',label:'加粗',icon:'bold'},{name:'italic',label:'斜体',icon:'italic'},{name:'underline',label:'下划线',icon:'underline'},{name:'wavyUnderline',label:'波浪线',icon:'wave'},{name:'strike',label:'删除线',icon:'strike'},{name:'erase',label:'清除标记',icon:'erase'}] as const
+function markToolHint(name:string):string {
+ if(name==='erase')return '清除标记'
+ return formatMarkTooltip(name as MarkKey,props.markSemantics)
+}
 function positionBubble() {
  const ed=editor.value
  if(!ed||ed.isDestroyed||!bubble.value||ed.state.selection.empty||bubbleDismissed.value){if(canvas instanceof HTMLElement)canvas.style.paddingBottom='';dockedSelection='';return}
@@ -321,11 +326,11 @@ defineExpose({range,rangeDetail,locate,insertAt,anchor,undoChange,replaceMarkdow
   </div>
   <div v-if="!source&&hasSelection&&!disabled&&!suspend&&!bubbleDismissed" ref="bubble" class="co-bubble" :style="bubbleStyle" role="toolbar" aria-label="选中文字的标记与批注" @mousedown.prevent>
    <div class="co-bubble-group co-mark-colors">
-    <button v-for="tool in colorTools" :key="tool.name" type="button" class="co-icon co-bubble-btn" :class="{'co-current':active(tool.name)}" :aria-label="tool.label" :title="tool.label" :aria-pressed="!!active(tool.name)" @click="mark(tool.name)"><SourceIcon :name="'docs-'+tool.icon"/><span class="co-swatch-color" :style="{background:colors[tool.name as keyof typeof colors]}"></span></button>
+    <button v-for="tool in colorTools" :key="tool.name" type="button" class="co-icon co-bubble-btn" :class="{'co-current':active(tool.name)}" :data-mark-tool="tool.name" :aria-label="markToolHint(tool.name)" :title="markToolHint(tool.name)" :aria-pressed="!!active(tool.name)" @click="mark(tool.name)"><SourceIcon :name="'docs-'+tool.icon"/><span class="co-swatch-color" :style="{background:colors[tool.name as keyof typeof colors]}"></span></button>
    </div>
    <span class="co-bubble-sep" aria-hidden="true"></span>
    <div class="co-bubble-group co-mark-styles">
-    <button v-for="tool in styleTools" :key="tool.name" type="button" class="co-icon co-bubble-btn" :class="{'co-current':active(tool.name)}" :aria-label="tool.label" :title="tool.label" :aria-pressed="!!active(tool.name)" @click="mark(tool.name)"><SourceIcon :name="'docs-'+tool.icon"/></button>
+    <button v-for="tool in styleTools" :key="tool.name" type="button" class="co-icon co-bubble-btn" :class="{'co-current':active(tool.name)}" :data-mark-tool="tool.name" :aria-label="markToolHint(tool.name)" :title="markToolHint(tool.name)" :aria-pressed="!!active(tool.name)" @click="mark(tool.name)"><SourceIcon :name="'docs-'+tool.icon"/></button>
    </div>
    <span class="co-bubble-sep" aria-hidden="true"></span>
    <div class="co-bubble-group co-bubble-action">
