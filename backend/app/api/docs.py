@@ -338,6 +338,18 @@ def patch_doc_meta(
     return service.update_meta(db, doc_id, body, settings, clock)
 
 
+@router.patch("/docs/{doc_id}/status", response_model=s.Doc)
+def patch_doc_status(
+    doc_id: str,
+    body: s.DocStatusPatch,
+    _: CurrentUser = Depends(require_admin_web),
+    db: sqlite3.Connection = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    clock: Clock = Depends(get_clock),
+):
+    return service.update_status(db, doc_id, body, settings, clock)
+
+
 @router.post("/docs/{doc_id}/auto-tag", response_model=s.AutoTagOut)
 async def auto_tag_doc(
     doc_id: str,
@@ -490,7 +502,16 @@ def revise(
     doc = service.detail(db, doc_id, settings)
     expected_rev = body.content_revision if body.content_revision is not None else body.revision
     if doc["content_revision"] != expected_rev:
-        raise ApiError(409, "revision_conflict", "文档已改变，请先重新载入")
+        raise ApiError(
+            409,
+            "revision_conflict",
+            "文档已改变，请先重新载入",
+            extra={
+                "revision": doc["revision"],
+                "content_revision": doc["content_revision"],
+                "sync_version": doc["sync_version"],
+            },
+        )
     by_id = {a["id"]: a for a in doc["annotations"]}
     annotations = [
         by_id[i]

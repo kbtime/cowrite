@@ -33,14 +33,14 @@ async function load() {
  finally{loading.value=false}
 }
 async function snapshot() {
- try{await props.controller.mutation(doc=>request<Doc>(docPath(doc.id)+'/snapshots',{method:'POST',body:{revision:doc.revision}}));await load()}
+ try{await props.controller.mutation(doc=>request<Doc>(docPath(doc.id)+'/snapshots',{method:'POST',body:{revision:doc.revision,content_revision:doc.content_revision}}),{localErrors:true});await load()}
  catch(e){error.value=errorMessage(e)}
 }
 async function restore() {
  if(!selected.value)return
  try{
   const id=selected.value.id
-  await props.controller.mutation(doc=>request<Doc>(docPath(doc.id)+'/snapshots/'+encodeURIComponent(id)+'/restore',{method:'POST',body:{revision:doc.revision}}))
+  await props.controller.mutation(doc=>request<Doc>(docPath(doc.id)+'/snapshots/'+encodeURIComponent(id)+'/restore',{method:'POST',body:{revision:doc.revision,content_revision:doc.content_revision}}),{localErrors:true})
   confirm.value=false;emit('restored');await load()
  }catch(e){error.value=errorMessage(e)}
 }

@@ -37,14 +37,14 @@ let dockedSelection='',lastSelectionKey=''
 const link=ref(''),showLink=ref(false),showBlocks=ref(false),sourcePending=ref(false)
 let receiving=false,sourceTimer:ReturnType<typeof setTimeout>|undefined,decorationsTimer:ReturnType<typeof setTimeout>|undefined
 let rawSnapshot=props.md,canonicalSnapshot:string|null=null,coordinates=markdownCoordinates('','')
-function remember(raw:string) {
- const ed=editor.value!,canonical=markdown(ed)
+function remember(raw:string,knownCanonical?:string) {
+ const ed=editor.value!,canonical=knownCanonical??markdown(ed)
  if(raw!==rawSnapshot||canonical!==canonicalSnapshot)coordinates=markdownCoordinates(raw,canonical,text=>canonicalMarkdown(ed,text))
  rawSnapshot=raw;canonicalSnapshot=canonical
  if(!sourcePending.value)sourceText.value=raw
 }
-function publish(raw:string,canonicalBase?:string) {
- remember(raw)
+function publish(raw:string,canonicalBase?:string,knownCanonical?:string) {
+ remember(raw,knownCanonical)
  emit('change',{md:raw,json:editor.value!.getJSON(),...(canonicalBase===undefined?{}:{canonicalBase})})
  version.value++;queueDecorations()
 }
@@ -98,12 +98,13 @@ function onKeydown(event:KeyboardEvent) {
 function changed() {
  if(!editor.value||receiving)return
  const ed=editor.value,next=markdown(ed)
+ if(rawSnapshot===canonicalSnapshot){publish(next,undefined,next);return}
  const projected=coordinates.project(next,text=>canonicalMarkdown(ed,text))
- if(projected!==null)publish(projected)
+ if(projected!==null)publish(projected,undefined,next)
  else {
   // This is a real rich edit that cannot be projected onto the old spelling.
   // Normalize the OLD baseline independently; the server must verify render equivalence.
-  publish(next,canonicalMarkdown(ed,props.baseMd))
+  publish(next,canonicalMarkdown(ed,props.baseMd),next)
  }
 }
 function queueDecorations() {
