@@ -1,4 +1,4 @@
-"""Admin LLM settings endpoints with Fernet-encrypted API key storage."""
+"""Admin LLM and review mark semantics settings endpoints."""
 
 from __future__ import annotations
 
@@ -12,10 +12,20 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from app.clock import Clock
 from app.config import Settings
 from app.core.llm_config import public_llm_view, resolve_llm_config, save_llm_config
-from app.deps import CurrentUser, get_clock, get_db, get_settings, require_admin_web
+from app.core.mark_semantics import (
+    MARK_KEY_SET,
+    MARK_KEYS,
+    reset_mark_semantics,
+    resolve_mark_semantics,
+    save_mark_semantics,
+    validate_mark_instruction,
+    validate_mark_label,
+)
+from app.deps import CurrentUser, dual_actor, get_clock, get_db, get_settings, require_admin_web
 from app.errors import ApiError
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
+read_actor = dual_actor("docs:read")
 
 
 class LLMSettingsUpdate(BaseModel):
@@ -43,6 +53,45 @@ class LLMTestRequest(BaseModel):
     base_url: str | None = Field(default=None, max_length=300)
     api_key: str | None = Field(default=None, max_length=500)
     model: str | None = Field(default=None, max_length=120)
+
+
+class MarkSemanticInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    key: str
+    label: str
+    instruction: str = ""
+
+    @field_validator("key")
+    @classmethod
+    def check_key(cls, value: str) -> str:
+        if value not in MARK_KEY_SET:
+            raise ValueError(f"不支持的审阅标记类型: {value}")
+        return value
+
+    @field_validator("label")
+    @classmethod
+    def check_label(cls, value: str) -> str:
+        return validate_mark_label(value)
+
+    @field_validator("instruction")
+    @classmethod
+    def check_instruction(cls, value: str) -> str:
+        return validate_mark_instruction(value)
+
+
+class MarkSemanticsUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    items: list[MarkSemanticInput] = Field(min_length=1, max_length=len(MARK_KEYS))
+
+    @field_validator("items")
+    @classmethod
+    def check_unique_keys(cls, value: list[MarkSemanticInput]) -> list[MarkSemanticInput]:
+        seen: set[str] = set()
+        for item in value:
+            if item.key in seen:
+                raise ValueError(f"重复的审阅标记类型: {item.key}")
+            seen.add(item.key)
+        return value
 
 
 @router.get("/llm")
@@ -127,3 +176,29 @@ async def test_llm_settings(
         "latency_ms": latency_ms,
         "message": "连通测试成功",
     }
+
+
+@router.get("/marks")
+def get_mark_settings(
+    _: str = Depends(read_actor),
+    db: sqlite3.Connection = Depends(get_db),
+) -> dict:
+    return resolve_mark_semantics(db)
+
+
+@router.put("/marks")
+def update_mark_settings(
+    body: MarkSemanticsUpdate,
+    _: CurrentUser = Depends(require_admin_web),
+    db: sqlite3.Connection = Depends(get_db),
+    clock: Clock = Depends(get_clock),
+) -> dict:
+    return save_mark_semantics(db, clock, [item.model_dump() for item in body.items])
+
+
+@router.post("/marks/reset")
+def reset_mark_settings(
+    _: CurrentUser = Depends(require_admin_web),
+    db: sqlite3.Connection = Depends(get_db),
+) -> dict:
+    return reset_mark_semantics(db)

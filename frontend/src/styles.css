@@ -596,6 +596,123 @@ textarea:focus:not(:focus-visible) {
   font-weight: 700;
 }
 
+/* Review Mark Semantics Settings */
+.cw-mark-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.cw-mark-row {
+  display: grid;
+  grid-template-columns: 152px 168px minmax(0, 1fr);
+  align-items: end;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--cw-line);
+  border-radius: 10px;
+  background: var(--cw-paper);
+  min-width: 0;
+}
+
+.cw-mark-preview {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  min-width: 0;
+}
+
+.cw-mark-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  border-radius: 6px;
+  border: 1px solid var(--cw-line);
+  background: var(--cw-surface);
+  color: var(--cw-ink-soft);
+}
+
+.cw-mark-icon svg {
+  width: 15px;
+  height: 15px;
+}
+
+.cw-mark-sample {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--cw-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cw-mark-sample-red {
+  background: #ffe0db;
+}
+
+.cw-mark-sample-yellow {
+  background: #ffef9f;
+}
+
+.cw-mark-sample-green {
+  background: #ccf1dd;
+}
+
+.cw-mark-sample-bold {
+  background: #f5f2eb;
+  font-weight: 700;
+}
+
+.cw-mark-sample-italic {
+  background: #f5f2eb;
+  font-style: italic;
+}
+
+.cw-mark-sample-underline {
+  background: #f5f2eb;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1.5px;
+}
+
+.cw-mark-sample-wavyUnderline {
+  background: #f5f2eb;
+  text-decoration: underline wavy #ad3434;
+  text-underline-offset: 3px;
+}
+
+.cw-mark-sample-strike {
+  background: #f5f2eb;
+  text-decoration: line-through;
+}
+
+.cw-mark-field {
+  min-width: 0;
+}
+
+.cw-mark-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cw-mark-char-count {
+  font-size: 12px;
+  color: var(--cw-muted);
+  font-variant-numeric: tabular-nums;
+}
+
 @media (max-width: 767px) {
   .cw-topbar {
     padding: 6px 12px;
@@ -633,5 +750,13 @@ textarea:focus:not(:focus-visible) {
   }
   .cw-modal-panel {
     padding: 16px;
+  }
+  .cw-mark-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+    padding: 12px;
+  }
+  .cw-mark-preview {
+    min-height: 36px;
   }
 }

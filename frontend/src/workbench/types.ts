@@ -50,13 +50,46 @@ export interface ManualDiff {
   paragraph: number
 }
 
+export type MarkKey =
+  | 'red'
+  | 'yellow'
+  | 'green'
+  | 'bold'
+  | 'italic'
+  | 'underline'
+  | 'wavyUnderline'
+  | 'strike'
+
+export interface MarkSemanticBrief {
+  label: string
+  instruction: string
+}
+
+export interface MarkSemanticItem {
+  key: MarkKey
+  label: string
+  instruction: string
+  default_label: string
+  default_instruction: string
+}
+
+export interface MarkSemanticsResponse {
+  items: MarkSemanticItem[]
+  is_default: boolean
+}
+
+export type MarkSemanticsMap = Record<MarkKey, MarkSemanticBrief>
+
 export interface SemanticMark {
   type: string
   text: string
+  paragraph?: number
   start: number | null
   end: number | null
   context_before: string
   context_after: string
+  label?: string
+  instruction?: string
 }
 
 export interface Summary {
@@ -85,6 +118,7 @@ export interface Doc extends Summary {
   annotations: Annotation[]
   manual_diffs: ManualDiff[]
   semantic_marks: SemanticMark[]
+  mark_semantics?: Partial<Record<MarkKey, MarkSemanticBrief>>
   snapshot_count: number
   undo_snapshot_id: string | null
 }

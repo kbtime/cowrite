@@ -1,10 +1,24 @@
 import { ApiError, request } from '../api'
 import { apiUrl } from '../runtimeConfig'
-import type { AutoTagOut, Doc, DocMetaPatch, DocStatus, DocSync, Folder, FoldersListing, Listing, ListSync, Model } from './types'
+import type {
+  AutoTagOut,
+  Doc,
+  DocMetaPatch,
+  DocStatus,
+  DocSync,
+  Folder,
+  FoldersListing,
+  Listing,
+  ListSync,
+  MarkKey,
+  MarkSemanticsResponse,
+  Model,
+} from './types'
 
 export const docsPath = '/api/docs'
 export const syncPath = '/api/sync'
 export const foldersPath = '/api/folders'
+export const markSettingsPath = '/api/settings/marks'
 export const docPath = (id: string) => `${docsPath}/${encodeURIComponent(id)}`
 export const folderPath = (id: string) => `${foldersPath}/${encodeURIComponent(id)}`
 
@@ -58,6 +72,18 @@ export function deleteFolder(id: string) {
 
 export function downloadDocUrl(id: string, stripMarks = true): string {
   return apiUrl(`${docPath(id)}/download?strip_marks=${stripMarks ? '1' : '0'}`)
+}
+
+export function getMarkSemantics(signal?: AbortSignal) {
+  return request<MarkSemanticsResponse>(markSettingsPath, { signal })
+}
+
+export function updateMarkSemantics(items: Array<{ key: MarkKey; label: string; instruction: string }>) {
+  return request<MarkSemanticsResponse>(markSettingsPath, { method: 'PUT', body: { items }, localErrors: true })
+}
+
+export function resetMarkSemantics() {
+  return request<MarkSemanticsResponse>(`${markSettingsPath}/reset`, { method: 'POST', localErrors: true })
 }
 
 export type StreamEvent = { event: string; data: Record<string, unknown> }
