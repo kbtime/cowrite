@@ -304,7 +304,7 @@ onBeforeUnmount(()=>{poller.stop();controller?.abort();clearTimeout(searchTimer)
          </div>
         </div>
         <span class="co-state" :class="{'co-state-ok':doc.status==='finalized','co-state-review':doc.status==='pending_review','co-state-revising':doc.status==='revising'}">{{statusLabel(doc)}}</span>
-        <span class="co-source" data-doc-source :title="resolveDocSourceLabel(doc)"><SourceIcon :name="sourceIcons[doc.source_type]"/><span class="co-source-text">{{resolveDocSourceLabel(doc)}}</span></span>
+        <span class="co-source" data-doc-source :title="resolveDocSourceLabel(doc)"><SourceIcon :name="sourceIcons[doc.source_type]"/><span class="co-doc-source-text">{{resolveDocSourceLabel(doc)}}</span></span>
         <span class="co-pending">{{doc.pending_count}} <span class="co-mobile-label">条待处理</span></span>
         <time class="co-time" :datetime="doc.updated_at">{{dateLabel(doc.updated_at)}}</time>
         <div class="co-row-actions"><button class="co-icon" :aria-label="'复制 '+doc.title+' 的链接'" @click="copy(doc)"><SourceIcon name="docs-linkDoc"/></button><button class="co-icon co-danger" :aria-label="'删除 '+doc.title" @click="remove=doc"><SourceIcon name="docs-trash"/></button></div>

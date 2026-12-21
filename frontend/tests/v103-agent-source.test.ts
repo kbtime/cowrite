@@ -1,9 +1,11 @@
+import { readFileSync } from 'node:fs'
 import { flushPromises, mount } from '@vue/test-utils'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import { sessionState } from '../src/auth'
 import Docs from '../src/views/Docs.vue'
 import DocWorkbench from '../src/views/DocWorkbench.vue'
+import CoEditor from '../src/workbench/CoEditor.vue'
 import { resolveDocSourceLabel, type Doc, type Listing, type Summary } from '../src/workbench/types'
 
 function makeSummary(overrides: Partial<Summary> = {}): Summary {
@@ -89,6 +91,18 @@ describe('resolveDocSourceLabel', () => {
 })
 
 describe('Docs list & DocWorkbench source display', () => {
+  let stylesheet: HTMLStyleElement
+
+  beforeEach(() => {
+    stylesheet = document.createElement('style')
+    stylesheet.textContent = readFileSync('src/workbench/cowrite.css', 'utf8')
+    document.head.appendChild(stylesheet)
+  })
+
+  afterEach(() => {
+    stylesheet.remove()
+  })
+
   it('renders exact agent names and fallback labels with title tooltips in Docs list', async () => {
     sessionState.loaded = true
     sessionState.authenticated = true
@@ -134,6 +148,7 @@ describe('Docs list & DocWorkbench source display', () => {
     await router.isReady()
 
     const wrapper = mount(RouterView, {
+      attachTo: document.body,
       global: { plugins: [router] },
     })
     await flushPromises()
@@ -143,6 +158,30 @@ describe('Docs list & DocWorkbench source display', () => {
     expect(badges.map((b) => b.text())).toEqual(['写作助手', 'Research Bot', longName, 'Agent', '本地上传', '网页新建'])
     expect(badges[2].attributes('title')).toBe(longName)
     expect(badges[0].attributes('title')).toBe('写作助手')
+    for (const badge of badges) {
+      const style = getComputedStyle(badge.get('span').element)
+      expect(style.resize).not.toBe('vertical')
+      expect(style.minHeight).not.toMatch(/vh$/)
+      expect(style.whiteSpace).toBe('nowrap')
+      expect(style.overflow).toBe('hidden')
+      expect(style.textOverflow).toBe('ellipsis')
+    }
+    wrapper.unmount()
+  })
+
+  it('keeps Markdown source sizing and wrapping independent from list ellipsis styles', () => {
+    const md = '# 标题\n\n正文'
+    const wrapper = mount(CoEditor, {
+      attachTo: document.body,
+      props: { md, baseMd: md, json: null, annotations: [], source: true },
+    })
+
+    const style = getComputedStyle(wrapper.get('textarea').element)
+    expect(style.whiteSpace).toBe('pre-wrap')
+    expect(style.overflow).not.toBe('hidden')
+    expect(style.textOverflow).not.toBe('ellipsis')
+    expect(style.minHeight).toBe('60dvh')
+    expect(style.resize).toBe('vertical')
     wrapper.unmount()
   })
 
