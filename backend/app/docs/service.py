@@ -486,6 +486,9 @@ def edit(
     content_revision: int | None = None,
     bumps_content: bool = True,
     control: dict[str, bool] | None = None,
+    snapshot_settings=None,
+    snapshot_out: dict | None = None,
+    undo_snapshot_id_box: dict[str, str | None] | None = None,
 ):
     db.execute("BEGIN IMMEDIATE")
     try:
@@ -516,6 +519,9 @@ def edit(
                 "UPDATE docs SET sync_version=sync_version+1,updated_at=? WHERE id=?",
                 (now, doc_id),
             )
+        if snapshot_settings is not None and snapshot_out is not None:
+            undo_id = undo_snapshot_id_box.get("id") if undo_snapshot_id_box is not None else None
+            snapshot_out["doc"] = detail(db, doc_id, snapshot_settings, undo_snapshot_id=undo_id)
         db.commit()
     except BaseException:
         db.rollback()
@@ -768,6 +774,7 @@ def remap_annotations(db, doc_id, old, new, *, exclude_ids: set[str] | None = No
 
 def save(db, doc_id, body: Patch, settings, clock) -> dict:
     control = {"bumps_content": False}
+    snapshot_out: dict = {}
     with edit(
         db,
         doc_id,
@@ -776,6 +783,8 @@ def save(db, doc_id, body: Patch, settings, clock) -> dict:
         content_revision=body.content_revision,
         bumps_content=False,
         control=control,
+        snapshot_settings=settings,
+        snapshot_out=snapshot_out,
     ) as row:
         base_changed = body.canonical_base_md is not None and body.canonical_base_md != row["base_content_md"]
         if base_changed:
@@ -824,7 +833,7 @@ def save(db, doc_id, body: Patch, settings, clock) -> dict:
         if body.commit_baseline:
             snapshot(db, get(db, doc_id), "manual", clock)
             db.execute("UPDATE docs SET base_content_md=? WHERE id=?", (content, doc_id))
-    return detail(db, doc_id, settings)
+    return snapshot_out["doc"]
 
 
 def top_existing_tags(db: sqlite3.Connection, limit: int = 50) -> list[str]:
@@ -1146,7 +1155,8 @@ def apply_partial_full_doc(
 
 
 def change_annotation(db, doc_id, ann_id, body: AnnotationPatch, settings, clock):
-    undo_snapshot_id: str | None = None
+    undo_box: dict[str, str | None] = {"id": None}
+    snapshot_out: dict = {}
     control = {"bumps_content": body.action == "accept"}
     with edit(
         db,
@@ -1156,20 +1166,35 @@ def change_annotation(db, doc_id, ann_id, body: AnnotationPatch, settings, clock
         content_revision=body.content_revision,
         bumps_content=False,
         control=control,
+        snapshot_settings=settings,
+        snapshot_out=snapshot_out,
+        undo_snapshot_id_box=undo_box,
     ) as row:
         ann = get_annotation(db, doc_id, ann_id)
+        if body.expected_version is not None and int(ann["version"]) != body.expected_version:
+            raise ApiError(
+                409,
+                "proposal_stale",
+                "该批注的修订提案已更新，请重新审阅后再操作",
+                extra={
+                    "annotation_id": ann_id,
+                    "expected_version": body.expected_version,
+                    "current_version": int(ann["version"]),
+                    "sync_version": int(row["sync_version"]),
+                },
+            )
         if body.partial_text is not None or body.remaining_proposal_text is not None:
             if body.action != "accept" or ann["kind"] != "full_doc" or body.partial_text is None:
                 raise ApiError(422, "invalid_partial_accept", "部分采纳仅支持对全文提案执行 accept 并传入 partial_text")
             if body.partial_text == row["content_md"]:
                 control["bumps_content"] = False
-            undo_snapshot_id = apply_partial_full_doc(
+            undo_box["id"] = apply_partial_full_doc(
                 db, doc_id, ann_id, body.partial_text, body.remaining_proposal_text, clock
             )
         elif body.action:
             if body.action == "accept":
                 summary_text = "采纳全文提案" if ann["kind"] == "full_doc" else "采纳局部提案"
-                undo_snapshot_id = snapshot(
+                undo_box["id"] = snapshot(
                     db, row, "before_accept", clock, meta=_snapshot_accept_meta(db, doc_id, [ann_id], summary_text)
                 )
             apply_annotation(db, doc_id, ann_id, body.action, clock)
@@ -1214,11 +1239,12 @@ def change_annotation(db, doc_id, ann_id, body: AnnotationPatch, settings, clock
             db.execute(
                 "UPDATE doc_annotations SET version=version+1,updated_at=? WHERE id=?", (clock.now_iso(), ann_id)
             )
-    return detail(db, doc_id, settings, undo_snapshot_id=undo_snapshot_id)
+    return snapshot_out["doc"]
 
 
 def batch_annotations(db, doc_id: str, body: Batch, settings, clock) -> dict:
-    undo_snapshot_id: str | None = None
+    undo_box: dict[str, str | None] = {"id": None}
+    snapshot_out: dict = {}
     control = {"bumps_content": False}
     with edit(
         db,
@@ -1228,25 +1254,61 @@ def batch_annotations(db, doc_id: str, body: Batch, settings, clock) -> dict:
         content_revision=body.content_revision,
         bumps_content=False,
         control=control,
+        snapshot_settings=settings,
+        snapshot_out=snapshot_out,
+        undo_snapshot_id_box=undo_box,
     ) as row:
         anns = [get_annotation(db, doc_id, ann_id) for ann_id in dict.fromkeys(body.annotation_ids)]
+        if body.expected_versions is not None:
+            for ann in anns:
+                ann_id = ann["id"]
+                if ann_id not in body.expected_versions:
+                    raise ApiError(
+                        409,
+                        "proposal_stale",
+                        "批量操作缺少批注提案版本，请刷新后重新审阅",
+                        extra={"annotation_id": ann_id, "sync_version": int(row["sync_version"])},
+                    )
+                expected_ver = body.expected_versions[ann_id]
+                if int(ann["version"]) != expected_ver:
+                    raise ApiError(
+                        409,
+                        "proposal_stale",
+                        "部分待验收提案已更新，请重新审阅后再批量操作",
+                        extra={
+                            "annotation_id": ann_id,
+                            "expected_version": expected_ver,
+                            "current_version": int(ann["version"]),
+                            "sync_version": int(row["sync_version"]),
+                        },
+                    )
         eligible = [
             ann for ann in anns if ann["status"] == "proposed" and (body.action == "reject" or ann["anchor_valid"])
         ]
         control["bumps_content"] = bool(body.action == "accept" and eligible)
         if body.action == "accept" and eligible:
             meta = _snapshot_accept_meta(db, doc_id, [a["id"] for a in eligible], f"批量采纳 {len(eligible)} 条提案")
-            undo_snapshot_id = snapshot(db, row, "before_batch_accept", clock, meta=meta)
+            undo_box["id"] = snapshot(db, row, "before_batch_accept", clock, meta=meta)
         for ann in eligible:
             fresh = get_annotation(db, doc_id, ann["id"])
             if fresh["status"] != "proposed" or (body.action == "accept" and not fresh["anchor_valid"]):
                 continue
             apply_annotation(db, doc_id, ann["id"], body.action, clock)
-    return detail(db, doc_id, settings, undo_snapshot_id=undo_snapshot_id)
+    return snapshot_out["doc"]
 
 
 def restore_snapshot(db, doc_id: str, snap_id: str, body: RestoreSnapshot, settings, clock) -> dict:
-    with edit(db, doc_id, body.revision, clock, content_revision=body.content_revision, bumps_content=True) as row:
+    snapshot_out: dict = {}
+    with edit(
+        db,
+        doc_id,
+        body.revision,
+        clock,
+        content_revision=body.content_revision,
+        bumps_content=True,
+        snapshot_settings=settings,
+        snapshot_out=snapshot_out,
+    ) as row:
         snap = db.execute("SELECT * FROM doc_snapshots WHERE doc_id=? AND id=?", (doc_id, snap_id)).fetchone()
         if snap is None:
             raise ApiError(404, "not_found", "版本不存在")
@@ -1348,7 +1410,7 @@ def restore_snapshot(db, doc_id: str, snap_id: str, body: RestoreSnapshot, setti
                             "updated_at=? WHERE id=?",
                             (valid, now, ann_id),
                         )
-    return detail(db, doc_id, settings)
+    return snapshot_out["doc"]
 
 
 def _check_local_overlap(db, doc_id: str, start: int, end: int) -> None:
@@ -1372,8 +1434,8 @@ def _insert_local_proposal_annotation(
     ann_id, now = uid("ann_"), clock.now_iso()
     db.execute(
         "INSERT INTO doc_annotations(id,doc_id,kind,anchor_id,quote_text,context_before,"
-        "context_after,start_pos,end_pos,instruction,status,created_at,updated_at)"
-        " VALUES(?,?,'modify',?,?,?,?,?,?,?,'open',?,?)",
+        "context_after,start_pos,end_pos,instruction,status,version,created_at,updated_at)"
+        " VALUES(?,?,'modify',?,?,?,?,?,?,?,'open',0,?,?)",
         (
             ann_id,
             doc_id,
@@ -1392,9 +1454,28 @@ def _insert_local_proposal_annotation(
 
 
 def store_proposals(
-    db, doc_id, revision, proposals: list[Proposal], model, settings, clock, *, content_revision: int | None = None
+    db,
+    doc_id,
+    revision,
+    proposals: list[Proposal],
+    model,
+    settings,
+    clock,
+    *,
+    content_revision: int | None = None,
+    created_ids_out: list[str] | None = None,
 ):
-    with edit(db, doc_id, revision, clock, content_revision=content_revision, bumps_content=False) as row:
+    snapshot_out: dict = {}
+    with edit(
+        db,
+        doc_id,
+        revision,
+        clock,
+        content_revision=content_revision,
+        bumps_content=False,
+        snapshot_settings=settings,
+        snapshot_out=snapshot_out,
+    ) as row:
         content = row["content_md"]
         marks: list[dict] | None = None
         seen = set()
@@ -1421,8 +1502,8 @@ def store_proposals(
                 ann_id, now = uid("ann_"), clock.now_iso()
                 db.execute(
                     "INSERT INTO doc_annotations(id,doc_id,kind,anchor_id,quote_text,start_pos,end_pos,"
-                    "instruction,status,created_at,updated_at)"
-                    " VALUES(?,?,'full_doc',?,?,0,?,'全文修订提案','open',?,?)",
+                    "instruction,status,version,created_at,updated_at)"
+                    " VALUES(?,?,'full_doc',?,?,0,?,'全文修订提案','open',0,?,?)",
                     (ann_id, doc_id, ann_id, content, len(content), now, now),
                 )
             elif prop.mark_index is not None:
@@ -1437,12 +1518,25 @@ def store_proposals(
                     )
                 mark = marks[prop.mark_index - 1]
                 start, end, quote = mark["start"], mark["end"], mark["text"]
-                if start is None or end is None or not quote or content[start:end] != quote:
+                raw_slice = (
+                    content[start:end]
+                    if start is not None and end is not None and 0 <= start < end <= len(content)
+                    else ""
+                )
+                if (
+                    start is None
+                    or end is None
+                    or not quote
+                    or not raw_slice
+                    or (raw_slice != quote and not markdown_json.raw_slice_matches_decoded(raw_slice, quote))
+                ):
                     raise ApiError(409, "anchor_changed", "标记位置已变动，请重新读取文档")
                 type_ordinal = sum(1 for m in marks[: prop.mark_index] if m["type"] == mark["type"])
                 label = MARK_LABELS.get(mark["type"], mark["type"])
                 instruction = f"[针对{label}第 {type_ordinal} 处]"
-                ann_id = _insert_local_proposal_annotation(db, doc_id, content, start, end, quote, instruction, clock)
+                ann_id = _insert_local_proposal_annotation(
+                    db, doc_id, content, start, end, raw_slice, instruction, clock
+                )
             elif prop.quote_text is not None:
                 quote = prop.quote_text
                 if not quote:
@@ -1508,6 +1602,8 @@ def store_proposals(
             if ann_id in seen:
                 raise ApiError(422, "duplicate_proposal", "同一批注只能提交一次提案")
             seen.add(ann_id)
+            if created_ids_out is not None:
+                created_ids_out.append(ann_id)
             prop_mode = (
                 "full_doc"
                 if prop.mode == "full_doc"
@@ -1520,7 +1616,7 @@ def store_proposals(
             prop_now = clock.now_iso()
             db.execute(
                 "UPDATE doc_annotations SET proposal_text=?,proposal_note=?,proposal_model=?,"
-                "proposal_revision=?,status='proposed',updated_at=? WHERE id=?",
+                "proposal_revision=?,status='proposed',version=version+1,updated_at=? WHERE id=?",
                 (prop.text, prop.note, model, row["revision"], prop_now, ann_id),
             )
             db.execute(
@@ -1542,4 +1638,4 @@ def store_proposals(
                 ),
             )
         db.execute("UPDATE docs SET status='revising' WHERE id=?", (doc_id,))
-    return detail(db, doc_id, settings)
+    return snapshot_out["doc"]

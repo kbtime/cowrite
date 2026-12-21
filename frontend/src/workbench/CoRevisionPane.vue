@@ -7,7 +7,8 @@ import {buildPartialAccept,diffParagraphHunks,type DiffHunk,type DiffSegment} fr
 import type {Annotation,Doc,Model} from './types'
 import type {LocalDiff} from './diff'
 
-const props=defineProps<{doc:Doc;diffs:LocalDiff[];busy:boolean;streaming:boolean;conflict:boolean;active:string;compact?:boolean;hasSelection?:boolean;unreadIds?:ReadonlySet<string>}>()
+export type FullDocPlan={segments:DiffSegment[];hunks:DiffHunk[]}
+const props=defineProps<{doc:Doc;diffs:LocalDiff[];busy:boolean;streaming:boolean;conflict:boolean;active:string;compact?:boolean;hasSelection?:boolean;unreadIds?:ReadonlySet<string>;skippedHunksMap?:Record<string,Record<string,boolean>>;unselectedHunksMap?:Record<string,Record<string,boolean>>;fullDocPlansCache?:Map<string,FullDocPlan>}>()
 const emit=defineEmits<{
  locate:[annotation:Annotation];
  locateRange:[start:number,end:number];
@@ -31,8 +32,10 @@ const emit=defineEmits<{
 const tab=ref<'all'|'mine'|'annotations'>('all'),model=ref<Model>('fast')
 const instructions=reactive<Record<string,string>>({}),followups=reactive<Record<string,string>>({}),followOpen=reactive<Record<string,boolean>>({}),previewOpen=reactive<Record<string,boolean>>({})
 const expanded=reactive<Record<string,boolean>>({})
-const skippedHunks=reactive<Record<string,Record<string,boolean>>>({})
-const unselectedHunks=reactive<Record<string,Record<string,boolean>>>({})
+const localSkippedHunks=reactive<Record<string,Record<string,boolean>>>({})
+const localUnselectedHunks=reactive<Record<string,Record<string,boolean>>>({})
+const skippedHunks=computed(()=>props.skippedHunksMap??localSkippedHunks)
+const unselectedHunks=computed(()=>props.unselectedHunksMap??localUnselectedHunks)
 const expandedFolds=reactive<Record<string,boolean>>({})
 const lastInstructions:Record<string,string>={}
 const lastFullSignatures:Record<string,string>={}
@@ -56,14 +59,14 @@ watch(()=>props.doc.annotations,items=>{
   lastInstructions[item.id]=item.instruction
   if(item.kind==='full_doc'){
    const sig=`${item.quote_text}\u0000${item.proposal_text??''}`
-   if(lastFullSignatures[item.id]!==sig){
-    lastFullSignatures[item.id]=sig
-    delete skippedHunks[item.id]
-    delete unselectedHunks[item.id]
+   if(lastFullSignatures[item.id]!==undefined&&lastFullSignatures[item.id]!==sig){
+    delete skippedHunks.value[item.id]
+    delete unselectedHunks.value[item.id]
     for(const key of Object.keys(expandedFolds)){
      if(key.startsWith(item.id+':'))delete expandedFolds[key]
     }
    }
+   lastFullSignatures[item.id]=sig
   }
   const prev=prevAnnotationState[item.id]
   if(annotationsInitialized&&!isUnread(item.id)){
@@ -94,14 +97,29 @@ const kindLabels:Record<Annotation['kind'],string>={modify:'修改',delete:'删�
 const statusLabels:Record<Annotation['status'],string>={open:'待处理',proposed:'待验收',accepted:'已采纳',rejected:'已驳回'}
 const hunkKindLabels:Record<DiffHunk['hunkKind'],string>={modify:'修改',insert:'新增',delete:'删除'}
 
-type FullDocPlan={segments:DiffSegment[];hunks:DiffHunk[]}
+const localFullDocPlansCache=new Map<string,FullDocPlan>()
 const fullDocPlans=computed<Record<string,FullDocPlan>>(()=>{
+ const cache=props.fullDocPlansCache??localFullDocPlansCache
+ const activePrefixes=new Set<string>()
  const out:Record<string,FullDocPlan>={}
  for(const item of props.doc.annotations){
   if(item.kind==='full_doc'&&item.status==='proposed'){
-   const segments=diffParagraphHunks(item.quote_text,item.proposal_text||'')
-   out[item.id]={segments,hunks:segments.filter((seg):seg is DiffHunk=>seg.kind==='hunk')}
+   const prefix=item.id+'\u0000'
+   activePrefixes.add(prefix)
+   const cacheKey=`${item.id}\u0000${item.version}\u0000${item.quote_text}\u0000${item.proposal_text??''}`
+   let plan=cache.get(cacheKey)
+   if(!plan){
+    const segments=diffParagraphHunks(item.quote_text,item.proposal_text||'')
+    plan={segments,hunks:segments.filter((seg):seg is DiffHunk=>seg.kind==='hunk')}
+    cache.set(cacheKey,plan)
+   }
+   out[item.id]=plan
   }
+ }
+ for(const key of Array.from(cache.keys())){
+  const sep=key.indexOf('\u0000')
+  const prefix=sep>=0?key.slice(0,sep+1):key
+  if(!activePrefixes.has(prefix))cache.delete(key)
  }
  return out
 })
@@ -109,16 +127,62 @@ const fullDocPlans=computed<Record<string,FullDocPlan>>(()=>{
 function planFor(ann:Annotation):FullDocPlan{
  return fullDocPlans.value[ann.id]||{segments:[],hunks:[]}
 }
-function isSkipped(annId:string,hunkId:string){return !!skippedHunks[annId]?.[hunkId]}
-function skippedSetFor(ann:Annotation):Set<string>{
- return new Set(Object.entries(skippedHunks[ann.id]||{}).filter(([,v])=>v).map(([k])=>k))
+function isSkipped(annId:string,hunkId:string){return !!skippedHunks.value[annId]?.[hunkId]}
+function rawSkippedIdsFor(ann:Annotation):string[]{
+ return Object.entries(skippedHunks.value[ann.id]||{}).filter(([,v])=>v).map(([k])=>k)
 }
-function isSelected(annId:string,hunkId:string){return !unselectedHunks[annId]?.[hunkId]}
+function rawUnselectedIdsFor(ann:Annotation):string[]{
+ return Object.entries(unselectedHunks.value[ann.id]||{}).filter(([,v])=>v).map(([k])=>k)
+}
+function skippedSetFor(ann:Annotation):Set<string>{
+ return new Set(rawSkippedIdsFor(ann))
+}
+function hasUnmappedSelection(ann:Annotation):boolean{
+ const validIds=new Set(planFor(ann).hunks.map(h=>h.id))
+ for(const id of rawSkippedIdsFor(ann))if(!validIds.has(id))return true
+ for(const id of rawUnselectedIdsFor(ann))if(!validIds.has(id))return true
+ return false
+}
+function resetHunkSelection(ann:Annotation){
+ delete skippedHunks.value[ann.id]
+ delete unselectedHunks.value[ann.id]
+}
+function isSelected(annId:string,hunkId:string){return !unselectedHunks.value[annId]?.[hunkId]}
 function activeHunksFor(ann:Annotation){return planFor(ann).hunks.filter(h=>!isSkipped(ann.id,h.id))}
 function skippedCountFor(ann:Annotation){return planFor(ann).hunks.filter(h=>isSkipped(ann.id,h.id)).length}
 function selectedActiveHunksFor(ann:Annotation){return activeHunksFor(ann).filter(h=>isSelected(ann.id,h.id))}
 function hasPartialSelection(ann:Annotation){
  return selectedActiveHunksFor(ann).length<activeHunksFor(ann).length
+}
+const hasAnyUnmappedSelection=computed(()=>proposed.value.some(ann=>ann.kind==='full_doc'&&hasUnmappedSelection(ann)))
+const hasSkippedOrPartial=computed(()=>proposed.value.some(ann=>ann.kind==='full_doc'&&(hasUnmappedSelection(ann)||skippedCountFor(ann)>0||hasPartialSelection(ann))))
+const singleFullDocProposed=computed(()=>proposed.value.length===1&&proposed.value[0]?.kind==='full_doc'?proposed.value[0]:null)
+const batchAcceptDisabled=computed(()=>{
+ if(locked.value||!proposed.value.length||hasAnyUnmappedSelection.value)return true
+ if(!hasSkippedOrPartial.value)return false
+ const only=singleFullDocProposed.value
+ if(!only)return true
+ return !only.anchor_valid||selectedActiveHunksFor(only).length===0
+})
+const batchAcceptTitle=computed(()=>{
+ if(hasAnyUnmappedSelection.value){
+  return '分段结果已变化，原跳过/取消勾选状态无法精确映射，请在对应卡片重置并重新确认'
+ }
+ if(hasSkippedOrPartial.value&&!singleFullDocProposed.value){
+  return '存在已跳过或未勾选的全文段落，请在对应卡片内逐段采纳'
+ }
+ return ''
+})
+function onBatchAccept(){
+ if(batchAcceptDisabled.value||hasAnyUnmappedSelection.value)return
+ if(hasSkippedOrPartial.value&&singleFullDocProposed.value){
+  const ann=singleFullDocProposed.value
+  if(hasUnmappedSelection(ann))return
+  if(hasPartialSelection(ann))applyCheckedHunks(ann)
+  else acceptRemainingHunks(ann)
+  return
+ }
+ emit('batch','accept')
 }
 
 function toggleFold(annId:string,segId:string){
@@ -126,14 +190,15 @@ function toggleFold(annId:string,segId:string){
  expandedFolds[key]=!expandedFolds[key]
 }
 function toggleHunkSelect(annId:string,hunkId:string,checked:boolean){
- if(!unselectedHunks[annId])unselectedHunks[annId]={}
- if(checked)delete unselectedHunks[annId]![hunkId]
- else unselectedHunks[annId]![hunkId]=true
+ if(!unselectedHunks.value[annId])unselectedHunks.value[annId]={}
+ if(checked)delete unselectedHunks.value[annId]![hunkId]
+ else unselectedHunks.value[annId]![hunkId]=true
 }
 function unskipHunk(annId:string,hunkId:string){
- if(skippedHunks[annId])delete skippedHunks[annId]![hunkId]
+ if(skippedHunks.value[annId])delete skippedHunks.value[annId]![hunkId]
 }
 function acceptSingleHunk(ann:Annotation,hunk:DiffHunk){
+ if(locked.value||!ann.anchor_valid||hasUnmappedSelection(ann))return
  const plan=planFor(ann)
  const {partialText,remainingProposalText}=buildPartialAccept(
   ann.quote_text,
@@ -144,14 +209,16 @@ function acceptSingleHunk(ann:Annotation,hunk:DiffHunk){
  emit('partialAccept',ann,partialText,remainingProposalText,'已采纳此段改动')
 }
 function skipHunk(ann:Annotation,hunk:DiffHunk){
- if(!skippedHunks[ann.id])skippedHunks[ann.id]={}
- skippedHunks[ann.id]![hunk.id]=true
+ if(locked.value||hasUnmappedSelection(ann))return
+ if(!skippedHunks.value[ann.id])skippedHunks.value[ann.id]={}
+ skippedHunks.value[ann.id]![hunk.id]=true
  if(activeHunksFor(ann).length===0){
   if(ann.version>1)emit('partialAccept',ann,ann.quote_text,ann.quote_text,'已完成全文提案审阅')
   else emit('reject',ann)
  }
 }
 function applyCheckedHunks(ann:Annotation){
+ if(locked.value||!ann.anchor_valid||hasUnmappedSelection(ann))return
  const plan=planFor(ann)
  const selectedIds=selectedActiveHunksFor(ann).map(x=>x.id)
  if(!selectedIds.length)return
@@ -164,6 +231,7 @@ function applyCheckedHunks(ann:Annotation){
  emit('partialAccept',ann,partialText,remainingProposalText,`已应用所选 ${selectedIds.length} 处改动`)
 }
 function acceptRemainingHunks(ann:Annotation){
+ if(locked.value||!ann.anchor_valid||hasUnmappedSelection(ann))return
  const plan=planFor(ann)
  if(skippedCountFor(ann)>0){
   const activeIds=new Set(activeHunksFor(ann).map(x=>x.id))
@@ -256,8 +324,8 @@ defineExpose({scroll})
    <button v-if="open.length>0||streaming" type="button" class="co-button co-primary co-full co-rev-ai-btn" :disabled="locked||!open.length" @click="emit('revise',open.map(item=>item.id),model)"><SourceIcon name="docs-ai"/>{{streaming?'AI 正在逐条修订…':'AI 执行修订（'+open.length+'）'}}</button>
    <div v-if="proposedAny.length>0" class="co-rev-ctx-row co-batch-actions">
     <span class="co-muted">待验收 {{proposed.length}} 条</span>
-    <button type="button" class="co-text-button co-rev-ctx-btn" :disabled="locked||!proposed.length" @click="emit('batch','accept')">全部采纳</button>
-    <button type="button" class="co-text-button co-rev-ctx-btn" :disabled="locked" @click="emit('batch','reject')">全部驳回</button>
+    <button type="button" class="co-text-button co-rev-ctx-btn" data-batch-accept :disabled="batchAcceptDisabled" :title="batchAcceptTitle" @click="onBatchAccept">全部采纳</button>
+    <button type="button" class="co-text-button co-rev-ctx-btn" data-batch-reject :disabled="locked" @click="emit('batch','reject')">全部驳回</button>
    </div>
    <button v-if="hasSelection" type="button" class="co-button co-source-comment co-rev-ctx-annotate" :disabled="locked" @mousedown.prevent @click="emit('annotate')"><SourceIcon name="docs-comment"/>为当前选区添加批注</button>
   </header>
@@ -318,7 +386,7 @@ defineExpose({scroll})
             <template v-else>
              <div class="co-hunk-head">
               <label v-if="planFor(annotation).hunks.length>=2" class="co-hunk-check">
-               <input type="checkbox" data-hunk-select :checked="isSelected(annotation.id,seg.id)" :disabled="locked||!annotation.anchor_valid" :aria-label="'选中第 '+seg.paragraph+' 段改动'" @change="toggleHunkSelect(annotation.id,seg.id,($event.target as HTMLInputElement).checked)">
+               <input type="checkbox" data-hunk-select :checked="isSelected(annotation.id,seg.id)" :disabled="locked||!annotation.anchor_valid||hasUnmappedSelection(annotation)" :aria-label="'选中第 '+seg.paragraph+' 段改动'" @change="toggleHunkSelect(annotation.id,seg.id,($event.target as HTMLInputElement).checked)">
               </label>
               <button type="button" class="co-text-button co-hunk-locate" data-hunk-locate :disabled="!annotation.anchor_valid" @click="emit('locateRange',seg.cpStart,seg.cpEnd)">
                <SourceIcon name="docs-locate"/><span>第 {{seg.paragraph}} 段</span>
@@ -327,10 +395,10 @@ defineExpose({scroll})
              </div>
              <CoDiff :collapse="false" :before="seg.before" :after="seg.after"/>
              <div v-if="planFor(annotation).hunks.length>=2||annotation.version>1" class="co-actions co-hunk-actions">
-              <button type="button" class="co-button co-hunk-action-btn" data-hunk-accept :disabled="locked||!annotation.anchor_valid" @click="acceptSingleHunk(annotation,seg)">
+              <button type="button" class="co-button co-hunk-action-btn" data-hunk-accept :disabled="locked||!annotation.anchor_valid||hasUnmappedSelection(annotation)" @click="acceptSingleHunk(annotation,seg)">
                <SourceIcon name="docs-accept"/>采纳此段
               </button>
-              <button type="button" class="co-text-button co-hunk-action-btn" data-hunk-skip :disabled="locked" @click="skipHunk(annotation,seg)">
+              <button type="button" class="co-text-button co-hunk-action-btn" data-hunk-skip :disabled="locked||hasUnmappedSelection(annotation)" @click="skipHunk(annotation,seg)">
                跳过
               </button>
              </div>
@@ -340,11 +408,15 @@ defineExpose({scroll})
          </div>
          <details v-if="annotation.proposal_text" @toggle="previewOpen[annotation.id]=($event.target as HTMLDetailsElement).open"><summary>阅读建议的 Markdown 排版</summary><CoReadDoc v-if="previewOpen[annotation.id]" :md="annotation.proposal_text"/></details>
          <p v-if="annotation.proposal_note" class="co-muted">{{annotation.proposal_note}}</p>
+         <p v-if="hasUnmappedSelection(annotation)" class="co-stale-label" data-hunk-unmapped-warning>
+          <SourceIcon name="docs-warning"/>分段结果已变化，已跳过的段落无法匹配，请重置后重新审阅
+          <button type="button" class="co-text-button co-hunk-mini-btn" data-hunk-reset-selection :disabled="locked" @click="resetHunkSelection(annotation)">重置并重新确认</button>
+         </p>
          <div class="co-actions">
-          <button v-if="planFor(annotation).hunks.length>=2&&hasPartialSelection(annotation)" type="button" class="co-button co-primary" data-hunk-apply-selected :disabled="locked||!annotation.anchor_valid||!selectedActiveHunksFor(annotation).length" @click="applyCheckedHunks(annotation)">
+          <button v-if="planFor(annotation).hunks.length>=2&&hasPartialSelection(annotation)" type="button" class="co-button co-primary" data-hunk-apply-selected :disabled="locked||!annotation.anchor_valid||hasUnmappedSelection(annotation)||!selectedActiveHunksFor(annotation).length" @click="applyCheckedHunks(annotation)">
            <SourceIcon name="docs-accept"/>应用所选改动（{{selectedActiveHunksFor(annotation).length}}）
           </button>
-          <button v-else type="button" class="co-button co-primary" :disabled="locked||!annotation.anchor_valid" @click="acceptRemainingHunks(annotation)">
+          <button v-else type="button" class="co-button co-primary" :disabled="locked||!annotation.anchor_valid||hasUnmappedSelection(annotation)" @click="acceptRemainingHunks(annotation)">
            <SourceIcon name="docs-accept"/>{{skippedCountFor(annotation)>0?'采纳保留的改动（'+activeHunksFor(annotation).length+'）':planFor(annotation).hunks.length>=2?'全部采纳':'采纳'}}
           </button>
           <button type="button" class="co-button" :disabled="locked" @click="emit('reject',annotation)">

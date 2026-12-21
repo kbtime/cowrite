@@ -26,12 +26,12 @@
 无需服务器，无需 Docker，数据默认保存在 `~/.cowrite`：
 
 ```bash
-# macOS / Linux
+# macOS / Linux（升级代码后自动按时间戳重编前端，也可传 --rebuild 强制重编）
 ./scripts/start-local.sh
 ```
 
 ```powershell
-# Windows（PowerShell）
+# Windows（PowerShell，可传 -Rebuild 强制重编前端）
 .\scripts\start-local.ps1
 ```
 
@@ -48,6 +48,10 @@ docker compose up -d
 
 打开 `http://127.0.0.1:8092`，首次访问创建管理员账号即可使用。
 
+- **数据卷与非 root 权限**：默认挂载命名卷 `cowrite_data:/data`，Docker 首启会自动继承镜像内 `/data` 的 `10001:10001` 属主；如需改用宿主机 bind-mount（`./data:/data`），请先执行 `mkdir -p data && chown 10001:10001 data`。
+- **从 v1.0.0 / v1.0.1 升级**：旧部署原挂载 `./data:/data` 升级后不会自动读取旧目录，请选择其一并保留 `./data` 备份以便回退：
+  1. 在 `docker-compose.yml` 中将卷改回 `- ./data:/data`（并确认 `chown -R 10001:10001 ./data`）；
+  2. 或先 `docker compose down` 备份 `./data`，将 `cowrite.db`（及存在的 `-wal`/`-shm`）与 `.secret_key`（保持 `0600` 与 `10001:10001` 属主）一并复制到 `cowrite_data` 命名卷后启动，核验登录、历史文档与 LLM 配置后再清理备份。
 - **无头初始化管理员**：在 `.env` 中设置 `COWRITE_ADMIN_USER` 与 `COWRITE_ADMIN_PASSWORD`（仅在 `password` 模式且数据库为空时生效）。
 - **单镜像子路径挂载**：设置 `BASE_PATH=/cowrite` 即可挂载在子路径下，无需重新构建前端镜像。
 - **可选 OIDC SSO**：仅 `password` 模式下生效，默认关闭；白名单（`OIDC_ALLOWED_SUBS` / `OIDC_ALLOWED_EMAILS`）为空时 Fail-Closed 拒绝登录。
@@ -77,7 +81,7 @@ cowrite propose <url-or-id> --quote '原文' --context-before '前文' --text '�
 cowrite propose <url-or-id> --ann <ann_id> --file patch.md --note '原因'
 cowrite propose <url-or-id> --full --file revised.md --note '全文修订'
 cowrite meta <url-or-id> [--folder '已有大类' | --unfiled] [--tag '标签1,标签2' | --clear-tags]
-cowrite pull <url-or-id> [-o out.md] [--keep-marks] [--stdout]
+cowrite pull <url-or-id> [-o out.md] [--force] [--keep-marks] [--stdout]
 ```
 
 ## 更多实景截图

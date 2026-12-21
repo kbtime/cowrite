@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import errno
 import json
 import os
 import re
@@ -21,7 +22,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Optional, Tuple
 
-VERSION = "1.0.0"
+VERSION = "1.0.2"
 DEFAULT_BASE_URL = "http://127.0.0.1:8092"
 DEFAULT_TIMEOUT = 30
 MAX_BYTES = 2 * 1024 * 1024
@@ -581,14 +582,56 @@ def cmd_pull(args: argparse.Namespace, base_url: str, token: Optional[str]) -> i
         target = Path.cwd() / safe_name
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".cowrite-", dir=str(target.parent))
+    if not args.force and (target.exists() or target.is_symlink()):
+        raise CowriteError(
+            f"目标文件已存在，已拒绝覆盖: {target}（如需覆盖请加 --force，或用 -o 指定新路径）",
+            exit_code=1,
+            code="file_exists",
+        )
     try:
-        with os.fdopen(fd, "wb") as fh:
-            fh.write(raw)
-        os.replace(tmp_name, target)
-    finally:
-        if os.path.exists(tmp_name):
-            os.unlink(tmp_name)
+        if args.force:
+            fd, tmp_name = tempfile.mkstemp(prefix=".cowrite-", dir=str(target.parent))
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(raw)
+                os.replace(tmp_name, target)
+            finally:
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+        else:
+            fd, tmp_name = tempfile.mkstemp(prefix=".cowrite-", dir=str(target.parent))
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(raw)
+                try:
+                    os.link(tmp_name, target)
+                except FileExistsError as exc:
+                    raise CowriteError(
+                        f"目标文件已存在，已拒绝覆盖: {target}（如需覆盖请加 --force，或用 -o 指定新路径）",
+                        exit_code=1,
+                        code="file_exists",
+                    ) from exc
+                except OSError as exc:
+                    if exc.errno in (errno.EPERM, errno.EACCES, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV):
+                        try:
+                            excl_fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+                        except FileExistsError as exists_exc:
+                            raise CowriteError(
+                                f"目标文件已存在，已拒绝覆盖: {target}（如需覆盖请加 --force，或用 -o 指定新路径）",
+                                exit_code=1,
+                                code="file_exists",
+                            ) from exists_exc
+                        with os.fdopen(excl_fd, "wb") as out_fh:
+                            out_fh.write(raw)
+                    else:
+                        raise
+            finally:
+                if os.path.exists(tmp_name):
+                    os.unlink(tmp_name)
+    except CowriteError:
+        raise
+    except OSError as exc:
+        raise CowriteError(f"写入文件失败 ({target}): {exc}", exit_code=1, code="write_error") from exc
 
     payload = {
         "ok": True,
@@ -670,6 +713,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pull = sub.add_parser("pull", parents=[common], help="拉取纯净（或保留标记）的 Markdown 到本地")
     p_pull.add_argument("target")
     p_pull.add_argument("-o", "--output", default=None, help="目标文件路径或目录（默认保存为当前目录 <标题>.md）")
+    p_pull.add_argument("-f", "--force", action="store_true", help="显式允许覆盖已存在的目标文件")
     p_pull.add_argument("--keep-marks", action="store_true", help="保留审阅 HTML 标记（默认剥离为纯净 Markdown）")
     p_pull.add_argument("--stdout", action="store_true", help="直接输出 Markdown 到标准输出")
     return parser

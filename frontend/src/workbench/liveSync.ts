@@ -114,7 +114,7 @@ export function createLivePoller(options: LivePollerOptions): LivePoller {
       return false
     }
     if (options.shouldPoll && !options.shouldPoll()) {
-      if (!manual) schedule(intervalMs)
+      if (canRun()) schedule(intervalMs)
       return false
     }
     inFlight = true

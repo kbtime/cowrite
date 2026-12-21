@@ -26,7 +26,7 @@ function sameJson(a:unknown,b:unknown):boolean {
 }
 const props=defineProps<{md:string;baseMd:string;json:Record<string,unknown>|null;annotations:Annotation[];source:boolean;disabled?:boolean;suspend?:boolean}>()
 const emit=defineEmits<{
- change:[value:{md:string;json:Record<string,unknown>;canonicalBase?:string}];locate:[id:string];insert:[range:{start:number;end:number;quote_text:string}];message:[text:string];annotate:[intent:string];selectionChange:[hasSelection:boolean]
+ change:[value:{md:string;json:Record<string,unknown>;canonicalBase?:string}];locate:[id:string];insert:[range:{start:number;end:number;quote_text:string}];message:[text:string];annotate:[intent:string];selectionChange:[hasSelection:boolean];pendingChange:[pending:boolean]
 }>()
 const editor=shallowRef<Editor>(),version=ref(0),sourceText=ref(props.md),sourceInput=ref<HTMLTextAreaElement|null>(null)
 const sourceHasSelection=ref(false),bubbleDismissed=ref(false)
@@ -146,19 +146,40 @@ function receive() {
 function flushSource() {
  clearTimeout(sourceTimer)
  if(!sourcePending.value||!editor.value)return
- sourcePending.value=false
- if(sourceText.value===rawSnapshot)return
+ if(sourceText.value===rawSnapshot){
+  sourcePending.value=false
+  emit('pendingChange',false)
+  return
+ }
  const raw=sourceText.value
  try{
   receiving=true
   reparseMarkdown(editor.value,raw)
   receiving=false
+  sourcePending.value=false
   publish(raw)
+  emit('pendingChange',false)
  }
- catch{emit('message','源码暂时无法解析，请检查 Markdown 结构后再保存')}
+ catch{
+  sourcePending.value=true
+  emit('pendingChange',true)
+  emit('message','源码暂时无法解析，请检查 Markdown 结构后再保存')
+ }
  finally{receiving=false}
 }
-function sourceChange() {sourcePending.value=true;clearTimeout(sourceTimer);sourceTimer=setTimeout(flushSource,300);syncSourceSelection()}
+function discardPendingSource() {
+ clearTimeout(sourceTimer)
+ sourcePending.value=false
+ sourceText.value=rawSnapshot
+ emit('pendingChange',false)
+}
+function sourceChange() {
+ sourcePending.value=true
+ emit('pendingChange',true)
+ clearTimeout(sourceTimer)
+ sourceTimer=setTimeout(flushSource,300)
+ syncSourceSelection()
+}
 function replaceMarkdown(source:string) {
  flushSource();if(!editor.value)return
  receiving=true
@@ -281,7 +302,7 @@ onMounted(()=>{
  receive();queueDecorations()
 })
 onBeforeUnmount(()=>{clearTimeout(sourceTimer);clearTimeout(decorationsTimer);if(canvas instanceof HTMLElement)canvas.style.paddingBottom='';canvas?.removeEventListener('scroll',positionBubble);window.removeEventListener('resize',positionBubble);window.removeEventListener('keydown',onKeydown);editor.value?.destroy()})
-defineExpose({range,rangeDetail,locate,insertAt,anchor,undoChange,replaceMarkdown,flush:flushSource,hasPendingSource:()=>sourcePending.value})
+defineExpose({range,rangeDetail,locate,insertAt,anchor,undoChange,replaceMarkdown,flush:flushSource,discardPendingSource,hasPendingSource:()=>sourcePending.value})
 </script>
 <template>
  <div ref="container" class="co-editor" :aria-busy="disabled">

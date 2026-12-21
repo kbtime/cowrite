@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import sqlite3
+import tempfile
 from pathlib import Path
 
 from app.clock import Clock
@@ -36,9 +38,35 @@ def list_migrations() -> list[tuple[int, Path]]:
     return out
 
 
+def ensure_data_dir_writable(path: Path) -> None:
+    """Fail fast with actionable guidance when DATA_DIR or database file is not writable."""
+    parent = path.parent
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    gid = os.getgid() if hasattr(os, "getgid") else None
+    owner_hint = f"{uid}:{gid}" if uid is not None and gid is not None else "10001:10001"
+    hint = (
+        f"数据目录不可写：{parent}（当前进程 UID:GID={owner_hint}）。"
+        "Docker 部署请优先使用命名卷 cowrite_data:/data；"
+        "若改用宿主机 bind-mount（./data:/data），请先在宿主机执行 "
+        "`mkdir -p data && chown 10001:10001 data` 后重试。"
+    )
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=str(parent), prefix=".cowrite-write-check-", delete=True):
+            pass
+        if path.exists() and not os.access(path, os.W_OK):
+            raise PermissionError(hint)
+    except PermissionError as exc:
+        raise PermissionError(hint) from exc
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+            raise PermissionError(hint) from exc
+        raise
+
+
 def init(path: Path, clock: Clock | None = None) -> list[int]:
     clock = clock or Clock()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_data_dir_writable(path)
     conn = connect(path)
     try:
         conn.execute("PRAGMA journal_mode = WAL")
