@@ -773,3 +773,28 @@ html:not([data-outline-input='pointer']) .co-tag-picker-search.co-tag-picker-sea
  .co-rev-run-row .co-rev-ai-btn svg{flex:none;width:14px}
  .co-rev-history-day .co-card-head-row{flex-wrap:wrap}
 }
+
+.co-model-settings,.co-model-defaults,.co-model-choices,.co-model-fields,.co-model-legacy{display:grid;gap:12px;min-width:0}
+.co-model-settings h2,.co-usage-item p,.co-model-row p{margin:0}
+.co-model-legacy{margin-top:16px;padding-top:12px;border-top:1px solid var(--co-line)}
+.co-model-legacy summary{cursor:pointer;padding:8px 0}
+.co-model-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.co-model-table,.co-model-choices,.co-model-fields{border:1px solid var(--co-line);border-radius:12px}
+.co-model-table{padding:0 12px}
+.co-model-row{display:grid;grid-template-columns:minmax(120px,1fr) minmax(100px,1.4fr) minmax(110px,1.1fr);align-items:center;gap:8px 14px;padding:12px 0;border-bottom:1px solid var(--co-line)}
+.co-model-row>.co-input,.co-model-price-fields .co-input,.co-rev-filter-inputs .co-input{width:100%;min-width:0}
+.co-model-table .co-model-row:last-child{border-bottom:0}
+.co-model-toggle,.co-model-choice{display:flex;align-items:flex-start;gap:10px}
+.co-model-toggle small,.co-model-choice small{display:block;color:#57534e;overflow-wrap:anywhere}
+.co-model-choice{align-items:center;padding:8px 4px;border-bottom:1px solid var(--co-line);min-height:44px}
+.co-model-choices,.co-model-fields{padding:10px 12px}
+.co-model-choice small:last-child{margin-left:auto}
+.co-model-price-fields,.co-usage-totals{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.co-usage-totals strong{display:block;font-size:1.25em}
+.co-usage-totals>div,.co-usage-item{padding:8px;overflow-wrap:anywhere;border-bottom:1px solid var(--co-line)}
+.co-model-destination{margin:0;overflow-wrap:anywhere;font-size:12px}
+@media(max-width:767px){
+ .co-model-row{grid-template-columns:minmax(0,1fr)}
+ .co-model-price-fields{grid-template-columns:minmax(0,1fr)}
+ .co-model-settings :is(button,select),.co-model-fields input,.co-model-legacy summary{min-height:44px}
+}

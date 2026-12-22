@@ -583,8 +583,24 @@ def detail(db, doc_id: str, settings, *, undo_snapshot_id: str | None = None) ->
         "mark_semantics": semantics_map,
         "annotations": _annotations_with_history(db, doc_id),
         "processed_count": history.processed_count(db, doc_id),
+        "organization_suggestion": organization_suggestion(db, row),
         "snapshot_count": db.execute("SELECT COUNT(*) FROM doc_snapshots WHERE doc_id=?", (doc_id,)).fetchone()[0],
         "undo_snapshot_id": undo_snapshot_id,
+    }
+
+
+def organization_suggestion(db, row):
+    suggestion = db.execute(
+        "SELECT tags_json,folder_id FROM doc_organization_suggestions WHERE doc_id=? AND content_revision=?",
+        (row["id"], row["content_revision"]),
+    ).fetchone()
+    if suggestion is None:
+        return None
+    folder_id = suggestion["folder_id"]
+    return {
+        "tags": _parse_tags_json(suggestion["tags_json"]),
+        "folder_id": folder_id,
+        "folder_path": _folder_map(db).get(folder_id, {}).get("path") if folder_id else None,
     }
 
 
@@ -847,7 +863,7 @@ def normalize_doc_source_meta(
     return meta
 
 
-def create(db, body: Create, source, settings, clock, *, token_name: str = "", actor=None) -> dict:
+def create(db, body: Create, source, settings, clock, *, token_name: str = "", actor=None, llm_call_id=None) -> dict:
     title = body.title.strip()
     if not title:
         _, body_md = markdown_json.extract_frontmatter(body.content_md)
@@ -885,6 +901,7 @@ def create(db, body: Create, source, settings, clock, *, token_name: str = "", a
         if source == "ai_draft":
             event.model = normalized_meta.get("model")
             event.model_source = "server"
+            event.llm_call_id = llm_call_id
         event.items.append(history.Item("create", {"source_type": source, "title": title}))
         event.append(db, None, row, now)
         db.commit()
@@ -1875,9 +1892,11 @@ def store_proposals(
     model_source: str = "declared",
     history_model: str | None = None,
     expected_versions: dict[str, int] | None = None,
+    llm_call_id: int | None = None,
 ):
     snapshot_out: dict = {}
     event = history.Action("propose", actor, history_model, model_source if history_model else None)
+    event.llm_call_id = llm_call_id
     control = {"bumps_sync": True}
     if actor is not None and model_source == "declared":
         payload = [actor.kind, actor.id, history_model, [proposal.model_dump() for proposal in proposals]]

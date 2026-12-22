@@ -634,6 +634,12 @@ describe('#14: partial metadata updates never skip intermediate Bot proposals', 
         const url = String(input)
         const method = init?.method || 'GET'
         if (method === 'GET' && url.endsWith('/api/docs/doc_1')) return jsonResponse(serverDoc)
+        if (method === 'GET' && url.endsWith('/api/settings/models')) {
+          return jsonResponse({ connections: [], options: [{
+            id: 'legacy:fast', label: 'Synthetic model', model: 'fake', connection_name: 'Synthetic',
+            base_url: 'http://127.0.0.1:9000/v1', configured: true, confirmation: 'a'.repeat(64),
+          }], defaults: { draft: 'legacy:fast', revise: 'legacy:fast', organize: 'legacy:fast', suggest_organization: false } })
+        }
         if (method === 'PATCH' && url.endsWith('/status')) {
           const body = JSON.parse(String(init?.body || '{}'))
           serverDoc = { ...serverDoc, status: body.status || 'pending_review', sync_version: 7, annotations: [botAnn] }
@@ -690,6 +696,7 @@ describe('#14: partial metadata updates never skip intermediate Bot proposals', 
     await wrapper.find('[data-doc-tags-trigger]').trigger('click')
     await flushPromises()
     await wrapper.find('[data-auto-tag-btn]').trigger('click')
+    document.querySelector<HTMLButtonElement>('[data-confirm-auto-tag]')?.click()
     await flushPromises()
     expect(vm.controller.state.doc.tags).toEqual(['新标签'])
     wrapper.unmount()

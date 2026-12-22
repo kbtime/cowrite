@@ -219,12 +219,18 @@ class Revise(Version):
     global_instruction: str = Field(default="", max_length=8000)
     follow_up: str = Field(default="", max_length=8000)
     model: Literal["fast", "reasoning"] = "fast"
+    model_id: str | None = Field(default=None, max_length=40)
+    model_confirmation: str | None = Field(default=None, min_length=64, max_length=64)
 
 
 class Draft(Input):
     title: str = Field(default="", max_length=300)
     instruction: str = Field(min_length=1, max_length=12000)
     model: Literal["fast", "reasoning"] = "fast"
+    model_id: str | None = Field(default=None, max_length=40)
+    model_confirmation: str | None = Field(default=None, min_length=64, max_length=64)
+    suggest_organization: bool = False
+    organize_confirmation: str | None = Field(default=None, min_length=64, max_length=64)
     folder_id: str | None = Field(default=None, max_length=100)
     folder_path: str | None = Field(default=None, max_length=200)
     tags: list[str] = Field(default_factory=list)
@@ -256,6 +262,14 @@ class DocStatusPatch(Input):
 
 class AutoTagRequest(Input):
     mode: Literal["merge", "replace"] = "merge"
+    model_confirmation: str | None = Field(default=None, min_length=64, max_length=64)
+
+
+class OrganizationDecision(Input):
+    content_revision: int = Field(ge=1)
+    sync_version: int = Field(ge=1)
+    apply_tags: bool = False
+    apply_folder: bool = False
 
 
 class AutoTagOut(BaseModel):
@@ -401,6 +415,8 @@ class Doc(DocSummary):
     mark_semantics: dict[str, MarkSemanticBrief] = Field(default_factory=dict)
     snapshot_count: int
     processed_count: int = 0
+    organization_suggestion: dict[str, Any] | None = None
+    organization_error: str | None = None
     undo_snapshot_id: str | None = None
 
 

@@ -8,9 +8,10 @@ import CoRevisionEvents from './CoRevisionEvents.vue'
 import {buildPartialAccept,diffParagraphHunks,type DiffHunk,type DiffSegment} from './hunks'
 import type {Annotation,Doc,Model} from './types'
 import type {LocalDiff} from './diff'
+import {findModel,routeFields,type ModelCatalog,type ModelChoice} from './models'
 
 export type FullDocPlan={segments:DiffSegment[];hunks:DiffHunk[]}
-const props=defineProps<{doc:Doc;diffs:LocalDiff[];busy:boolean;streaming:boolean;conflict:boolean;readonly?:boolean;locateBlocked?:boolean;active:string;compact?:boolean;hasSelection?:boolean;unreadIds?:ReadonlySet<string>;skippedHunksMap?:Record<string,Record<string,boolean>>;unselectedHunksMap?:Record<string,Record<string,boolean>>;fullDocPlansCache?:Map<string,FullDocPlan>}>()
+const props=defineProps<{doc:Doc;modelCatalog?:ModelCatalog|null;diffs:LocalDiff[];busy:boolean;streaming:boolean;conflict:boolean;readonly?:boolean;locateBlocked?:boolean;active:string;compact?:boolean;hasSelection?:boolean;unreadIds?:ReadonlySet<string>;skippedHunksMap?:Record<string,Record<string,boolean>>;unselectedHunksMap?:Record<string,Record<string,boolean>>;fullDocPlansCache?:Map<string,FullDocPlan>}>()
 const emit=defineEmits<{
  locate:[annotation:Annotation];
  locateRange:[start:number,end:number];
@@ -18,7 +19,8 @@ const emit=defineEmits<{
  undo:[diff:LocalDiff];
  baseline:[];
  save:[annotation:Annotation,instruction:string];
- revise:[ids:string[],model:Model,followUp?:string,instruction?:string];
+ revise:[ids:string[],model:Model,followUp?:string,instruction?:string,selected?:ModelChoice];
+ polish:[instruction:string,model:Model,selected?:ModelChoice];
  remove:[annotation:Annotation];
  accept:[annotation:Annotation];
  partialAccept:[annotation:Annotation,partialText:string,remainingProposalText:string|null,label:string];
@@ -33,6 +35,10 @@ const emit=defineEmits<{
 }>()
 
 const tab=ref<'pending'|'processed'>('pending'),model=ref<Model>('fast')
+const modelId=ref('')
+const polishOpen=ref(false),polishInstruction=ref('')
+const availableModels=computed(()=>props.modelCatalog?.options.filter(option=>option.configured)||[])
+const selectedModel=computed(()=>findModel(props.modelCatalog??null,'revise',modelId.value))
 const filters=reactive({type:'',person:'',date:'',query:''})
 const showFilters=ref(false),section=ref<Annotation|null>(null)
 const scrollTop=ref(0)
@@ -303,7 +309,17 @@ function toggleCard(key:string,annotationId?:string){
  if(next&&annotationId&&isUnread(annotationId))emit('markRead',annotationId)
 }
 function toggleAll(){const next=!allExpanded.value;for(const k of visibleKeys.value)expanded[k]=next}
-function run(item:Annotation,followUp=''){emit('revise',[item.id],model.value,followUp,instructions[item.id])}
+function runRevision(ids:string[],followUp='',instruction?:string){
+ if(editLocked.value||!ids.length||availableModels.value.length&&!selectedModel.value?.configured)return
+ emit('revise',ids,model.value,followUp,instruction,routeFields(selectedModel.value))
+ modelId.value='';model.value='fast'
+}
+function run(item:Annotation,followUp=''){runRevision([item.id],followUp,instructions[item.id])}
+function startPolish(){
+ if(editLocked.value||!polishInstruction.value.trim()||availableModels.value.length&&!selectedModel.value?.configured)return
+ emit('polish',polishInstruction.value.trim(),model.value,routeFields(selectedModel.value))
+ polishOpen.value=false;polishInstruction.value='';modelId.value='';model.value='fast'
+}
 async function revealFocus(event:FocusEvent) {
  await nextTick()
  const target=event.target as HTMLElement,cards=root.value?.querySelector<HTMLElement>('.co-revision-cards')
@@ -345,9 +361,17 @@ defineExpose({scroll})
     <button type="button" role="tab" :aria-selected="tab==='processed'" class="co-button co-rev-tab" :class="{'co-current':tab==='processed'}" @click="tab='processed'">已处理 {{doc.processed_count??0}}</button>
    </div>
    <div class="co-rev-run-row">
-    <label class="co-model-label"><span class="co-sr-only">修订模型</span><select v-model="model" class="co-input co-rev-model" :disabled="locked"><option value="fast">快模型</option><option value="reasoning">强推理</option></select></label>
-    <button type="button" class="co-button co-primary co-rev-ai-btn" :disabled="editLocked||!open.length||tab!=='pending'" @click="emit('revise',open.map(item=>item.id),model)"><SourceIcon name="docs-ai"/>{{streaming?"正在修订…":'AI 执行修订（'+open.length+'）'}}</button>
+     <label class="co-model-label"><span class="co-sr-only">修订模型</span>
+      <select v-if="availableModels.length" v-model="modelId" class="co-input co-rev-model" :disabled="locked">
+       <option value="">{{findModel(modelCatalog??null,'revise')?.label||'用途默认模型'}} · 默认</option>
+       <option v-for="option in availableModels.filter(item=>item.id!==modelCatalog?.defaults.revise)" :key="option.id" :value="option.id">{{option.label}} · 仅本次</option>
+      </select>
+      <select v-else v-model="model" class="co-input co-rev-model" :disabled="locked"><option value="fast">快模型</option><option value="reasoning">强推理</option></select>
+     </label>
+     <button type="button" class="co-button co-primary co-rev-ai-btn" :disabled="editLocked||!open.length||tab!=='pending'||(availableModels.length>0&&!selectedModel?.configured)" @click="runRevision(open.map(item=>item.id))"><SourceIcon name="docs-ai"/>{{streaming?"正在修订…":'AI 执行修订（'+open.length+'）'}}</button>
    </div>
+   <p v-if="selectedModel?.configured" class="co-muted co-model-destination">修订资料将发送到 {{selectedModel.base_url}}。</p>
+   <button v-if="selectedModel?.configured" type="button" class="co-text-button co-rev-ctx-btn" :disabled="editLocked" @click="polishOpen=true">润色全文</button>
    <div v-if="readonly" class="co-rev-readonly-hint" data-finalized-revision-hint role="status">
     <span>当前已定稿，如需处理修订或修改正文请先继续修订</span>
     <button type="button" class="co-text-button co-rev-readonly-btn" data-pane-resume-btn :disabled="locked" @click="emit('resumeRevising')">继续修订</button>
@@ -509,6 +533,13 @@ defineExpose({scroll})
     <button type="button" class="co-button" @click="batchConfirm=null">取消</button>
     <button type="button" class="co-button co-primary" data-batch-confirm :disabled="editLocked||batchConfirm.syncVersion!==doc.sync_version" @click="submitBatch">确认</button>
    </template>
+  </CoModal>
+  <CoModal v-if="polishOpen" title="AI 润色全文" @close="polishOpen=false">
+   <form id="co-full-polish" class="co-form" @submit.prevent="startPolish">
+    <label>润色要求<textarea v-model="polishInstruction" class="co-input" maxlength="8000" rows="5" required></textarea></label>
+    <p v-if="selectedModel" class="co-muted">{{selectedModel.label}} · 全文将发送到 {{selectedModel.base_url}}。</p>
+   </form>
+   <template #footer><button class="co-button" type="button" @click="polishOpen=false">取消</button><button class="co-button co-primary" type="submit" form="co-full-polish" :disabled="editLocked||!polishInstruction.trim()">开始润色</button></template>
   </CoModal>
  </section>
 </template>

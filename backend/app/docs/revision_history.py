@@ -71,14 +71,15 @@ class Action:
     snapshot_id: str | None = None
     items: list[Item] = field(default_factory=list)
     request_fingerprint: str | None = None
+    llm_call_id: int | None = None
 
     def append(self, db, before, after, now) -> None:
         if self.actor is None or (not self.items and self.snapshot_id is None):
             return
         event_id = db.execute(
             "INSERT INTO doc_revision_events(doc_id,action,actor_kind,actor_id,actor_label,model,model_source,"
-            "created_at,content_before,content_after,sync_before,sync_after,snapshot_id,request_fingerprint)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "created_at,content_before,content_after,sync_before,sync_after,snapshot_id,request_fingerprint,llm_call_id)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 after["id"],
                 self.action,
@@ -94,6 +95,7 @@ class Action:
                 after["sync_version"],
                 self.snapshot_id,
                 self.request_fingerprint,
+                self.llm_call_id,
             ),
         ).lastrowid
         for item in self.items:

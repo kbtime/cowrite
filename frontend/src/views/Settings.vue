@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import CoModelSettings from '../workbench/CoModelSettings.vue'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { errorMessage, request } from '../api'
 import { refreshSession, sessionState } from '../auth'
@@ -430,6 +431,9 @@ onMounted(() => {
 
       <!-- Tab 1: AI 模型配置 -->
       <section v-if="activeTab === 'llm'" class="cw-card" data-panel="llm">
+        <CoModelSettings/>
+        <details class="co-model-legacy">
+          <summary>兼容连接设置</summary>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:14px">
           <div>
             <h2 style="margin:0;font-size:16px">OpenAI 兼容模型接口</h2>
@@ -492,6 +496,7 @@ onMounted(() => {
             </button>
           </div>
         </form>
+        </details>
       </section>
 
       <!-- Tab 2: 审阅标记指令配置 -->

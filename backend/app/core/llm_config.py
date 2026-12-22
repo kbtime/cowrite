@@ -114,16 +114,24 @@ def save_llm_config(
     timeout_s: int,
 ) -> EffectiveLLMConfig:
     existing = _load_stored(db)
-    enc_key = str(existing.get("api_key_encrypted") or "").strip() if existing else ""
+    normalized_url = base_url.strip().rstrip("/")
+    previous_url = (
+        str(existing.get("base_url") or "").strip().rstrip("/")
+        if existing
+        else (settings.llm_base_url.strip().rstrip("/"))
+    )
+    enc_key = (
+        str(existing.get("api_key_encrypted") or "").strip() if existing and previous_url == normalized_url else ""
+    )
     if clear_api_key:
         enc_key = ""
     elif api_key is not None and api_key.strip():
         enc_key = encrypt_secret(settings, api_key.strip())
-    elif not existing and settings.llm_api_key and settings.llm_api_key.get_secret_value().strip():
+    elif not existing and previous_url == normalized_url and settings.llm_api_key:
         enc_key = encrypt_secret(settings, settings.llm_api_key.get_secret_value().strip())
 
     payload = {
-        "base_url": base_url.strip().rstrip("/"),
+        "base_url": normalized_url,
         "api_key_encrypted": enc_key,
         "fast_model": fast_model.strip() or "gpt-4o-mini",
         "strong_model": strong_model.strip() or fast_model.strip() or "gpt-4o",

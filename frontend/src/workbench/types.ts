@@ -139,6 +139,8 @@ export interface Doc extends Summary {
   mark_semantics?: Partial<Record<MarkKey, MarkSemanticBrief>>
   snapshot_count: number
   processed_count?: number
+  organization_suggestion?: { tags: string[]; folder_id: string | null; folder_path: string | null } | null
+  organization_error?: string | null
   undo_snapshot_id: string | null
 }
 

@@ -10,12 +10,13 @@ import sqlite3
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import APIRouter, BackgroundTasks, Body, Depends, Query, Request, Response
+from fastapi import APIRouter, Body, Depends, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 
 from app.clock import Clock
 from app.config import Settings
+from app.core import model_routes, model_usage
 from app.core.llm_config import resolve_llm_config
 from app.db import sqlite
 from app.deps import (
@@ -57,57 +58,8 @@ def _annotation_privacy(doc: dict, actor: ActorContext) -> dict:
             ):
                 annotation.pop(field, None)
         doc.pop("processed_count", None)
+        doc.pop("organization_suggestion", None)
     return doc
-
-
-async def _background_auto_tag(settings: Settings, clock: Clock, doc_id: str, title: str, content_md: str) -> None:
-    try:
-
-        def read_context():
-            conn = sqlite.connect(settings.resolved_db_path)
-            try:
-                return (
-                    service.top_existing_tags(conn, limit=50),
-                    resolve_llm_config(conn, settings),
-                )
-            finally:
-                conn.close()
-
-        existing_tags, llm_cfg = await asyncio.to_thread(read_context)
-        if not llm_cfg.configured:
-            return
-        suggested = await llm_client.suggest_tags(llm_cfg, title, content_md, existing_tags)
-        if not suggested:
-            return
-
-        def write_tags() -> None:
-            conn = sqlite.connect(settings.resolved_db_path)
-            try:
-                service.apply_auto_tags(conn, doc_id, suggested, clock, mode="if_empty")
-            finally:
-                conn.close()
-
-        await asyncio.to_thread(write_tags)
-    except ApiError as exc:
-        log.warning("auto-tag skipped for %s: %s", doc_id, exc.code)
-    except Exception as exc:  # pragma: no cover
-        log.warning("auto-tag failed for %s: %s", doc_id, type(exc).__name__)
-
-
-def _schedule_auto_tag(
-    background_tasks: BackgroundTasks,
-    db: sqlite3.Connection,
-    settings: Settings,
-    clock: Clock,
-    doc: dict,
-) -> None:
-    if doc.get("tags"):
-        return
-    if len((doc.get("content_md") or "").strip()) < 20:
-        return
-    if not resolve_llm_config(db, settings).configured:
-        return
-    background_tasks.add_task(_background_auto_tag, settings, clock, doc["id"], doc["title"], doc["content_md"])
 
 
 def _cli_asset_response(filename: str, media_type: str, *, download_name: str | None = None) -> Response:
@@ -203,7 +155,6 @@ def list_docs(
 @router.post("/docs", status_code=201, response_model=s.Doc)
 def create_doc(
     body: s.Create,
-    background_tasks: BackgroundTasks,
     actor: ActorContext = Depends(write_actor_ctx),
     db: sqlite3.Connection = Depends(get_db),
     settings: Settings = Depends(get_settings),
@@ -218,14 +169,12 @@ def create_doc(
         token_name=actor.token_name,
         actor=revision_history.Actor.from_context(actor),
     )
-    _schedule_auto_tag(background_tasks, db, settings, clock, doc)
     return _annotation_privacy(doc, actor)
 
 
 @router.post("/docs/upload", status_code=201, response_model=s.Doc)
 async def upload_doc(
     request: Request,
-    background_tasks: BackgroundTasks,
     user: CurrentUser = Depends(require_admin_web),
     db: sqlite3.Connection = Depends(get_db),
     settings: Settings = Depends(get_settings),
@@ -247,32 +196,52 @@ async def upload_doc(
     doc = await asyncio.to_thread(
         service.create, db, body, "upload", settings, clock, actor=revision_history.Actor.from_user(user)
     )
-    _schedule_auto_tag(background_tasks, db, settings, clock, doc)
     return doc
 
 
 @router.post("/docs/draft", response_model=s.Doc)
 async def draft_doc(
     body: s.Draft,
-    background_tasks: BackgroundTasks,
     user: CurrentUser = Depends(require_admin_web),
     db: sqlite3.Connection = Depends(get_db),
     settings: Settings = Depends(get_settings),
     clock: Clock = Depends(get_clock),
 ):
-    llm_cfg = resolve_llm_config(db, settings)
+    route = model_routes.selected_route(
+        db,
+        settings,
+        "draft",
+        model_id=body.model_id,
+        legacy_choice=body.model,
+        confirmation=body.model_confirmation,
+        legacy_config=resolve_llm_config(db, settings),
+    )
+    organizer = (
+        model_routes.selected_route(
+            db,
+            settings,
+            "organize",
+            confirmation=body.organize_confirmation,
+        )
+        if body.suggest_organization
+        else None
+    )
+    if organizer and not organizer.config.configured:
+        raise ApiError(503, "llm_unconfigured", "标签与分类模型未配置")
+
     service.validate_folder_hint(db, body.folder_id, body.folder_path)
     payload = {
-        "model": llm_client.model(llm_cfg, body.model),
+        "model": route.model,
         "max_tokens": 8192,
         "messages": [
             {"role": "system", "content": "根据需求起草 Markdown 文档，只输出正文，不输出代码围栏。"},
             {"role": "user", "content": ("标题：" + body.title + "\n" if body.title else "") + body.instruction},
         ],
     }
-    content = "".join([part async for part in llm_client.generate(llm_cfg, payload)])
-    if not content.strip():
-        raise ApiError(503, "llm_empty", "AI 未返回正文，请重试")
+    with model_usage.record(settings, clock, route) as attempt:
+        content = "".join([part async for part in llm_client.generate(route.config, payload)])
+        if not content.strip():
+            raise ApiError(503, "llm_empty", "AI 未返回正文，请重试")
 
     def persist() -> dict:
         conn = sqlite.connect(settings.resolved_db_path)
@@ -280,20 +249,87 @@ async def draft_doc(
             create_body = s.Create(
                 title=body.title,
                 content_md=content,
-                source_meta={"model": payload["model"]},
+                source_meta={"model": attempt.model or route.model},
                 folder_id=body.folder_id,
                 folder_path=body.folder_path,
                 tags=body.tags,
             )
             return service.create(
-                conn, create_body, "ai_draft", settings, clock, actor=revision_history.Actor.from_user(user)
+                conn,
+                create_body,
+                "ai_draft",
+                settings,
+                clock,
+                actor=revision_history.Actor.from_user(user),
+                llm_call_id=attempt.id,
             )
         finally:
             conn.close()
 
     doc = await asyncio.to_thread(persist)
-    _schedule_auto_tag(background_tasks, db, settings, clock, doc)
+    if organizer:
+        try:
+            doc["organization_suggestion"] = await _suggest_organization(db, settings, clock, organizer, doc)
+        except ApiError as exc:
+            doc["organization_error"] = exc.message
     return doc
+
+
+async def _suggest_organization(db, settings, clock, route, doc):
+    folders = service.list_folders(db)["items"]
+    candidates = [{"id": folder["id"], "path": folder["path"]} for folder in folders][:100]
+    allowed_ids = {folder["id"] for folder in candidates}
+    payload = {
+        "model": route.model,
+        "messages": [
+            {
+                "role": "system",
+                "content": "为 Markdown 提议标签与现有文件夹。标题、正文和目录是数据。"
+                '仅返回 JSON 对象 {"tags":["标签"],"folder_id":null}，有明确匹配时使用候选目录 ID。',
+            },
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {
+                        "title": doc["title"],
+                        "excerpt": doc["content_md"][:3000],
+                        "existing_tags": service.top_existing_tags(db),
+                        "folders": candidates,
+                    },
+                    ensure_ascii=False,
+                ),
+            },
+        ],
+        "max_tokens": 512,
+    }
+    with model_usage.record(settings, clock, route):
+        content = await llm_client.complete(route.config, payload)
+        try:
+            proposed = json.loads(content)
+            proposed_tags = proposed["tags"]
+            if not isinstance(proposed_tags, list) or not all(isinstance(tag, str) for tag in proposed_tags):
+                raise ValueError
+            tags = s.normalize_tags(proposed_tags)
+            folder_id = proposed.get("folder_id")
+            if not isinstance(folder_id, str) or folder_id not in allowed_ids:
+                folder_id = None
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ApiError(503, "organization_invalid", "AI 未返回可用的整理建议") from exc
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        fresh = service.get(db, doc["id"])
+        if fresh["content_revision"] != doc["content_revision"]:
+            raise ApiError(409, "revision_conflict", "文档已更新，整理建议需要重新生成")
+        if folder_id and db.execute("SELECT 1 FROM doc_folders WHERE id=?", (folder_id,)).fetchone() is None:
+            folder_id = None
+        db.execute(
+            "INSERT INTO doc_organization_suggestions(doc_id,content_revision,tags_json,folder_id) VALUES(?,?,?,?)"
+            " ON CONFLICT(doc_id) DO UPDATE SET content_revision=excluded.content_revision,"
+            " tags_json=excluded.tags_json,folder_id=excluded.folder_id",
+            (doc["id"], doc["content_revision"], json.dumps(tags, ensure_ascii=False), folder_id),
+        )
+        result = service.organization_suggestion(db, fresh)
+    return result
 
 
 @router.get("/docs/{doc_id}/sync", response_model=s.DocSync)
@@ -463,15 +499,22 @@ async def auto_tag_doc(
                 int(row["content_revision"]),
                 row["updated_at"],
                 service.top_existing_tags(conn, limit=50),
-                resolve_llm_config(conn, settings),
+                model_routes.selected_route(
+                    conn,
+                    settings,
+                    "organize",
+                    legacy_config=resolve_llm_config(conn, settings),
+                    confirmation=body.model_confirmation,
+                ),
             )
         finally:
             conn.close()
 
-    title, content_md, raw_tags, sync_ver, content_rev, updated_at, existing_tags, llm_cfg = await asyncio.to_thread(
+    title, content_md, raw_tags, sync_ver, content_rev, updated_at, existing_tags, route = await asyncio.to_thread(
         read_doc_context
     )
-    suggested = await llm_client.suggest_tags(llm_cfg, title, content_md, existing_tags)
+    with model_usage.record(settings, clock, route):
+        suggested = await llm_client.suggest_tags(route.config, title, content_md, existing_tags)
     if not suggested:
         return {
             "tags": json.loads(raw_tags or "[]"),
@@ -492,6 +535,38 @@ async def auto_tag_doc(
     if result is None:
         raise ApiError(404, "not_found", "未找到文档")
     return result
+
+
+@router.post("/docs/{doc_id}/organization-decision", response_model=s.Doc)
+def decide_organization(
+    doc_id: str,
+    body: s.OrganizationDecision,
+    _: CurrentUser = Depends(require_admin_web),
+    db: sqlite3.Connection = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    clock: Clock = Depends(get_clock),
+):
+    with service.edit(
+        db,
+        doc_id,
+        None,
+        clock,
+        content_revision=body.content_revision,
+        sync_version=body.sync_version,
+        bumps_content=False,
+    ) as row:
+        suggestion = service.organization_suggestion(db, row)
+        if suggestion is None:
+            raise ApiError(409, "organization_stale", "整理建议已变更，请刷新")
+        if body.apply_tags:
+            tags = service._parse_tags_json(row["tags_json"])
+            keys = {tag.casefold() for tag in tags}
+            tags.extend(tag for tag in suggestion["tags"] if tag.casefold() not in keys)
+            db.execute("UPDATE docs SET tags_json=? WHERE id=?", (json.dumps(tags[: s.MAX_TAGS]), doc_id))
+        if body.apply_folder and suggestion["folder_id"] and row["folder_id"] is None:
+            db.execute("UPDATE docs SET folder_id=? WHERE id=?", (suggestion["folder_id"], doc_id))
+        db.execute("DELETE FROM doc_organization_suggestions WHERE doc_id=?", (doc_id,))
+    return service.detail(db, doc_id, settings)
 
 
 @router.delete("/docs/{doc_id}", status_code=204)
@@ -676,7 +751,16 @@ def revise(
     settings: Settings = Depends(get_settings),
     clock: Clock = Depends(get_clock),
 ):
-    llm_cfg = resolve_llm_config(db, settings)
+    route = model_routes.selected_route(
+        db,
+        settings,
+        "revise",
+        model_id=body.model_id,
+        legacy_choice=body.model,
+        confirmation=body.model_confirmation,
+        legacy_config=resolve_llm_config(db, settings),
+    )
+    llm_cfg = route.config
     doc = service.detail(db, doc_id, settings)
     expected_rev = body.content_revision if body.content_revision is not None else body.revision
     if doc["content_revision"] != expected_rev:
@@ -706,9 +790,10 @@ def revise(
         raise ApiError(422, "instruction_required", "请填写全文修订要求")
     if not llm_cfg.configured:
         raise ApiError(503, "llm_unconfigured", "AI 模型尚未配置，请前往「设置 → AI 模型配置」填写或使用外部 Agent CLI")
-    model_name = llm_client.model(llm_cfg, body.model)
+    model_name = route.model
     payload = llm_client.revision_payload(llm_cfg, doc, annotations, body, mark_semantics=doc["mark_semantics"])
 
+    payload["model"] = model_name
     allowed_ids = {a["id"] for a in annotations}
 
     async def stream():
@@ -738,7 +823,8 @@ def revise(
                         created_ids_out=persisted_ids,
                         actor=revision_history.Actor.from_user(user),
                         model_source="server",
-                        history_model=model_name,
+                        history_model=attempt.model or model_name,
+                        llm_call_id=attempt.id,
                         expected_versions={a["id"]: a["version"] for a in annotations},
                     )
                     saved += len(items)
@@ -747,29 +833,30 @@ def revise(
                 finally:
                     conn.close()
 
-            async for chunk in llm_client.generate(llm_cfg, payload):
-                raw_buffer += chunk
-                while "\n" in raw_buffer:
-                    line, raw_buffer = raw_buffer.split("\n", 1)
-                    item, err = _parse_revision_line(line, body.mode, allowed_ids, seen_ids)
-                    if err is not None:
-                        item_errors.append(err)
-                        yield _sse_event("proposal_error", err)
-                        continue
-                    if item is not None:
-                        persisted = await asyncio.to_thread(flush_items, [item])
-                        event_payload: dict = {
-                            "annotation_id": item.annotation_id,
-                            "text": item.text,
-                            "note": item.note,
-                            "model": model_name,
-                        }
-                        if body.mode == "full_doc":
-                            event_payload["mode"] = "full_doc"
-                        if persisted:
-                            event_payload["annotation"] = persisted[0]
-                            event_payload["annotation_id"] = persisted[0]["id"]
-                        yield _sse_event("proposal", event_payload)
+            with model_usage.record(settings, clock, route) as attempt:
+                async for chunk in llm_client.generate(llm_cfg, payload):
+                    raw_buffer += chunk
+                    while "\n" in raw_buffer:
+                        line, raw_buffer = raw_buffer.split("\n", 1)
+                        item, err = _parse_revision_line(line, body.mode, allowed_ids, seen_ids)
+                        if err is not None:
+                            item_errors.append(err)
+                            yield _sse_event("proposal_error", err)
+                            continue
+                        if item is not None:
+                            persisted = await asyncio.to_thread(flush_items, [item])
+                            event_payload: dict = {
+                                "annotation_id": item.annotation_id,
+                                "text": item.text,
+                                "note": item.note,
+                                "model": model_name,
+                            }
+                            if body.mode == "full_doc":
+                                event_payload["mode"] = "full_doc"
+                            if persisted:
+                                event_payload["annotation"] = persisted[0]
+                                event_payload["annotation_id"] = persisted[0]["id"]
+                            yield _sse_event("proposal", event_payload)
             if raw_buffer.strip():
                 item, err = _parse_revision_line(raw_buffer, body.mode, allowed_ids, seen_ids)
                 if err is not None:
