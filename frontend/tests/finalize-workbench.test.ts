@@ -646,3 +646,505 @@ describe('CoRevisionPane readonly, CoHistory filter & final download, and CoTagI
     wrapper.unmount()
   })
 })
+
+describe('Finalized readonly guards for post-accept undo and history restore', () => {
+  type WorkbenchVm = {
+    controller: ReturnType<typeof documentSession>
+    lastUndo: { snapshotId: string; annotationIds: string[]; label: string } | null
+    undoLastAccept: () => Promise<void>
+  }
+  type HistoryVm = {
+    openRestoreConfirm: () => void
+    restore: () => Promise<void>
+  }
+
+  function makeProposedDoc(overrides: Partial<Doc> = {}): Doc {
+    const ann = makeAnnotation({
+      id: 'ann_1',
+      status: 'proposed',
+      quote_text: '原句',
+      proposal_text: '改写句',
+      start: 0,
+      end: 2,
+      anchor_valid: true,
+    })
+    return makeDoc({
+      content_md: '原句和后续正文',
+      base_content_md: '原句和后续正文',
+      annotations: [ann],
+      pending_count: 1,
+      ...overrides,
+    })
+  }
+
+  function installDocServer(options: {
+    initialDoc: Doc
+    onStatus?: (body: Record<string, unknown>, doc: Doc) => Response | Promise<Response>
+    onSync?: (doc: Doc) => Response | Promise<Response>
+    onRestore?: (url: string, body: Record<string, unknown>, doc: Doc) => Response | Promise<Response>
+  }) {
+    let serverDoc = structuredClone(options.initialDoc)
+    const restoreCalls: Array<{ url: string; body: Record<string, unknown> }> = []
+    const statusCalls: Array<Record<string, unknown>> = []
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const method = init?.method || 'GET'
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {}
+
+      if (url.includes('/sync')) {
+        if (options.onSync) return options.onSync(serverDoc)
+        return jsonResponse({
+          changed: false,
+          content_changed: false,
+          meta_changed: false,
+          revision: serverDoc.revision,
+          content_revision: serverDoc.content_revision,
+          sync_version: serverDoc.sync_version,
+          updated_at: serverDoc.updated_at,
+        })
+      }
+      if (method === 'GET' && url.endsWith(`/api/docs/${serverDoc.id}`)) {
+        return jsonResponse(serverDoc)
+      }
+      if (method === 'PATCH' && url.endsWith(`/api/docs/${serverDoc.id}`)) {
+        serverDoc = {
+          ...serverDoc,
+          title: typeof body.title === 'string' ? body.title : serverDoc.title,
+          content_md: typeof body.content_md === 'string' ? body.content_md : serverDoc.content_md,
+          revision: serverDoc.revision + 1,
+          content_revision: serverDoc.content_revision + 1,
+          sync_version: serverDoc.sync_version + 1,
+        }
+        return jsonResponse(serverDoc)
+      }
+      if (method === 'PATCH' && url.includes('/annotations/')) {
+        const annId = decodeURIComponent(url.split('/annotations/')[1] || '')
+        serverDoc = {
+          ...serverDoc,
+          content_md: '改写句和后续正文',
+          revision: serverDoc.revision + 1,
+          content_revision: serverDoc.content_revision + 1,
+          sync_version: serverDoc.sync_version + 1,
+          pending_count: 0,
+          undo_snapshot_id: 'snap_undo_1',
+          annotations: serverDoc.annotations.map((item) =>
+            item.id === annId ? { ...item, status: 'accepted', version: item.version + 1 } : item,
+          ),
+        }
+        return jsonResponse(serverDoc)
+      }
+      if (method === 'POST' && url.includes('/snapshots/') && url.endsWith('/restore')) {
+        restoreCalls.push({ url, body })
+        if (options.onRestore) return options.onRestore(url, body, serverDoc)
+        serverDoc = {
+          ...serverDoc,
+          content_md: '原句和后续正文',
+          revision: serverDoc.revision + 1,
+          content_revision: serverDoc.content_revision + 1,
+          sync_version: serverDoc.sync_version + 1,
+          pending_count: 1,
+          undo_snapshot_id: null,
+          annotations: serverDoc.annotations.map((item) => ({
+            ...item,
+            status: 'proposed',
+            version: item.version + 1,
+          })),
+        }
+        return jsonResponse(serverDoc)
+      }
+      if (method === 'PATCH' && url.endsWith(`/api/docs/${serverDoc.id}/status`)) {
+        statusCalls.push(body)
+        if (options.onStatus) {
+          const resp = await options.onStatus(body, serverDoc)
+          if (resp.ok) {
+            const parsed = (await resp.clone().json()) as Partial<Doc>
+            serverDoc = { ...serverDoc, ...parsed }
+          }
+          return resp
+        }
+        const nextStatus = body.status as Doc['status']
+        serverDoc = {
+          ...serverDoc,
+          status: nextStatus,
+          sync_version: serverDoc.sync_version + 1,
+          latest_final_version: nextStatus === 'finalized' ? 2 : serverDoc.latest_final_version,
+          snapshot_count: nextStatus === 'finalized' ? serverDoc.snapshot_count + 1 : serverDoc.snapshot_count,
+        }
+        return jsonResponse(serverDoc)
+      }
+      return jsonResponse({})
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    return {
+      restoreCalls,
+      statusCalls,
+      getServerDoc: () => serverDoc,
+      setServerDoc: (next: Doc) => {
+        serverDoc = next
+      },
+    }
+  }
+
+  async function acceptFirstProposal(wrapper: ReturnType<typeof mount>) {
+    const card = wrapper.find('[data-annotation-card="ann_1"]')
+    if (!card.find('button.co-primary').exists()) {
+      await card.find('.co-card-toggle').trigger('click')
+      await flushPromises()
+    }
+    await card.find('button.co-primary').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-undo-banner]').exists()).toBe(true)
+  }
+
+  it('clears post-accept undo on direct finalize, blocks programmatic restore, and does not resurrect after reopen', async () => {
+    const server = installDocServer({ initialDoc: makeProposedDoc() })
+    const { wrapper } = await mountWorkbench()
+    const vm = wrapper.vm as unknown as WorkbenchVm
+
+    await acceptFirstProposal(wrapper)
+    await wrapper.find('[data-finalize-btn]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-finalized-badge]').exists()).toBe(true)
+    expect(wrapper.find('[data-undo-banner]').exists()).toBe(false)
+    expect(vm.lastUndo).toBeNull()
+
+    // Even if stale undo metadata were somehow present while finalized, handler must never call /restore
+    vm.lastUndo = { snapshotId: 'snap_undo_1', annotationIds: ['ann_1'], label: '已采纳局部提案' }
+    await flushPromises()
+    expect(wrapper.find('[data-undo-banner]').exists()).toBe(false)
+    await vm.undoLastAccept()
+    await flushPromises()
+    expect(server.restoreCalls).toHaveLength(0)
+
+    // Reopen to revising must not resurrect stale undo banner
+    vm.lastUndo = null
+    await wrapper.find('[data-reopen-btn]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-finalize-btn]').exists()).toBe(true)
+    expect(wrapper.find('[data-undo-banner]').exists()).toBe(false)
+    expect(vm.lastUndo).toBeNull()
+    expect(server.restoreCalls).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('keeps undo when pending finalize is cancelled, clears it when confirmed, and never resurrects on reopen', async () => {
+    const server = installDocServer({
+      initialDoc: makeProposedDoc(),
+      onStatus: (body, doc) => {
+        if (body.status === 'finalized' && !body.confirm_pending) {
+          return jsonResponse(
+            {
+              error: 'pending_review_items',
+              message: '仍有未处理项',
+              pending_count: 1,
+              open_count: 1,
+              proposed_count: 0,
+              revision: doc.revision,
+              content_revision: doc.content_revision,
+              sync_version: doc.sync_version,
+              latest_final_version: null,
+            },
+            409,
+          )
+        }
+        const nextStatus = body.status as Doc['status']
+        return jsonResponse({
+          ...doc,
+          status: nextStatus,
+          sync_version: doc.sync_version + 1,
+          latest_final_version: nextStatus === 'finalized' ? 2 : doc.latest_final_version,
+        })
+      },
+    })
+    const { wrapper } = await mountWorkbench()
+    const vm = wrapper.vm as unknown as WorkbenchVm
+
+    // Accept -> finalize hits 409 pending_review_items -> cancel -> undo stays valid and works
+    await acceptFirstProposal(wrapper)
+    await wrapper.find('[data-finalize-btn]').trigger('click')
+    await flushPromises()
+    expect(document.body.querySelector('[data-finalize-pending-modal]')).not.toBeNull()
+    const cancelBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('返回处理'),
+    )
+    cancelBtn?.click()
+    await flushPromises()
+
+    expect(wrapper.find('[data-undo-banner]').exists()).toBe(true)
+    await wrapper.find('[data-undo-step]').trigger('click')
+    await flushPromises()
+    expect(server.restoreCalls).toHaveLength(1)
+    expect(wrapper.find('[data-undo-banner]').exists()).toBe(false)
+
+    // Accept again -> finalize hits 409 -> confirm -> undo cleared, 0 extra restore calls, no resurrection on reopen
+    await acceptFirstProposal(wrapper)
+    await wrapper.find('[data-finalize-btn]').trigger('click')
+    await flushPromises()
+    ;(document.body.querySelector('[data-confirm-finalize-pending]') as HTMLButtonElement).click()
+    await flushPromises()
+
+    expect(wrapper.find('[data-finalized-badge]').exists()).toBe(true)
+    expect(wrapper.find('[data-undo-banner]').exists()).toBe(false)
+    expect(vm.lastUndo).toBeNull()
+    await vm.undoLastAccept()
+    await flushPromises()
+    expect(server.restoreCalls).toHaveLength(1)
+
+    await wrapper.find('[data-reopen-btn]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-undo-banner]').exists()).toBe(false)
+    expect(vm.lastUndo).toBeNull()
+    expect(server.restoreCalls).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('retains valid undo when finalize request fails with server error', async () => {
+    const server = installDocServer({
+      initialDoc: makeProposedDoc(),
+      onStatus: () => jsonResponse({ error: 'internal', message: '定稿失败' }, 500),
+    })
+    const { wrapper } = await mountWorkbench()
+
+    await acceptFirstProposal(wrapper)
+    await wrapper.find('[data-finalize-btn]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-finalized-badge]').exists()).toBe(false)
+    expect(wrapper.find('[data-undo-banner]').exists()).toBe(true)
+    expect(wrapper.find('[data-undo-step]').attributes('disabled')).toBeUndefined()
+
+    await wrapper.find('[data-undo-step]').trigger('click')
+    await flushPromises()
+    expect(server.restoreCalls).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('disables undo button and blocks undoLastAccept during in-flight finalize request', async () => {
+    let resolveFinalize!: (resp: Response) => void
+    const server = installDocServer({
+      initialDoc: makeProposedDoc(),
+      onStatus: () =>
+        new Promise<Response>((resolve) => {
+          resolveFinalize = resolve
+        }),
+    })
+    const { wrapper } = await mountWorkbench()
+    const vm = wrapper.vm as unknown as WorkbenchVm
+
+    await acceptFirstProposal(wrapper)
+    await wrapper.find('[data-finalize-btn]').trigger('click')
+    await flushPromises()
+
+    // Finalize is still in flight
+    expect(wrapper.find('[data-undo-step]').attributes('disabled')).toBeDefined()
+    await wrapper.find('[data-undo-step]').trigger('click')
+    await vm.undoLastAccept()
+    await flushPromises()
+    expect(server.restoreCalls).toHaveLength(0)
+
+    const cur = server.getServerDoc()
+    resolveFinalize(
+      jsonResponse({
+        ...cur,
+        status: 'finalized',
+        sync_version: cur.sync_version + 1,
+        latest_final_version: 2,
+      }),
+    )
+    await flushPromises()
+
+    expect(wrapper.find('[data-finalized-badge]').exists()).toBe(true)
+    expect(wrapper.find('[data-undo-banner]').exists()).toBe(false)
+    expect(vm.lastUndo).toBeNull()
+    expect(server.restoreCalls).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('clears pre-finalize undo on remote metadata finalize while preserving unsaved local edits', async () => {
+    let remoteFinalized = false
+    const server = installDocServer({
+      initialDoc: makeProposedDoc(),
+      onSync: (doc) => {
+        if (!remoteFinalized) {
+          return jsonResponse({
+            changed: false,
+            content_changed: false,
+            meta_changed: false,
+            revision: doc.revision,
+            content_revision: doc.content_revision,
+            sync_version: doc.sync_version,
+            updated_at: doc.updated_at,
+          })
+        }
+        return jsonResponse({
+          changed: true,
+          content_changed: false,
+          meta_changed: true,
+          revision: doc.revision,
+          content_revision: doc.content_revision,
+          sync_version: doc.sync_version + 1,
+          updated_at: '2026-12-22T09:30:00+00:00',
+          title: doc.title,
+          status: 'finalized',
+          folder_id: null,
+          folder_path: null,
+          tags: [],
+          pending_count: 0,
+          snapshot_count: doc.snapshot_count + 1,
+          latest_final_version: 3,
+          annotations: doc.annotations,
+        })
+      },
+    })
+    const { wrapper } = await mountWorkbench()
+    const vm = wrapper.vm as unknown as WorkbenchVm
+
+    await acceptFirstProposal(wrapper)
+    vm.controller.edit({ md: '本地未保存草稿' })
+    remoteFinalized = true
+
+    await wrapper.find('[data-more-menu-trigger]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-manual-refresh]').trigger('click')
+    await flushPromises()
+
+    expect(vm.lastUndo).toBeNull()
+    expect(wrapper.find('[data-undo-banner]').exists()).toBe(false)
+    expect(vm.controller.state.md).toBe('本地未保存草稿')
+    expect(wrapper.find('[data-remote-finalized-banner]').exists()).toBe(true)
+
+    await vm.undoLastAccept()
+    await flushPromises()
+    expect(server.restoreCalls).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('blocks CoHistory restore (including open confirm modal) while finalized or finalizing, keeps preview/filter/download, and re-enables restore after resume revising', async () => {
+    window.__COWRITE_CONFIG__ = { basePath: '/cowrite' }
+    const snaps: Snapshot[] = [
+      makeSnapshot({ id: 's_fin2', version_no: 2, trigger: 'finalized', summary: '确认定稿', content_md: '# 定稿正文' }),
+      makeSnapshot({ id: 's_man1', version_no: 1, trigger: 'manual', summary: '手动保存', content_md: '# 草稿正文' }),
+    ]
+    const restoreCalls: string[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input)
+        const method = init?.method || 'GET'
+        if (method === 'GET' && url.endsWith('/snapshots')) return jsonResponse({ items: snaps })
+        if (method === 'POST' && url.includes('/snapshots/') && url.endsWith('/restore')) {
+          restoreCalls.push(url)
+          return jsonResponse(makeDoc({ id: 'doc_h', status: 'revising', latest_final_version: 2, revision: 2, content_revision: 2, sync_version: 3 }))
+        }
+        return jsonResponse({})
+      }),
+    )
+
+    const session = documentSession(makeDoc({ id: 'doc_h', status: 'revising', latest_final_version: null, sync_version: 1 }))
+    const wrapper = mount(CoHistory, { props: { controller: session } })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as HistoryVm
+
+    // Open confirm modal while revising
+    ;(document.body.querySelector('[data-history-restore-btn]') as HTMLButtonElement).click()
+    await flushPromises()
+    expect(document.body.textContent).toContain('恢复历史版本？')
+
+    // Remote metadata sync transitions current doc to finalized while confirm modal is open
+    session.applyMetaSync({
+      changed: true,
+      content_changed: false,
+      meta_changed: true,
+      revision: 1,
+      content_revision: 1,
+      sync_version: 2,
+      updated_at: '2026-12-22T09:45:00+00:00',
+      title: session.state.doc.title,
+      status: 'finalized',
+      folder_id: null,
+      folder_path: null,
+      tags: [],
+      pending_count: 0,
+      snapshot_count: 2,
+      latest_final_version: 2,
+      annotations: [],
+    })
+    await flushPromises()
+
+    // Confirm modal must close automatically, footer shows finalized hint, restore button disabled
+    expect(document.body.textContent).not.toContain('恢复历史版本？')
+    const hint = document.body.querySelector('[data-history-finalized-hint]')
+    expect(hint).not.toBeNull()
+    expect(hint?.textContent).toContain('继续修订')
+    expect((document.body.querySelector('[data-history-restore-btn]') as HTMLButtonElement).disabled).toBe(true)
+
+    // Programmatic event paths must never fire /restore while finalized
+    vm.openRestoreConfirm()
+    await vm.restore()
+    await flushPromises()
+    expect(restoreCalls).toHaveLength(0)
+
+    // Full preview, diff compare, filter, and download link remain active
+    ;(document.body.querySelector('[data-history-view="diff"]') as HTMLButtonElement).click()
+    await flushPromises()
+    expect(document.body.querySelector('.co-history-legend')).not.toBeNull()
+    ;(document.body.querySelector('[data-history-view="full"]') as HTMLButtonElement).click()
+    ;(document.body.querySelector('[data-history-filter="finalized"]') as HTMLButtonElement).click()
+    await flushPromises()
+    const dl = document.body.querySelector('[data-history-download-final]') as HTMLAnchorElement | null
+    expect(dl?.getAttribute('href')).toBe('/cowrite/api/docs/doc_h/finals/s_fin2/download?strip_marks=1')
+
+    // Resume revising -> restoring a historical finalized snapshot is allowed with normal footer & confirm modal
+    session.applyMetaSync({
+      changed: true,
+      content_changed: false,
+      meta_changed: true,
+      revision: 1,
+      content_revision: 1,
+      sync_version: 3,
+      updated_at: '2026-12-22T09:50:00+00:00',
+      title: session.state.doc.title,
+      status: 'revising',
+      folder_id: null,
+      folder_path: null,
+      tags: [],
+      pending_count: 0,
+      snapshot_count: 2,
+      latest_final_version: 2,
+      annotations: [],
+    })
+    await flushPromises()
+
+    expect(document.body.querySelector('[data-history-finalized-hint]')).toBeNull()
+    expect(document.body.querySelector('.co-hist-foot-note')?.textContent).toContain('恢复前自动备份当前版本')
+    const restoreBtn = document.body.querySelector('[data-history-restore-btn]') as HTMLButtonElement
+    expect(restoreBtn.disabled).toBe(false)
+
+    // finalizeBusy prop also blocks restore on a revising doc
+    await wrapper.setProps({ finalizeBusy: true })
+    await flushPromises()
+    expect(restoreBtn.disabled).toBe(true)
+    vm.openRestoreConfirm()
+    await vm.restore()
+    await flushPromises()
+    expect(restoreCalls).toHaveLength(0)
+
+    await wrapper.setProps({ finalizeBusy: false })
+    await flushPromises()
+    expect(restoreBtn.disabled).toBe(false)
+    restoreBtn.click()
+    await flushPromises()
+    expect(document.body.textContent).toContain('恢复历史版本？')
+    const confirmBtn = document.body.querySelector('[data-history-restore-confirm]') as HTMLButtonElement
+    confirmBtn.click()
+    await flushPromises()
+    expect(restoreCalls).toHaveLength(1)
+    expect(restoreCalls[0]).toContain('/snapshots/s_fin2/restore')
+    expect(wrapper.emitted('restored')).toHaveLength(1)
+
+    wrapper.unmount()
+    session.dispose()
+  })
+})

@@ -73,6 +73,13 @@ const isMobileViewport=()=>typeof window!=='undefined'&&window.innerWidth<800
 const hasLocalUnsaved=computed(()=>!!state.value&&(state.value.dirty||state.value.pendingInput||state.value.conflict||state.value.remoteContentChanged||!!state.value.error))
 const isFinalized=computed(()=>state.value?.doc.status==='finalized')
 const isFinalizedReadOnly=computed(()=>isFinalized.value&&!hasLocalUnsaved.value)
+watch(
+ ()=>state.value?.doc.status,
+ next=>{
+  if(next==='finalized')lastUndo.value=null
+ },
+ {flush:'sync'},
+)
 const latestFinalVersion=computed(()=>{
  const v=state.value?.doc.latest_final_version
  return typeof v==='number'&&Number.isInteger(v)&&v>=1?v:null
@@ -335,6 +342,7 @@ async function requestFinalize() {
    confirm_pending:false,
   })
   session.mergeDocMeta(updated,addUnreadProposals)
+  if(updated.status==='finalized')lastUndo.value=null
   const ver=typeof updated.latest_final_version==='number'&&updated.latest_final_version>=1?` v${updated.latest_final_version}`:''
   showNotice(`已定稿${ver}`)
  }catch(e){
@@ -420,6 +428,7 @@ async function confirmFinalizePending() {
   })
   pendingFinalize.value=null
   session.mergeDocMeta(updated,addUnreadProposals)
+  if(updated.status==='finalized')lastUndo.value=null
   const ver=typeof updated.latest_final_version==='number'&&updated.latest_final_version>=1?` v${updated.latest_final_version}`:''
   showNotice(`已定稿${ver}（未处理批注与建议已原样保留）`)
  }catch(e){
@@ -710,6 +719,7 @@ const poller=createLivePoller({
   if(!sync.content_changed&&sync.meta_changed){
    if(sync.content_revision<session.state.doc.content_revision)return
    const {newProposedIds,orgChanged,statusChanged}=session.applyMetaSync(sync,addUnreadProposals)
+   if(sync.status==='finalized')lastUndo.value=null
    if(foldersLoaded.value&&sync.folder_id&&!metaFolders.value.some(f=>f.id===sync.folder_id))foldersLoaded.value=false
    if(statusChanged&&sync.status==='finalized'&&locallyDirty){
     showNotice('远端已定稿，本地未保存修改已保留','warning')
@@ -725,6 +735,7 @@ const poller=createLivePoller({
    if(sync.content_revision<=session.state.doc.content_revision){
     if(sync.sync_version>session.state.doc.sync_version){
      const {newProposedIds,orgChanged,statusChanged}=session.applyMetaSync(sync,addUnreadProposals)
+     if(sync.status==='finalized')lastUndo.value=null
      if(statusChanged&&sync.status==='finalized'&&locallyDirty){
       showNotice('远端已定稿，本地未保存修改已保留','warning')
      }else if(manual){
@@ -1024,7 +1035,7 @@ async function decide(annotation:Annotation,action:'accept'|'reject') {
  await safely(async()=>{
   const updated=await session.mutation(doc=>request<Doc>(docPath(id)+'/annotations/'+encodeURIComponent(annotation.id),{method:'PATCH',body:{revision:doc.revision,content_revision:doc.content_revision,action,expected_version:seenVersion}}),{localErrors:true})
   markProposalRead(annotation.id)
-  if(action==='accept'&&updated.undo_snapshot_id){
+  if(action==='accept'&&updated.undo_snapshot_id&&updated.status!=='finalized'){
    lastUndo.value={
     snapshotId:updated.undo_snapshot_id,
     annotationIds:[annotation.id],
@@ -1049,7 +1060,7 @@ async function partialAccept(annotation:Annotation,partialText:string,remainingP
    },
   }),{localErrors:true})
   markProposalRead(annotation.id)
-  if(updated.undo_snapshot_id){
+  if(updated.undo_snapshot_id&&updated.status!=='finalized'){
    lastUndo.value={snapshotId:updated.undo_snapshot_id,annotationIds:[annotation.id],label}
   }
  })
@@ -1065,7 +1076,7 @@ async function batch(action:'accept'|'reject') {
   const expectedVersions=Object.fromEntries(reviewed.map(item=>[item.id,item.version]))
   const updated=await session.mutation(doc=>request<Doc>(docPath(id)+'/annotations/batch',{method:'POST',body:{revision:doc.revision,content_revision:doc.content_revision,action,annotation_ids:eligibleIds,expected_versions:expectedVersions}}),{localErrors:true})
   removeUnreadIds(eligibleIds)
-  if(action==='accept'&&updated.undo_snapshot_id&&eligibleIds.length){
+  if(action==='accept'&&updated.undo_snapshot_id&&eligibleIds.length&&updated.status!=='finalized'){
    lastUndo.value={
     snapshotId:updated.undo_snapshot_id,
     annotationIds:eligibleIds,
@@ -1076,12 +1087,17 @@ async function batch(action:'accept'|'reject') {
 }
 async function undoLastAccept() {
  const session=controller.value,undoItem=lastUndo.value
- if(!session||!undoItem)return
+ if(!session||!undoItem||locked.value||finalizeBusy.value||isFinalized.value)return
  await safely(async()=>{
-  await session.mutation(doc=>request<Doc>(docPath(id)+'/snapshots/'+encodeURIComponent(undoItem.snapshotId)+'/restore',{
-   method:'POST',
-   body:{revision:doc.revision,content_revision:doc.content_revision,reopen_annotation_ids:undoItem.annotationIds},
-  }),{localErrors:true})
+  await session.mutation(doc=>{
+   if(finalizeBusy.value||doc.status==='finalized'){
+    throw new Error('文档已定稿或正在定稿，请先点击「继续修订」')
+   }
+   return request<Doc>(docPath(id)+'/snapshots/'+encodeURIComponent(undoItem.snapshotId)+'/restore',{
+    method:'POST',
+    body:{revision:doc.revision,content_revision:doc.content_revision,reopen_annotation_ids:undoItem.annotationIds},
+   })
+  },{localErrors:true})
   lastUndo.value=null
   showNotice('已撤销此步采纳，提案已还原回待验收状态')
  })
@@ -1354,10 +1370,10 @@ function showHistory(){closePopover(false);flush();history.value=true}
     </button>
    </div>
    <p v-if="notice" class="co-notice" :class="{'co-notice-warn':noticeTone==='warning'}" :role="noticeTone==='warning'?'alert':'status'">{{notice}}</p>
-   <div v-if="lastUndo" class="co-undo-banner" data-undo-banner role="status">
+   <div v-if="lastUndo&&!isFinalized" class="co-undo-banner" data-undo-banner role="status">
     <span class="co-undo-text"><SourceIcon name="docs-done"/><span>{{lastUndo.label}}</span></span>
     <div class="co-undo-actions">
-     <button type="button" class="co-button co-undo-btn" data-undo-step :disabled="locked" @click="undoLastAccept"><SourceIcon name="docs-undo"/>撤销此步</button>
+     <button type="button" class="co-button co-undo-btn" data-undo-step :disabled="locked||finalizeBusy||isFinalized" @click="undoLastAccept"><SourceIcon name="docs-undo"/>撤销此步</button>
      <button type="button" class="co-icon co-undo-dismiss" data-undo-dismiss aria-label="关闭撤销提示" @click="lastUndo=null"><SourceIcon name="docs-close"/></button>
     </div>
    </div>
@@ -1412,7 +1428,7 @@ function showHistory(){closePopover(false);flush();history.value=true}
    <CoModal v-if="mobileRevisions" title="修订记录" drawer revision @close="mobileRevisions=false">
     <CoRevisionPane ref="mobilePane" compact :doc="state.doc" :diffs="diffs" :busy="state.busy" :streaming="state.streaming" :conflict="state.conflict" :readonly="isFinalizedReadOnly" :active="active" :has-selection="hasSelection" :unread-ids="unreadProposalSet" :skipped-hunks-map="sharedSkippedHunks" :unselected-hunks-map="sharedUnselectedHunks" :full-doc-plans-cache="sharedFullDocPlans" @locate="locate" @locate-range="locateRange" @locate-diff="locateDiff" @undo="undo" @baseline="confirmBaseline=true" @save="annotationPatch" @revise="revise" @remove="deleteAnnotation=$event" @accept="decide($event,'accept')" @partial-accept="partialAccept" @reject="decide($event,'reject')" @batch="batch" @reanchor="reanchor" @copy="copy" @handwrite="handwrite" @annotate="annotate()" @mark-read="markProposalRead" @resume-revising="resumeRevising"/>
    </CoModal>
-   <CoHistory v-if="history" :controller="controller" @close="history=false" @restored="lastUndo=null"/>
+   <CoHistory v-if="history" :controller="controller" :finalize-busy="finalizeBusy" @close="history=false" @restored="lastUndo=null"/>
    <CoModal v-if="pendingFinalize" title="仍有未处理修订项" @close="closePendingFinalize">
     <div data-finalize-pending-modal>
      <p style="margin-top:0">当前文档还有 <strong>{{pendingFinalize.pendingCount}}</strong> 条未处理项<template v-if="pendingFinalize.openCount||pendingFinalize.proposedCount">（待处理批注 {{pendingFinalize.openCount}} 条、待验收建议 {{pendingFinalize.proposedCount}} 条）</template>。</p>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import {computed,onMounted,ref} from 'vue'
+import {computed,onMounted,ref,watch} from 'vue'
 import {errorMessage,request} from '../api'
 import {SourceIcon} from '../source'
 import CoDiff from './CoDiff.vue'
@@ -9,7 +9,7 @@ import {docPath,downloadFinalSnapshotUrl} from './api'
 import {dateLabel,type Doc,type Snapshot} from './types'
 import type {DocumentSession} from './session'
 
-const props=defineProps<{controller:DocumentSession}>()
+const props=defineProps<{controller:DocumentSession;finalizeBusy?:boolean}>()
 const emit=defineEmits<{close:[];restored:[]}>()
 const items=ref<Snapshot[]>([]),selected=ref<Snapshot|null>(null),loading=ref(true),error=ref(''),confirm=ref(false)
 const filterMode=ref<'all'|'finalized'>('all')
@@ -28,7 +28,16 @@ const currentMd=computed(()=>props.controller.state.md)
 const currentTitle=computed(()=>props.controller.state.title)
 const titleChanged=computed(()=>!!selected.value&&selected.value.title!==currentTitle.value)
 const contentSame=computed(()=>!!selected.value&&selected.value.content_md===currentMd.value&&!titleChanged.value)
-const restoreDisabled=computed(()=>!selected.value||props.controller.state.busy||props.controller.state.conflict||props.controller.state.streaming)
+const isCurrentFinalized=computed(()=>props.controller.state.doc.status==='finalized')
+const restoreBlocked=computed(()=>isCurrentFinalized.value||!!props.finalizeBusy)
+const restoreDisabled=computed(()=>!selected.value||restoreBlocked.value||props.controller.state.busy||props.controller.state.conflict||props.controller.state.streaming)
+watch(restoreBlocked,blocked=>{
+ if(blocked)confirm.value=false
+},{flush:'sync'})
+function openRestoreConfirm() {
+ if(restoreDisabled.value)return
+ confirm.value=true
+}
 
 function itemLabel(item:Snapshot):string {
  if(item.trigger==='finalized'){
@@ -78,11 +87,19 @@ async function snapshot() {
  }catch(e){error.value=errorMessage(e)}
 }
 async function restore() {
- if(!selected.value)return
+ if(!selected.value||restoreDisabled.value){
+  confirm.value=false
+  return
+ }
  try{
   error.value=''
   const id=selected.value.id
-  await props.controller.mutation(doc=>request<Doc>(docPath(doc.id)+'/snapshots/'+encodeURIComponent(id)+'/restore',{method:'POST',body:{revision:doc.revision,content_revision:doc.content_revision}}),{localErrors:true})
+  await props.controller.mutation(doc=>{
+   if(doc.status==='finalized'||props.finalizeBusy){
+    throw new Error('当前已定稿，请先点击「继续修订」后再恢复历史版本')
+   }
+   return request<Doc>(docPath(doc.id)+'/snapshots/'+encodeURIComponent(id)+'/restore',{method:'POST',body:{revision:doc.revision,content_revision:doc.content_revision}})
+  },{localErrors:true})
   confirm.value=false;emit('restored');await load()
  }catch(e){error.value=errorMessage(e)}
 }
@@ -152,9 +169,9 @@ onMounted(load)
    </div>
   </div>
   <template #footer>
-   <span class="co-hist-foot-note">恢复前自动备份当前版本</span>
-   <button type="button" class="co-button co-hist-restore-btn" data-history-restore-btn :disabled="restoreDisabled" @click="confirm=true">恢复到此版本</button>
+   <span class="co-hist-foot-note" :data-history-finalized-hint="isCurrentFinalized?'':undefined">{{isCurrentFinalized?'当前已定稿，请先点击「继续修订」后再恢复':'恢复前自动备份当前版本'}}</span>
+   <button type="button" class="co-button co-hist-restore-btn" data-history-restore-btn :disabled="restoreDisabled" @click="openRestoreConfirm">恢复到此版本</button>
   </template>
  </CoModal>
- <CoModal v-if="confirm" title="恢复历史版本？" @close="confirm=false"><p>将恢复 v{{selected?.version_no}} 的正文和标题，当前版本会先备份。批注锚点将由服务器重新校验。</p><p v-if="error" class="co-alert" role="alert">{{error}}</p><template #footer><button type="button" class="co-button" @click="confirm=false">取消</button><button type="button" class="co-button co-primary" :disabled="controller.state.busy" @click="restore">确认恢复</button></template></CoModal>
+ <CoModal v-if="confirm" title="恢复历史版本？" @close="confirm=false"><p>将恢复 v{{selected?.version_no}} 的正文和标题，当前版本会先备份。批注锚点将由服务器重新校验。</p><p v-if="error" class="co-alert" role="alert">{{error}}</p><template #footer><button type="button" class="co-button" @click="confirm=false">取消</button><button type="button" class="co-button co-primary" data-history-restore-confirm :disabled="restoreDisabled" @click="restore">确认恢复</button></template></CoModal>
 </template>
