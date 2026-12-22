@@ -58,6 +58,8 @@ python3 cli/cowrite.py check
 
 ## 全部 7 条常用命令
 
+`<url-or-id>` 可传文档 ID（`doc_123456`）、当前链接（`https://example.com/coauthor/doc/doc_123456`）或旧链接（`https://example.com/coauthor/doc_123456`）。链接只提供文档 ID，服务地址仍由 `--base-url` 或 `COWRITE_BASE_URL` 指定。
+
 ```bash
 cowrite check
 cowrite list --q '关键词' --status pending_review --tag '方案'
