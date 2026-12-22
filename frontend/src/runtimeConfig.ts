@@ -32,7 +32,7 @@ export function getRuntimeConfig(): RuntimeConfig {
     authMode,
     oidcEnabled: authMode === 'password' && Boolean(raw.oidcEnabled),
     oidcAutoLogin: authMode === 'password' && Boolean(raw.oidcAutoLogin),
-    version: raw.version || '1.2.1',
+    version: raw.version || '1.3.0',
   }
 }
 

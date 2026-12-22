@@ -9,7 +9,8 @@ A lightweight, open-source human-AI Markdown review and revision workbench — a
 ## Key Features
 
 - **8 Semantic Review Marks**: Red, yellow highlight, green highlight, bold, italic, underline, wavy underline, and strikethrough carry exact review intent to LLMs or external agents, and are cleanly stripped on copy, download, or `cowrite pull` by default.
-- **Dual-Track Version Sync**: Decoupled `content_revision` and `sync_version` ensure incoming agent proposals and async auto-tagging never interrupt active human typing, with a top-bar sync status dot and manual refresh.
+- **Final versions** — Confirm a draft to keep a read-only version in document history. Resume editing at any time without overwriting that version. Finalizing does not download a file.
+- **Sync and export** — Content and collaboration state sync independently. Open More to copy a link or clean Markdown, download the current draft, or refresh sync. Use `cowrite pull` for the current draft or add `--final` for the latest finalized version.
 - **Hunk-by-Hunk Diff & One-Step Undo**: Fold unchanged context paragraphs, check/accept/skip individual hunks, undo any accepted step via snapshot restore, and compare full version history.
 - **Zero External Middleware & Secure Dual Auth**: Built on FastAPI + SQLite WAL + Vue 3 + TipTap with no Postgres, Redis, or object store required. Ships with `local` (loopback-only fail-closed mode) and `password` (`scrypt`, Fernet-encrypted LLM keys, SHA-256 `cw_` tokens, non-root UID `10001`, optional OIDC SSO disabled by default).
 
@@ -81,7 +82,7 @@ cowrite propose <url-or-id> --quote 'original' --context-before 'before' --text 
 cowrite propose <url-or-id> --ann <ann_id> --file patch.md --note 'reason'
 cowrite propose <url-or-id> --full --file revised.md --note 'full revision'
 cowrite meta <url-or-id> [--folder 'Existing' | --unfiled] [--tag 'a,b' | --clear-tags]
-cowrite pull <url-or-id> [-o out.md] [--force] [--keep-marks] [--stdout]
+cowrite pull <url-or-id> [--final] [-o out.md] [--force] [--keep-marks] [--stdout]
 ```
 
 ## Interface Screenshots
