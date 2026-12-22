@@ -42,3 +42,12 @@
 - **合成样例截图**（均为合成数据；窄屏为桌面浏览器视口仿真，未做真机实测）：
   - 桌面端空态（`1440` 宽）：[`./assets/batch-accept-empty.png`](./assets/batch-accept-empty.png)
   - 窄屏抽屉空态（`320` 宽，浏览器模拟）：[`./assets/batch-accept-compact.png`](./assets/batch-accept-compact.png)
+
+## 6. 定稿版本留存与按需取回验收（后端与 CLI）
+
+- **双路径原子性与不变量**：覆盖 `PATCH /api/docs/{id}/status` 与 `PATCH /api/docs/{id}`（纯定稿及正文/标题/标记同步定稿），验证 `trigger='finalized'` 快照复用 `version_no`、`base_content_md` 与 `manual_diffs` 保留、`content_revision` 与 `sync_version` 语义正确，以及快照写入失败时的全事务回滚。
+- **防护与幂等重试**：覆盖 `open` 批注与 `proposed` 提案（含全文提案）未确认返 `409 pending_review_items`、`confirm_pending=true` 缺版本返 `422 version_required`、正文变更返 `409 revision_conflict`、同步变化返 `409 sync_conflict`、确认后批注原样保留、重复定稿不新增快照且不虚增 `sync_version`、过期重试被拒、无版本旧式请求在无待处理项时兼容。
+- **继续修订、二次定稿与下载防冒充**：覆盖修改标题/正文/富文本/批注/提案回到 `revising` 而改标签/目录保持 `finalized`、草稿不覆盖旧定稿、二次定稿保留旧版、恢复历史先备份且回到 `revising`；覆盖未定稿、普通历史（`initial`/`manual`/`before_*`）、跨文档定稿 ID 返回 `404 final_not_found`；覆盖密码模式与本机模式下管理员 Cookie、`docs:read`/`docs:write` Token 与未登录的权限矩阵、`strip_marks=1|0`、危险文件名清洗与 `BASE_PATH=/cowrite` 子路径。
+- **旧版留存迁移**：构造仅含 `0001_init.sql` 的合成旧库，验证幂等前向 SQL 迁移 `0002_finalize_snapshots.sql` 留存 `summary='旧版定稿留存'`、不改动旧正文、记录真实留存时间而非过去签认时间，且重复执行不重复插入。
+- **CLI 与资产校验**：覆盖 `cowrite pull --final`（含 `-o`、`--force`、`--keep-marks`、`--stdout`、`--json`、子路径），验证服务端 `404 final_not_found` 时直接报错退出且绝不静默回退 `/download` 或写入文件；覆盖 `cowrite read` 展示与透出 `latest_final_version`；校验 `cli/` 与 `backend/app/cli_assets/` 三对文件 SHA-256 逐字节一致。
+- **范围说明**：本阶段仅完成后端、迁移、CLI 与文档，前端界面交互及 `1440/1024/390/320` 视口验收留待后续 UI 任务。

@@ -351,7 +351,157 @@ def get(db: sqlite3.Connection, doc_id: str):
     return row
 
 
-def summary(db, row, settings, folder_paths: dict[str, str] | None = None) -> dict:
+def _pending_counts(db: sqlite3.Connection, doc_id: str) -> tuple[int, int, int]:
+    row = db.execute(
+        "SELECT"
+        " COUNT(*) AS pending_count,"
+        " COALESCE(SUM(CASE WHEN status='open' THEN 1 ELSE 0 END), 0) AS open_count,"
+        " COALESCE(SUM(CASE WHEN status='proposed' THEN 1 ELSE 0 END), 0) AS proposed_count"
+        " FROM doc_annotations WHERE doc_id=? AND status IN ('open','proposed')"
+        " AND (kind<>'full_doc' OR status='proposed')",
+        (doc_id,),
+    ).fetchone()
+    return int(row["pending_count"]), int(row["open_count"]), int(row["proposed_count"])
+
+
+def _parse_doc_json(raw: str | None) -> dict | None:
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _latest_final_snapshot(db: sqlite3.Connection, doc_id: str) -> sqlite3.Row | None:
+    return db.execute(
+        "SELECT * FROM doc_snapshots WHERE doc_id=? AND trigger='finalized' ORDER BY version_no DESC LIMIT 1",
+        (doc_id,),
+    ).fetchone()
+
+
+def get_latest_final_snapshot(db: sqlite3.Connection, doc_id: str) -> sqlite3.Row:
+    row = _latest_final_snapshot(db, doc_id)
+    if row is None:
+        raise ApiError(404, "final_not_found", "该文档尚无已定稿版本")
+    return row
+
+
+def get_final_snapshot(db: sqlite3.Connection, doc_id: str, snap_id: str) -> sqlite3.Row:
+    row = db.execute(
+        "SELECT * FROM doc_snapshots WHERE doc_id=? AND id=? AND trigger='finalized'",
+        (doc_id, snap_id),
+    ).fetchone()
+    if row is None:
+        raise ApiError(404, "final_not_found", "指定的定稿版本不存在")
+    return row
+
+
+def _latest_final_version(db: sqlite3.Connection, doc_id: str) -> int | None:
+    row = db.execute(
+        "SELECT MAX(version_no) FROM doc_snapshots WHERE doc_id=? AND trigger='finalized'",
+        (doc_id,),
+    ).fetchone()
+    return int(row[0]) if row and row[0] is not None else None
+
+
+def _latest_final_versions_map(db: sqlite3.Connection, doc_ids: list[str]) -> dict[str, int]:
+    if not doc_ids:
+        return {}
+    placeholders = ",".join("?" for _ in doc_ids)
+    rows = db.execute(
+        f"SELECT doc_id, MAX(version_no) AS latest_ver FROM doc_snapshots"
+        f" WHERE trigger='finalized' AND doc_id IN ({placeholders}) GROUP BY doc_id",
+        doc_ids,
+    ).fetchall()
+    return {str(r["doc_id"]): int(r["latest_ver"]) for r in rows if r["latest_ver"] is not None}
+
+
+def _snapshot_matches_doc(snap: sqlite3.Row | None, title: str, content_md: str, doc_json_raw: str | None) -> bool:
+    if snap is None:
+        return False
+    return (
+        snap["title"] == title
+        and snap["content_md"] == content_md
+        and _parse_doc_json(snap["doc_json"]) == _parse_doc_json(doc_json_raw)
+    )
+
+
+def _version_conflict_extra(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
+    pending_count, open_count, proposed_count = _pending_counts(db, row["id"])
+    return {
+        "revision": int(row["revision"]),
+        "content_revision": int(row["content_revision"]),
+        "sync_version": int(row["sync_version"]),
+        "status": row["status"],
+        "pending_count": pending_count,
+        "open_count": open_count,
+        "proposed_count": proposed_count,
+        "latest_final_version": _latest_final_version(db, row["id"]),
+    }
+
+
+def _check_sync_version(db: sqlite3.Connection, row: sqlite3.Row, expected_sync_ver: int | None) -> None:
+    if expected_sync_ver is not None and expected_sync_ver != int(row["sync_version"]):
+        raise ApiError(
+            409,
+            "sync_conflict",
+            "文档状态或待处理项已变化，请刷新核对后再操作",
+            extra=_version_conflict_extra(db, row),
+        )
+
+
+def _check_finalize_guard(
+    db: sqlite3.Connection,
+    row: sqlite3.Row,
+    *,
+    expected_content_rev: int | None,
+    expected_sync_ver: int | None,
+    confirm_pending: bool,
+) -> int:
+    if confirm_pending and (expected_content_rev is None or expected_sync_ver is None):
+        raise ApiError(
+            422,
+            "version_required",
+            "确认保留待处理项定稿时须同时提供 content_revision 与 sync_version",
+            extra=_version_conflict_extra(db, row),
+        )
+    pending_count, _, _ = _pending_counts(db, row["id"])
+    if pending_count > 0 and not confirm_pending:
+        raise ApiError(
+            409,
+            "pending_review_items",
+            f"当前仍有 {pending_count} 条未处理批注或待验收建议，请返回处理或明确确认按当前正文定稿",
+            extra=_version_conflict_extra(db, row),
+        )
+    return pending_count
+
+
+def _archive_final_snapshot_if_needed(
+    db: sqlite3.Connection,
+    fresh_row: sqlite3.Row,
+    clock,
+    *,
+    pending_count: int,
+) -> tuple[str | None, bool]:
+    latest = _latest_final_snapshot(db, fresh_row["id"])
+    if _snapshot_matches_doc(latest, fresh_row["title"], fresh_row["content_md"], fresh_row["doc_json"]):
+        return str(latest["id"]) if latest is not None else None, False
+    meta: dict = {"summary": "确认定稿"}
+    if pending_count > 0:
+        meta["confirmed_pending_count"] = pending_count
+    snap_id = snapshot(db, fresh_row, "finalized", clock, meta=meta)
+    return snap_id, True
+
+
+def summary(
+    db,
+    row,
+    settings,
+    folder_paths: dict[str, str] | None = None,
+    latest_final_versions: dict[str, int] | None = None,
+) -> dict:
     item = dict(row)
     item["source_meta"] = json.loads(item.pop("source_meta_json"))
     item["tags"] = _parse_tags_json(item.pop("tags_json", "[]"))
@@ -366,11 +516,11 @@ def summary(db, row, settings, folder_paths: dict[str, str] | None = None) -> di
     item.pop("base_content_md", None)
     item.pop("doc_json", None)
     item["review_url"] = settings.review_url(row["id"])
-    item["pending_count"] = db.execute(
-        "SELECT COUNT(*) FROM doc_annotations WHERE doc_id=? AND status IN ('open','proposed')"
-        " AND (kind<>'full_doc' OR status='proposed')",
-        (row["id"],),
-    ).fetchone()[0]
+    item["pending_count"] = _pending_counts(db, row["id"])[0]
+    if latest_final_versions is not None:
+        item["latest_final_version"] = latest_final_versions.get(row["id"])
+    else:
+        item["latest_final_version"] = _latest_final_version(db, row["id"])
     return item
 
 
@@ -464,6 +614,7 @@ def doc_sync(db: sqlite3.Connection, doc_id: str, since_content_rev: int = 0, si
                 "tags": _parse_tags_json(row["tags_json"]),
                 "pending_count": pending_count,
                 "snapshot_count": snapshot_count,
+                "latest_final_version": _latest_final_version(db, doc_id),
                 "annotations": annotations,
             }
         )
@@ -498,6 +649,7 @@ def edit(
     clock,
     *,
     content_revision: int | None = None,
+    sync_version: int | None = None,
     bumps_content: bool = True,
     control: dict[str, bool] | None = None,
     snapshot_settings=None,
@@ -519,16 +671,18 @@ def edit(
                     "sync_version": row["sync_version"],
                 },
             )
+        _check_sync_version(db, row, sync_version)
         yield row
         now = clock.now_iso()
         should_bump = control.get("bumps_content", bumps_content) if control is not None else bumps_content
+        should_bump_sync = control.get("bumps_sync", True) if control is not None else True
         if should_bump:
             db.execute(
                 "UPDATE docs SET revision=revision+1,content_revision=content_revision+1,"
                 "sync_version=sync_version+1,updated_at=? WHERE id=?",
                 (now, doc_id),
             )
-        else:
+        elif should_bump_sync:
             db.execute(
                 "UPDATE docs SET sync_version=sync_version+1,updated_at=? WHERE id=?",
                 (now, doc_id),
@@ -785,8 +939,11 @@ def listing(db, settings, page, page_size, status, q, folder_id: str = "", tag: 
     ).fetchall()
     folder_items, unfiled_count, total_count = _folder_out_list(db)
     folder_paths = {item["id"]: item["path"] for item in folder_items}
+    final_versions = _latest_final_versions_map(db, [r["id"] for r in items])
     return {
-        "items": [summary(db, r, settings, folder_paths=folder_paths) for r in items],
+        "items": [
+            summary(db, r, settings, folder_paths=folder_paths, latest_final_versions=final_versions) for r in items
+        ],
         "total": total,
         "page": page,
         "page_size": page_size,
@@ -825,7 +982,7 @@ def remap_annotations(db, doc_id, old, new, *, exclude_ids: set[str] | None = No
 
 
 def save(db, doc_id, body: Patch, settings, clock) -> dict:
-    control = {"bumps_content": False}
+    control = {"bumps_content": False, "bumps_sync": True}
     snapshot_out: dict = {}
     with edit(
         db,
@@ -833,6 +990,7 @@ def save(db, doc_id, body: Patch, settings, clock) -> dict:
         body.revision,
         clock,
         content_revision=body.content_revision,
+        sync_version=body.sync_version,
         bumps_content=False,
         control=control,
         snapshot_settings=settings,
@@ -844,13 +1002,35 @@ def save(db, doc_id, body: Patch, settings, clock) -> dict:
                 body.canonical_base_md
             ) != markdown_json.canonical_equivalence_key(row["base_content_md"]):
                 raise ApiError(422, "baseline_not_equivalent", "格式归一化不能改变基准正文；请使用确认新基准操作")
-            db.execute("UPDATE docs SET base_content_md=? WHERE id=?", (body.canonical_base_md, doc_id))
         new_title = body.title if body.title is not None else row["title"]
         title_changed = new_title != row["title"]
         content = body.content_md if body.content_md is not None else row["content_md"]
         changed = content != row["content_md"]
         existing_tree = json.loads(row["doc_json"]) if row["doc_json"] else None
         doc_json_changed = "doc_json" in body.model_fields_set and body.doc_json != existing_tree
+        status = body.status or ("revising" if (title_changed or changed or doc_json_changed) else row["status"])
+        status_changed = status != row["status"]
+        pending_count = 0
+        if body.status == "finalized":
+            pending_count = _check_finalize_guard(
+                db,
+                row,
+                expected_content_rev=body.content_revision,
+                expected_sync_ver=body.sync_version,
+                confirm_pending=body.confirm_pending,
+            )
+        folder_id = row["folder_id"]
+        if "folder_id" in body.model_fields_set or "folder_path" in body.model_fields_set:
+            folder_id = resolve_folder_input_in_tx(db, body.folder_id, body.folder_path, clock)
+        tags_json = (
+            json.dumps(body.tags, ensure_ascii=False)
+            if "tags" in body.model_fields_set and body.tags is not None
+            else row["tags_json"]
+        )
+        folder_changed = folder_id != row["folder_id"]
+        tags_changed = tags_json != row["tags_json"]
+        if base_changed:
+            db.execute("UPDATE docs SET base_content_md=? WHERE id=?", (body.canonical_base_md, doc_id))
         control["bumps_content"] = (
             title_changed or changed or doc_json_changed or base_changed or bool(body.commit_baseline)
         )
@@ -869,15 +1049,6 @@ def save(db, doc_id, body: Patch, settings, clock) -> dict:
                 "UPDATE doc_annotations SET anchor_valid=0 WHERE doc_id=? AND kind='full_doc' AND status='proposed'",
                 (doc_id,),
             )
-        status = body.status or ("revising" if (changed or doc_json_changed) else row["status"])
-        folder_id = row["folder_id"]
-        if "folder_id" in body.model_fields_set or "folder_path" in body.model_fields_set:
-            folder_id = resolve_folder_input_in_tx(db, body.folder_id, body.folder_path, clock)
-        tags_json = (
-            json.dumps(body.tags, ensure_ascii=False)
-            if "tags" in body.model_fields_set and body.tags is not None
-            else row["tags_json"]
-        )
         db.execute(
             "UPDATE docs SET title=?,content_md=?,doc_json=?,status=?,folder_id=?,tags_json=? WHERE id=?",
             (new_title, content, tree, status, folder_id, tags_json, doc_id),
@@ -885,6 +1056,12 @@ def save(db, doc_id, body: Patch, settings, clock) -> dict:
         if body.commit_baseline:
             snapshot(db, get(db, doc_id), "manual", clock)
             db.execute("UPDATE docs SET base_content_md=? WHERE id=?", (content, doc_id))
+        wrote_final = False
+        if body.status == "finalized":
+            _, wrote_final = _archive_final_snapshot_if_needed(db, get(db, doc_id), clock, pending_count=pending_count)
+        control["bumps_sync"] = bool(
+            control["bumps_content"] or status_changed or folder_changed or tags_changed or wrote_final
+        )
     return snapshot_out["doc"]
 
 
@@ -973,18 +1150,37 @@ def apply_auto_tags(
 
 
 def update_status(db: sqlite3.Connection, doc_id: str, body: DocStatusPatch, settings, clock) -> dict:
-    db.execute("BEGIN IMMEDIATE")
-    try:
-        get(db, doc_id)
-        db.execute(
-            "UPDATE docs SET status=?,sync_version=sync_version+1,updated_at=? WHERE id=?",
-            (body.status, clock.now_iso(), doc_id),
-        )
-        db.commit()
-    except BaseException:
-        db.rollback()
-        raise
-    return detail(db, doc_id, settings)
+    control = {"bumps_content": False, "bumps_sync": False}
+    snapshot_out: dict = {}
+    with edit(
+        db,
+        doc_id,
+        body.revision,
+        clock,
+        content_revision=body.content_revision,
+        sync_version=body.sync_version,
+        bumps_content=False,
+        control=control,
+        snapshot_settings=settings,
+        snapshot_out=snapshot_out,
+    ) as row:
+        pending_count = 0
+        if body.status == "finalized":
+            pending_count = _check_finalize_guard(
+                db,
+                row,
+                expected_content_rev=body.content_revision,
+                expected_sync_ver=body.sync_version,
+                confirm_pending=body.confirm_pending,
+            )
+        status_changed = body.status != row["status"]
+        if status_changed:
+            db.execute("UPDATE docs SET status=? WHERE id=?", (body.status, doc_id))
+        wrote_final = False
+        if body.status == "finalized":
+            _, wrote_final = _archive_final_snapshot_if_needed(db, get(db, doc_id), clock, pending_count=pending_count)
+        control["bumps_sync"] = bool(status_changed or wrote_final)
+    return snapshot_out["doc"]
 
 
 def update_meta(db: sqlite3.Connection, doc_id: str, body: DocMetaPatch, settings, clock) -> dict:

@@ -376,6 +376,110 @@ class TestCowriteCLI(unittest.TestCase):
         self.assertEqual(parsed["mark_semantics"]["red"]["instruction"], "全面改写")
         self.assertEqual(parsed["semantic_marks"][0]["instruction"], "全面改写")
 
+    def test_cmd_pull_final_explicit_and_no_fallback(self) -> None:
+        captured: list[dict[str, object]] = []
+
+        def fake_dl(base_url, token, path, **kwargs):
+            captured.append({"url": f"{base_url}{path}", "query": kwargs.get("query")})
+            return "# 定稿内容\n".encode("utf-8"), 'attachment; filename="final.md"'
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd_before = os.getcwd()
+            os.chdir(tmp)
+            try:
+                buf = io.StringIO()
+                with (
+                    mock.patch.dict(
+                        os.environ,
+                        {"HOME": tmp, "COWRITE_BASE_URL": "http://127.0.0.1:8092/cowrite"},
+                        clear=True,
+                    ),
+                    mock.patch.object(cowrite, "_api_download", side_effect=fake_dl),
+                    mock.patch("sys.stdout", buf),
+                ):
+                    rc = cowrite.main(["--json", "pull", "doc_fin", "--final", "-o", str(Path(tmp) / "out.md")])
+                self.assertEqual(rc, 0)
+                self.assertEqual(
+                    captured[-1]["url"],
+                    "http://127.0.0.1:8092/cowrite/api/docs/doc_fin/finals/latest/download",
+                )
+                self.assertEqual(captured[-1]["query"], {"strip_marks": 1})
+                out_json = json.loads(buf.getvalue())
+                self.assertTrue(out_json["final"])
+                self.assertEqual((Path(tmp) / "out.md").read_text(encoding="utf-8"), "# 定稿内容\n")
+
+                # --final --keep-marks --stdout
+                out_buf = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, {"HOME": tmp}, clear=True),
+                    mock.patch.object(cowrite, "_api_download", side_effect=fake_dl),
+                    mock.patch("sys.stdout", out_buf),
+                ):
+                    rc2 = cowrite.main(["pull", "doc_fin", "--final", "--keep-marks", "--stdout"])
+                self.assertEqual(rc2, 0)
+                self.assertEqual(captured[-1]["query"], {"strip_marks": 0})
+                self.assertIn("# 定稿内容", out_buf.getvalue())
+
+                # 404 final_not_found MUST fail without falling back to /download or writing files
+                calls_404: list[str] = []
+
+                def fake_404(base_url, token, path, **kwargs):
+                    calls_404.append(path)
+                    raise cowrite.CowriteError("该文档尚无已定稿版本", exit_code=1, status=404, code="final_not_found")
+
+                err_target = Path(tmp) / "must_not_exist.md"
+                err_buf = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, {"HOME": tmp}, clear=True),
+                    mock.patch.object(cowrite, "_api_download", side_effect=fake_404),
+                    mock.patch("sys.stdout", err_buf),
+                ):
+                    rc3 = cowrite.main(["--json", "pull", "doc_draft", "--final", "-o", str(err_target)])
+                self.assertEqual(rc3, 1)
+                self.assertEqual(calls_404, ["/api/docs/doc_draft/finals/latest/download"])
+                self.assertFalse(err_target.exists())
+                err_json = json.loads(err_buf.getvalue())
+                self.assertFalse(err_json["ok"])
+                self.assertEqual(err_json["error"], "final_not_found")
+                self.assertEqual(err_json["status"], 404)
+            finally:
+                os.chdir(cwd_before)
+
+    def test_cmd_read_shows_latest_final_version(self) -> None:
+        doc_payload = {
+            "id": "doc_f",
+            "title": "含定稿文档",
+            "status": "revising",
+            "content_revision": 4,
+            "sync_version": 7,
+            "latest_final_version": 3,
+            "folder_path": None,
+            "tags": [],
+            "content_md": "草稿正文",
+            "semantic_marks": [],
+            "annotations": [],
+        }
+
+        text_buf = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"COWRITE_TOKEN": "cw_tok", "COWRITE_BASE_URL": "http://127.0.0.1:8092"}),
+            mock.patch.object(cowrite, "_api_request", return_value=doc_payload),
+            mock.patch("sys.stdout", text_buf),
+        ):
+            rc = cowrite.main(["read", "doc_f", "--no-body"])
+        self.assertEqual(rc, 0)
+        self.assertIn("latest_final=v3", text_buf.getvalue())
+
+        json_buf = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"COWRITE_TOKEN": "cw_tok", "COWRITE_BASE_URL": "http://127.0.0.1:8092"}),
+            mock.patch.object(cowrite, "_api_request", return_value=doc_payload),
+            mock.patch("sys.stdout", json_buf),
+        ):
+            rc2 = cowrite.main(["--json", "read", "doc_f"])
+        self.assertEqual(rc2, 0)
+        self.assertEqual(json.loads(json_buf.getvalue())["latest_final_version"], 3)
+
     def test_cli_assets_sha256_parity(self) -> None:
         assets_dir = CLI_DIR.parent / "backend" / "app" / "cli_assets"
         for name in ("cowrite.py", "SKILL.md", "README.md"):

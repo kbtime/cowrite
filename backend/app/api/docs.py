@@ -295,6 +295,39 @@ def get_doc(
     return service.detail(db, doc_id, settings)
 
 
+def _markdown_download_response(
+    *,
+    content_md: str,
+    doc_json_raw: str | None,
+    title: str | None,
+    fallback_id: str,
+    strip_marks: int,
+    final_version: int | None = None,
+) -> Response:
+    tree = json.loads(doc_json_raw) if doc_json_raw else None
+    keep_marks = strip_marks == 0
+    md_text = document.export_markdown(content_md, tree, keep=keep_marks)
+    raw_title = (title or fallback_id).strip()
+    safe_title = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "-", raw_title).strip(" .-") or fallback_id
+    if not safe_title.lower().endswith(".md"):
+        safe_title = f"{safe_title[:120]}.md"
+    ascii_fallback = re.sub(r"[^A-Za-z0-9._-]+", "_", safe_title).strip("_") or f"{fallback_id}.md"
+    if not ascii_fallback.lower().endswith(".md"):
+        ascii_fallback += ".md"
+    headers = {
+        "Content-Disposition": f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{quote(safe_title)}",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+    }
+    if final_version is not None:
+        headers["X-Cowrite-Final-Version"] = str(final_version)
+    return Response(
+        content=md_text.encode("utf-8"),
+        media_type="text/markdown; charset=utf-8",
+        headers=headers,
+    )
+
+
 @router.get("/docs/{doc_id}/download")
 def download_doc(
     doc_id: str,
@@ -303,24 +336,51 @@ def download_doc(
     db: sqlite3.Connection = Depends(get_db),
 ) -> Response:
     row = service.get(db, doc_id)
-    tree = json.loads(row["doc_json"]) if row["doc_json"] else None
-    keep_marks = strip_marks == 0
-    md_text = document.export_markdown(row["content_md"], tree, keep=keep_marks)
-    raw_title = (row["title"] or doc_id).strip()
-    safe_title = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "-", raw_title).strip(" .-") or doc_id
-    if not safe_title.lower().endswith(".md"):
-        safe_title = f"{safe_title[:120]}.md"
-    ascii_fallback = re.sub(r"[^A-Za-z0-9._-]+", "_", safe_title).strip("_") or f"{doc_id}.md"
-    if not ascii_fallback.lower().endswith(".md"):
-        ascii_fallback += ".md"
-    return Response(
-        content=md_text.encode("utf-8"),
-        media_type="text/markdown; charset=utf-8",
-        headers={
-            "Content-Disposition": f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{quote(safe_title)}",
-            "Cache-Control": "no-store",
-            "X-Content-Type-Options": "nosniff",
-        },
+    return _markdown_download_response(
+        content_md=row["content_md"],
+        doc_json_raw=row["doc_json"],
+        title=row["title"],
+        fallback_id=doc_id,
+        strip_marks=strip_marks,
+    )
+
+
+@router.get("/docs/{doc_id}/finals/latest/download")
+def download_latest_final(
+    doc_id: str,
+    strip_marks: int = Query(default=1, ge=0, le=1),
+    _: str = Depends(read_actor),
+    db: sqlite3.Connection = Depends(get_db),
+) -> Response:
+    service.get(db, doc_id)
+    snap = service.get_latest_final_snapshot(db, doc_id)
+    return _markdown_download_response(
+        content_md=snap["content_md"],
+        doc_json_raw=snap["doc_json"],
+        title=snap["title"],
+        fallback_id=doc_id,
+        strip_marks=strip_marks,
+        final_version=int(snap["version_no"]),
+    )
+
+
+@router.get("/docs/{doc_id}/finals/{snapshot_id}/download")
+def download_final_snapshot(
+    doc_id: str,
+    snapshot_id: str,
+    strip_marks: int = Query(default=1, ge=0, le=1),
+    _: CurrentUser = Depends(require_admin_web),
+    db: sqlite3.Connection = Depends(get_db),
+) -> Response:
+    service.get(db, doc_id)
+    snap = service.get_final_snapshot(db, doc_id, snapshot_id)
+    return _markdown_download_response(
+        content_md=snap["content_md"],
+        doc_json_raw=snap["doc_json"],
+        title=snap["title"],
+        fallback_id=doc_id,
+        strip_marks=strip_marks,
+        final_version=int(snap["version_no"]),
     )
 
 
