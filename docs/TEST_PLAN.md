@@ -34,3 +34,11 @@
 - **合成样例截图**（均为合成数据；窄屏为 Chromium 视口仿真，未做真机软键盘实测）：
   - 桌面端查找全部标签浮层（`1440×900`）：[`./assets/tag-picker.png`](./assets/tag-picker.png)
   - 窄屏抽屉紧凑标签区（`320×568`、120 项）：[`./assets/tag-picker-compact.png`](./assets/tag-picker-compact.png)
+
+## 5. 「全部采纳」常驻空态验收（v1.2.1）
+
+- **常驻与空态**：在修订记录顶部 `co-batch-actions` 行常驻唯一的原生 `disabled`「全部采纳」按钮，桌面端与手机抽屉共用同一逻辑；空文档、仅普通待处理批注、全部已采纳/已驳回时左侧显示「暂无待验收建议」，隐藏「全部驳回」，禁用态保持中性灰且悬停不变橙。
+- **恢复与失效保护**：收到有效待验收建议后恢复为「待验收 N 条」并重新可用，处理完毕后回到空态置灰；当全部 `proposed` 建议锚点失效时，左侧提示「原文已变，无法采纳」，保留「全部驳回」可用，「全部采纳」保持禁用并维持原有 `batchAcceptDisabled`、`onBatchAccept` 与跳过/映射异常提示。
+- **合成样例截图**（均为合成数据；窄屏为桌面浏览器视口仿真，未做真机实测）：
+  - 桌面端空态（`1440` 宽）：[`./assets/batch-accept-empty.png`](./assets/batch-accept-empty.png)
+  - 窄屏抽屉空态（`320` 宽，浏览器模拟）：[`./assets/batch-accept-compact.png`](./assets/batch-accept-compact.png)
