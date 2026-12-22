@@ -393,6 +393,12 @@ html[data-outline-input=pointer] .co-focus :is(button,a,input,select,textarea,su
 .co-list-refresh-feedback{position:absolute;z-index:5;bottom:calc(100% + 4px);left:50%;transform:translateX(-50%);display:inline-flex;align-items:center;justify-content:center;min-height:20px;padding:0 7px;border:1px solid #b6e3c8;border-radius:6px;background:#e9f8ef;color:#08633f;font-size:12px;line-height:18px;font-weight:500;white-space:nowrap;pointer-events:none;user-select:none;box-sizing:border-box}
 .co-list-refresh-feedback-error{border-color:#e6bcbc;background:#fff5f4;color:#992d2d}
 @media(max-width:1199px){.co-list-refresh-feedback{bottom:auto;left:calc(100% + 8px);top:50%;transform:translateY(-50%)}}
+@media(min-width:800px) and (max-width:1199px){
+ .co-list-main{container-type:inline-size}
+ .co-list-filters .co-active-tag-chip~.co-list-refresh-wrap .co-list-refresh-feedback{top:auto;left:50%;right:auto;bottom:calc(100% + 1px);transform:translateX(-50%);height:16px;min-height:16px;padding:0 5px;font-size:11px;line-height:14px}
+ @container(min-width:880px){.co-list-filters .co-active-tag-chip~.co-list-refresh-wrap .co-list-refresh-feedback{left:auto;right:0;transform:none}}
+ @container(max-width:576px){.co-list-refresh-feedback{top:auto;left:auto;right:0;bottom:calc(100% + 1px);transform:none;height:16px;min-height:16px;padding:0 5px;font-size:11px;line-height:14px}}
+}
 
 .co-rail-divider{border:0;border-top:1px solid #f0f1f3;margin:6px 2px}
 .co-rail-tag-section{display:flex;flex-direction:column;gap:6px;min-width:0}
