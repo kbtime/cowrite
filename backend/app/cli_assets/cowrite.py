@@ -22,7 +22,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Optional, Tuple
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 DEFAULT_BASE_URL = "http://127.0.0.1:8092"
 DEFAULT_TIMEOUT = 30
 MAX_BYTES = 2 * 1024 * 1024
@@ -117,6 +117,13 @@ def parse_doc_id(raw: str) -> str:
         if len(parts) >= 2 and parts[-2] == "doc":
             candidate = parts[-1]
         elif len(parts) >= 3 and parts[-3:-1] == ["api", "docs"]:
+            candidate = parts[-1]
+        elif (
+            parsed.hostname
+            and not parsed.params
+            and re.fullmatch(r"/coauthor/doc_[A-Za-z0-9_-]+/?", parsed.path)
+        ):
+            # Legacy review links omit the /doc/ segment.
             candidate = parts[-1]
         else:
             raise CowriteError(f"无法从链接中解析 doc_id: {parsed.path}", exit_code=2)

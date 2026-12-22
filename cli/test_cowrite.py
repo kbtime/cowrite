@@ -31,6 +31,35 @@ class TestCowriteCLI(unittest.TestCase):
         with self.assertRaises(cowrite.CowriteError):
             cowrite.parse_doc_id("../secret")
 
+    def test_coauthor_review_links(self) -> None:
+        base = "https://example.com/coauthor"
+        for path in ("/doc/doc_123456", "/doc_123456", "/doc_123456/?view=1#note"):
+            with self.subTest(path=path):
+                self.assertEqual(cowrite.parse_doc_id(base + path), "doc_123456")
+
+        for path in (
+            "/coauthor/settings",
+            "/coauthor/doc_",
+            "/coauthor/doc_1/edit",
+            "/coauthor/doc_1;extra",
+            "/coauthor/doc_1%2Fedit",
+            "/other/doc_1",
+        ):
+            with self.subTest(path=path), self.assertRaises(cowrite.CowriteError):
+                cowrite.parse_doc_id("https://example.com" + path)
+
+    def test_legacy_link_uses_configured_service(self) -> None:
+        base = "http://127.0.0.1:8092/workspace"
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.dict(os.environ, {"HOME": tmp, "COWRITE_BASE_URL": base}, clear=True),
+            mock.patch.object(cowrite, "_api_request", return_value={"id": "doc_123456"}) as request,
+            mock.patch("sys.stdout", io.StringIO()),
+        ):
+            rc = cowrite.main(["read", "https://example.com/coauthor/doc_123456", "--no-body"])
+        self.assertEqual(rc, 0)
+        request.assert_called_once_with(base, None, "GET", "/api/docs/doc_123456", timeout=mock.ANY)
+
     def test_normalize_base_url_and_loopback(self) -> None:
         self.assertEqual(cowrite.normalize_base_url("http://127.0.0.1:8092/"), "http://127.0.0.1:8092")
         self.assertEqual(cowrite.normalize_base_url("https://host.test/cowrite/"), "https://host.test/cowrite")
@@ -487,14 +516,14 @@ class TestCowriteCLI(unittest.TestCase):
             asset_hash = hashlib.sha256((assets_dir / name).read_bytes()).hexdigest()
             self.assertEqual(cli_hash, asset_hash, f"{name} mismatch between cli/ and backend/app/cli_assets/")
 
-    def test_cli_version_is_1_2_1(self) -> None:
-        self.assertEqual(cowrite.VERSION, "1.3.0")
+    def test_cli_reports_release_version(self) -> None:
+        self.assertEqual(cowrite.VERSION, "1.3.1")
         buf = io.StringIO()
         with mock.patch("sys.stdout", buf):
             with self.assertRaises(SystemExit) as ctx:
                 cowrite.main(["--version"])
         self.assertEqual(ctx.exception.code, 0)
-        self.assertEqual(buf.getvalue().strip(), "cowrite-cli 1.3.0")
+        self.assertEqual(buf.getvalue().strip(), "cowrite-cli 1.3.1")
 
 
 if __name__ == "__main__":

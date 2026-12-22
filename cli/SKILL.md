@@ -14,6 +14,8 @@ description: 通过零依赖 CLI `cowrite` 读写双写（CoWrite）协同审阅
 
 ## 常用 7 条命令
 
+收到 `/coauthor/doc/doc_123456` 或旧版 `/coauthor/doc_123456` 格式的完整链接时，可直接用作 `<url-or-id>`。沿用已配置的服务地址。
+
 ```bash
 cowrite check
 cowrite list [--q '关键词'] [--status pending_review|revising|finalized] [--tag '标签']
