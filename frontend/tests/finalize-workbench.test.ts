@@ -1021,6 +1021,113 @@ describe('Finalized readonly guards for post-accept undo and history restore', (
     wrapper.unmount()
   })
 
+  it('keeps valid undo when a stale finalized /sync arrives after local revising advanced sync_version', async () => {
+    let syncCallCount = 0
+    let resolveStaleSync!: (resp: Response) => void
+    const server = installDocServer({
+      initialDoc: makeProposedDoc({ content_revision: 1, sync_version: 1 }),
+      onStatus: (body, doc) => {
+        const nextStatus = body.status as Doc['status']
+        return jsonResponse({
+          ...doc,
+          status: nextStatus,
+          sync_version: 4,
+          updated_at: '2026-12-22T09:40:00+00:00',
+        })
+      },
+      onSync: (doc) => {
+        syncCallCount += 1
+        if (syncCallCount === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveStaleSync = resolve
+          })
+        }
+        return jsonResponse({
+          changed: true,
+          content_changed: false,
+          meta_changed: true,
+          revision: doc.revision,
+          content_revision: doc.content_revision,
+          sync_version: 5,
+          updated_at: '2026-12-22T09:42:00+00:00',
+          title: doc.title,
+          status: 'finalized',
+          folder_id: null,
+          folder_path: null,
+          tags: [],
+          pending_count: 0,
+          snapshot_count: doc.snapshot_count + 1,
+          latest_final_version: 2,
+          annotations: doc.annotations,
+        })
+      },
+    })
+    const { wrapper } = await mountWorkbench()
+    const vm = wrapper.vm as unknown as WorkbenchVm
+
+    await acceptFirstProposal(wrapper)
+    expect(vm.controller.state.doc.content_revision).toBe(2)
+    expect(vm.controller.state.doc.sync_version).toBe(2)
+
+    // Trigger manual refresh whose /sync stays in flight while local revising advances sync_version to 4
+    await wrapper.find('[data-more-menu-trigger]').trigger('click')
+    await flushPromises()
+    const refreshPromise = wrapper.find('[data-manual-refresh]').trigger('click')
+    await flushPromises()
+    expect(syncCallCount).toBe(1)
+
+    await wrapper.find('[data-doc-status-trigger]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-doc-status-option="revising"]').trigger('click')
+    await flushPromises()
+    expect(vm.controller.state.doc.status).toBe('revising')
+    expect(vm.controller.state.doc.sync_version).toBe(4)
+    expect(vm.lastUndo?.snapshotId).toBe('snap_undo_1')
+
+    // Stale finalized response arrives with same content_revision (2) and lower sync_version (3 < 4)
+    const cur = server.getServerDoc()
+    resolveStaleSync(
+      jsonResponse({
+        changed: true,
+        content_changed: false,
+        meta_changed: true,
+        revision: cur.revision,
+        content_revision: 2,
+        sync_version: 3,
+        updated_at: '2026-12-22T09:35:00+00:00',
+        title: cur.title,
+        status: 'finalized',
+        folder_id: null,
+        folder_path: null,
+        tags: [],
+        pending_count: 0,
+        snapshot_count: cur.snapshot_count + 1,
+        latest_final_version: 2,
+        annotations: cur.annotations,
+      }),
+    )
+    await refreshPromise
+    await flushPromises()
+
+    expect(vm.controller.state.doc.status).toBe('revising')
+    expect(vm.controller.state.doc.sync_version).toBe(4)
+    expect(vm.lastUndo?.snapshotId).toBe('snap_undo_1')
+    expect(wrapper.find('[data-undo-banner]').exists()).toBe(true)
+    expect(server.restoreCalls).toHaveLength(0)
+
+    // A genuinely newer finalized /sync (sync_version 5 > 4) still clears lastUndo
+    await wrapper.find('[data-more-menu-trigger]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-manual-refresh]').trigger('click')
+    await flushPromises()
+    expect(vm.controller.state.doc.status).toBe('finalized')
+    expect(vm.controller.state.doc.sync_version).toBe(5)
+    expect(vm.lastUndo).toBeNull()
+    expect(wrapper.find('[data-undo-banner]').exists()).toBe(false)
+    expect(server.restoreCalls).toHaveLength(0)
+    wrapper.unmount()
+  })
+
   it('blocks CoHistory restore (including open confirm modal) while finalized or finalizing, keeps preview/filter/download, and re-enables restore after resume revising', async () => {
     window.__COWRITE_CONFIG__ = { basePath: '/cowrite' }
     const snaps: Snapshot[] = [
@@ -1077,7 +1184,7 @@ describe('Finalized readonly guards for post-accept undo and history restore', (
     expect(document.body.textContent).not.toContain('恢复历史版本？')
     const hint = document.body.querySelector('[data-history-finalized-hint]')
     expect(hint).not.toBeNull()
-    expect(hint?.textContent).toContain('继续修订')
+    expect(hint?.textContent).toBe('继续修订后可恢复')
     expect((document.body.querySelector('[data-history-restore-btn]') as HTMLButtonElement).disabled).toBe(true)
 
     // Programmatic event paths must never fire /restore while finalized

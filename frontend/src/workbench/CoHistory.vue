@@ -169,7 +169,7 @@ onMounted(load)
    </div>
   </div>
   <template #footer>
-   <span class="co-hist-foot-note" :data-history-finalized-hint="isCurrentFinalized?'':undefined">{{isCurrentFinalized?'当前已定稿，请先点击「继续修订」后再恢复':'恢复前自动备份当前版本'}}</span>
+   <span class="co-hist-foot-note" :data-history-finalized-hint="isCurrentFinalized?'':undefined">{{isCurrentFinalized?'继续修订后可恢复':'恢复前自动备份当前版本'}}</span>
    <button type="button" class="co-button co-hist-restore-btn" data-history-restore-btn :disabled="restoreDisabled" @click="openRestoreConfirm">恢复到此版本</button>
   </template>
  </CoModal>

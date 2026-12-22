@@ -342,7 +342,6 @@ async function requestFinalize() {
    confirm_pending:false,
   })
   session.mergeDocMeta(updated,addUnreadProposals)
-  if(updated.status==='finalized')lastUndo.value=null
   const ver=typeof updated.latest_final_version==='number'&&updated.latest_final_version>=1?` v${updated.latest_final_version}`:''
   showNotice(`已定稿${ver}`)
  }catch(e){
@@ -428,7 +427,6 @@ async function confirmFinalizePending() {
   })
   pendingFinalize.value=null
   session.mergeDocMeta(updated,addUnreadProposals)
-  if(updated.status==='finalized')lastUndo.value=null
   const ver=typeof updated.latest_final_version==='number'&&updated.latest_final_version>=1?` v${updated.latest_final_version}`:''
   showNotice(`已定稿${ver}（未处理批注与建议已原样保留）`)
  }catch(e){
@@ -719,7 +717,6 @@ const poller=createLivePoller({
   if(!sync.content_changed&&sync.meta_changed){
    if(sync.content_revision<session.state.doc.content_revision)return
    const {newProposedIds,orgChanged,statusChanged}=session.applyMetaSync(sync,addUnreadProposals)
-   if(sync.status==='finalized')lastUndo.value=null
    if(foldersLoaded.value&&sync.folder_id&&!metaFolders.value.some(f=>f.id===sync.folder_id))foldersLoaded.value=false
    if(statusChanged&&sync.status==='finalized'&&locallyDirty){
     showNotice('远端已定稿，本地未保存修改已保留','warning')
@@ -735,7 +732,6 @@ const poller=createLivePoller({
    if(sync.content_revision<=session.state.doc.content_revision){
     if(sync.sync_version>session.state.doc.sync_version){
      const {newProposedIds,orgChanged,statusChanged}=session.applyMetaSync(sync,addUnreadProposals)
-     if(sync.status==='finalized')lastUndo.value=null
      if(statusChanged&&sync.status==='finalized'&&locallyDirty){
       showNotice('远端已定稿，本地未保存修改已保留','warning')
      }else if(manual){
