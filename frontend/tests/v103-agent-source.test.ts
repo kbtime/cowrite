@@ -182,6 +182,10 @@ describe('Docs list & DocWorkbench source display', () => {
     expect(style.textOverflow).not.toBe('ellipsis')
     expect(style.minHeight).toBe('60dvh')
     expect(style.resize).toBe('vertical')
+    // happy-dom has no layout engine: these guard the native resize prerequisites.
+    // The browser-written height must be the flex basis and must not be shrunk away.
+    expect(style.flexBasis).toBe('auto')
+    expect(style.flexShrink).toBe('0')
     wrapper.unmount()
   })
 
