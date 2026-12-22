@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import {findModel,loadModelCatalog,routeFields,type ModelCatalog,type ModelChoice} from '../workbench/models'
+import CoReferencePreview from '../workbench/CoReferencePreview.vue'
+import {referencePurpose,type ReferenceSource} from '../workbench/references'
 import {computed,nextTick,onBeforeUnmount,onMounted,reactive,ref,shallowRef,watch} from 'vue'
 import {onBeforeRouteLeave,onBeforeRouteUpdate,useRoute,useRouter} from 'vue-router'
 import Shell from '../components/AppShell.vue'
@@ -65,6 +68,20 @@ const sharedSkippedHunks=reactive<Record<string,Record<string,boolean>>>({})
 const sharedUnselectedHunks=reactive<Record<string,Record<string,boolean>>>({})
 const sharedFullDocPlans=new Map<string,FullDocPlan>()
 const annotationDialog=ref(false),annotationKind=ref<'modify'|'delete'|'insert'>('modify'),instruction=ref(''),handwriting=ref(false),handwritten=ref(''),dialogBusy=ref(false),dialogError=ref(''),existing=ref<Annotation|null>(null),reanchoring=ref(false)
+const modelCatalog=ref<ModelCatalog|null>(null)
+const organizeConfirm=ref<ReturnType<typeof findModel>>(undefined)
+const organizationPrompt=ref(false),applySuggestedTags=ref(true),applySuggestedFolder=ref(false)
+const sourceDrawer=ref(false),sourceError=ref(''),sourceList=ref<(ReferenceSource&{part_count:number})[]>([])
+const sourcePreview=ref<ReferenceSource|null>(null)
+async function showSources(){
+ const docId=state.value?.doc.id
+ if(!docId)return
+ sourceList.value=[];sourceError.value='';sourceDrawer.value=true
+ try{
+  const result=await request<{items:(ReferenceSource&{part_count:number})[]}>(docPath(docId)+'/reference-sources')
+  if(state.value?.doc.id===docId)sourceList.value=result.items
+ }catch(cause){if(state.value?.doc.id===docId)sourceError.value=errorMessage(cause)}
+}
 const metaFolders=ref<Folder[]>([]),metaTags=ref<string[]>([]),metaBusy=ref(false),autoTagBusy=ref(false),foldersLoaded=ref(false),tagsLoaded=ref(false)
 let cleanCopyTimer:ReturnType<typeof setTimeout>|undefined
 
@@ -509,11 +526,19 @@ async function saveTagsMeta(tags:string[]) {
  }catch(e){showNotice(errorMessage(e),'warning')}
  finally{metaBusy.value=false}
 }
+function confirmAutoTag() {
+ const target=findModel(modelCatalog.value,'organize')
+ if(target?.configured)organizeConfirm.value=target
+ else showNotice('请先配置标签与分类模型','warning')
+}
 async function runAutoTag() {
  const session=controller.value;if(!session||autoTagBusy.value||metaBusy.value||locked.value)return
+ const confirmation=organizeConfirm.value?.confirmation
+ if(!confirmation)return
+ organizeConfirm.value=undefined
  autoTagBusy.value=true
  try{
-  const result=await autoTagDoc(session.state.doc.id,'merge')
+  const result=await autoTagDoc(session.state.doc.id,'merge',confirmation)
   session.state.doc.tags=result.tags
   if(result.sync_version>session.state.doc.sync_version)poller.triggerNow()
   if(result.added.length>0){
@@ -524,6 +549,17 @@ async function runAutoTag() {
   }
  }catch(e){showNotice(errorMessage(e),'warning')}
  finally{autoTagBusy.value=false}
+}
+async function decideOrganization(apply:boolean) {
+ const session=controller.value
+ if(!session||locked.value)return
+ await safely(async()=>{
+  await session.mutation(doc=>request<Doc>(docPath(doc.id)+'/organization-decision',{method:'POST',body:{
+   content_revision:doc.content_revision,sync_version:doc.sync_version,
+   apply_tags:apply&&applySuggestedTags.value,apply_folder:apply&&applySuggestedFolder.value,
+  }}),{localErrors:true})
+  organizationPrompt.value=false
+ })
 }
 
 type Range={start:number;end:number;quote_text:string}
@@ -875,7 +911,9 @@ async function guardBeforeNavigate() {
 }
 const stopAfterEach=router.afterEach(()=>{navigating.value=false})
 onMounted(()=>{
+ void loadModelCatalog().then(value=>{modelCatalog.value=value}).catch(()=>{})
  void load()
+ if(window.history.state?.organizationSuggestionFailed)showNotice('初稿已保存，标签与分类建议生成失败','warning')
  window.addEventListener('keydown',hotkey)
  window.addEventListener('keydown',onGlobalKeydown)
  window.addEventListener('beforeunload',beforeUnload)
@@ -1007,7 +1045,7 @@ async function submitAnnotation(runAI=false) {
   }
   annotationDialog.value=false
   if(createdId){active.value=createdId;await nextTick();pane.value?.scroll(createdId);mobilePane.value?.scroll(createdId)}
-  if(runAI&&createdId)await session.stream([createdId],'fast')
+  if(runAI&&createdId)await session.stream([createdId],'fast','',routeFields(findModel(modelCatalog.value,'revise')))
  }catch(e){dialogError.value=errorMessage(e)}
  finally{dialogBusy.value=false}
 }
@@ -1015,15 +1053,20 @@ async function annotationPatch(annotation:Annotation,instructionText:string) {
  const session=controller.value;if(!session||isFinalizedReadOnly.value)return
  await safely(()=>session.mutation(doc=>request<Doc>(docPath(id)+'/annotations/'+encodeURIComponent(annotation.id),{method:'PATCH',body:{revision:doc.revision,content_revision:doc.content_revision,instruction:instructionText}}),{localErrors:true}))
 }
-async function revise(ids:string[],model:Model,followUp='',instructionText?:string) {
+async function revise(ids:string[],model:Model,followUp='',instructionText?:string,selected?:ModelChoice) {
  const session=controller.value;if(!session||isFinalizedReadOnly.value)return
  await safely(async()=>{
   if(ids.length===1&&instructionText!==undefined){
    const ann=session.state.doc.annotations.find(item=>item.id===ids[0])
    if(ann&&ann.instruction!==instructionText)await session.mutation(doc=>request<Doc>(docPath(id)+'/annotations/'+encodeURIComponent(ids[0]!),{method:'PATCH',body:{revision:doc.revision,content_revision:doc.content_revision,instruction:instructionText}}),{localErrors:true})
   }
-  await session.stream(ids,model,followUp)
+  await session.stream(ids,model,followUp,selected)
  })
+}
+async function polish(instruction:string,model:Model,selected?:ModelChoice) {
+ const session=controller.value
+ if(!session||isFinalizedReadOnly.value)return
+ await safely(()=>session.stream([],model,'',selected,instruction))
 }
 async function decide(annotation:Annotation,action:'accept'|'reject') {
  const session=controller.value;if(!session||isFinalizedReadOnly.value)return
@@ -1061,12 +1104,9 @@ async function partialAccept(annotation:Annotation,partialText:string,remainingP
   }
  })
 }
-async function batch(action:'accept'|'reject') {
+async function batch(action:'accept'|'reject',reviewed:ReadonlyArray<{id:string;version:number}>) {
  const session=controller.value;if(!session||isFinalizedReadOnly.value)return
  await safely(async()=>{
-  const reviewed=session.state.doc.annotations
-   .filter(item=>item.status==='proposed'&&(action==='reject'||item.anchor_valid))
-   .map(item=>({id:item.id,version:item.version}))
   const eligibleIds=reviewed.map(item=>item.id)
   if(!eligibleIds.length)return
   const expectedVersions=Object.fromEntries(reviewed.map(item=>[item.id,item.version]))
@@ -1112,11 +1152,16 @@ function undo(diff:LocalDiff) {
  catch(e){showNotice(errorMessage(e),'warning')}
 }
 async function locate(annotation:Annotation) {
+ if(!annotation.anchor_valid||hasLocalUnsaved.value||syncState.value==='reconnecting'||locked.value)return
  active.value=annotation.id;mobileRevisions.value=false;await nextTick()
- if(annotation.anchor_valid)editor.value?.locate(annotation.start,annotation.end)
+ const current=state.value?.doc.annotations.find(item=>item.id===annotation.id)
+ if(current?.anchor_valid&&current.version===annotation.version&&!hasLocalUnsaved.value)editor.value?.locate(current.start,current.end)
 }
 async function locateRange(start:number,end:number) {
- mobileRevisions.value=false;await nextTick();editor.value?.locate(start,end)
+ if(hasLocalUnsaved.value||syncState.value==='reconnecting'||locked.value)return
+ const revision=state.value?.doc.content_revision
+ mobileRevisions.value=false;await nextTick()
+ if(revision===state.value?.doc.content_revision&&!hasLocalUnsaved.value)editor.value?.locate(start,end)
 }
 async function locateDiff(diff:LocalDiff){mobileRevisions.value=false;await nextTick();editor.value?.locate(diff.start,diff.end)}
 async function locateCard(annotationId:string) {
@@ -1233,7 +1278,7 @@ function showHistory(){closePopover(false);flush();history.value=true}
         </button>
         <div v-if="openPopover==='tags'" ref="tagsPopoverEl" class="co-wb-popup co-wb-popup-left co-wb-tags-popover" role="dialog" aria-label="编辑标签" data-doc-tags-popover>
          <CoTagInput compact :model-value="state.doc.tags||[]" :suggestions="metaTags" :disabled="metaBusy||autoTagBusy" aria-label="编辑文档标签" data-doc-tags-input @focusin="ensureMetaTags" @update:model-value="saveTagsMeta"/>
-         <button type="button" class="co-wb-ink co-wb-ai-tag-btn" data-auto-tag-btn :disabled="autoTagBusy||metaBusy||locked" @click="runAutoTag">
+         <button type="button" class="co-wb-ink co-wb-ai-tag-btn" data-auto-tag-btn :disabled="autoTagBusy||metaBusy||locked" @click="confirmAutoTag">
           <SourceIcon name="wb-ai-tag" :class="{'co-spin':autoTagBusy}"/><span>{{autoTagBusy?'补标中…':'AI 补标'}}</span>
          </button>
         </div>
@@ -1366,6 +1411,14 @@ function showHistory(){closePopover(false);flush();history.value=true}
     </button>
    </div>
    <p v-if="notice" class="co-notice" :class="{'co-notice-warn':noticeTone==='warning'}" :role="noticeTone==='warning'?'alert':'status'">{{notice}}</p>
+   <div v-if="state.doc.organization_suggestion" class="co-undo-banner">
+    <span>AI 提议了标签和分类</span>
+    <button type="button" class="co-button" @click="organizationPrompt=true;applySuggestedTags=true;applySuggestedFolder=false">查看建议</button>
+   </div>
+   <div v-if="state.doc.reference_source_count" class="co-undo-banner">
+    <span>起草参考 {{state.doc.reference_source_count}} 篇定稿</span>
+    <button type="button" class="co-button" @click="showSources">来源清单</button>
+   </div>
    <div v-if="lastUndo&&!isFinalized" class="co-undo-banner" data-undo-banner role="status">
     <span class="co-undo-text"><SourceIcon name="docs-done"/><span>{{lastUndo.label}}</span></span>
     <div class="co-undo-actions">
@@ -1379,7 +1432,7 @@ function showHistory(){closePopover(false);flush();history.value=true}
      <CoEditor ref="editor" :md="state.md" :base-md="state.doc.base_content_md" :json="state.json" :source="source" :annotations="state.doc.annotations" :mark-semantics="effectiveMarkSemantics" :disabled="state.busy||state.conflict||state.reloading||navigating" :readonly="isFinalizedReadOnly" :mobile-revisions-count="cardCount" :suspend="suspended" @change="edit" @pending-change="controller.setPendingInput($event)" @annotate="annotate" @insert="insert" @locate="locateCard" @selection-change="hasSelection=$event" @message="showNotice($event,'warning')" @open-revisions="mobileRevisions=true"/>
     </main>
     <aside class="co-desktop-revisions">
-     <CoRevisionPane ref="pane" :doc="state.doc" :diffs="diffs" :busy="state.busy" :streaming="state.streaming" :conflict="state.conflict" :readonly="isFinalizedReadOnly" :active="active" :has-selection="hasSelection" :unread-ids="unreadProposalSet" :skipped-hunks-map="sharedSkippedHunks" :unselected-hunks-map="sharedUnselectedHunks" :full-doc-plans-cache="sharedFullDocPlans" @locate="locate" @locate-range="locateRange" @locate-diff="locateDiff" @undo="undo" @baseline="confirmBaseline=true" @save="annotationPatch" @revise="revise" @remove="deleteAnnotation=$event" @accept="decide($event,'accept')" @partial-accept="partialAccept" @reject="decide($event,'reject')" @batch="batch" @reanchor="reanchor" @copy="copy" @handwrite="handwrite" @annotate="annotate()" @mark-read="markProposalRead" @resume-revising="resumeRevising"/>
+     <CoRevisionPane ref="pane" :model-catalog="modelCatalog" :doc="state.doc" :diffs="diffs" :busy="state.busy" :streaming="state.streaming" :conflict="state.conflict" :readonly="isFinalizedReadOnly" :active="active" :has-selection="hasSelection" :locate-blocked="hasLocalUnsaved||syncState==='reconnecting'" :unread-ids="unreadProposalSet" :skipped-hunks-map="sharedSkippedHunks" :unselected-hunks-map="sharedUnselectedHunks" :full-doc-plans-cache="sharedFullDocPlans" @locate="locate" @locate-range="locateRange" @locate-diff="locateDiff" @undo="undo" @baseline="confirmBaseline=true" @save="annotationPatch" @revise="revise" @polish="polish" @remove="deleteAnnotation=$event" @accept="decide($event,'accept')" @partial-accept="partialAccept" @reject="decide($event,'reject')" @batch="batch" @reanchor="reanchor" @copy="copy" @handwrite="handwrite" @annotate="annotate()" @mark-read="markProposalRead" @resume-revising="resumeRevising"/>
     </aside>
    </div>
    <CoModal v-if="mobileMoreOpen" title="更多操作" drawer dialog-class="co-wb-sheet-dialog" @close="mobileMoreOpen=false">
@@ -1412,7 +1465,7 @@ function showHistory(){closePopover(false);flush();history.value=true}
       <span class="co-wb-info-head"><SourceIcon name="wb-tag"/><span>标签</span></span>
       <CoTagInput compact :model-value="state.doc.tags||[]" :suggestions="metaTags" :disabled="metaBusy||autoTagBusy" aria-label="编辑文档标签" data-doc-tags-input @focusin="ensureMetaTags" @update:model-value="saveTagsMeta"/>
      </div>
-     <button type="button" class="co-wb-ink co-wb-info-ai-btn" data-auto-tag-btn :disabled="autoTagBusy||metaBusy||locked" @click="runAutoTag">
+     <button type="button" class="co-wb-ink co-wb-info-ai-btn" data-auto-tag-btn :disabled="autoTagBusy||metaBusy||locked" @click="confirmAutoTag">
       <SourceIcon name="wb-ai-tag" :class="{'co-spin':autoTagBusy}"/><span>{{autoTagBusy?'补标中…':'AI 补标'}}</span>
      </button>
      <hr class="co-wb-sheet-hr">
@@ -1422,9 +1475,32 @@ function showHistory(){closePopover(false);flush();history.value=true}
     </div>
    </CoModal>
    <CoModal v-if="mobileRevisions" title="修订记录" drawer revision @close="mobileRevisions=false">
-    <CoRevisionPane ref="mobilePane" compact :doc="state.doc" :diffs="diffs" :busy="state.busy" :streaming="state.streaming" :conflict="state.conflict" :readonly="isFinalizedReadOnly" :active="active" :has-selection="hasSelection" :unread-ids="unreadProposalSet" :skipped-hunks-map="sharedSkippedHunks" :unselected-hunks-map="sharedUnselectedHunks" :full-doc-plans-cache="sharedFullDocPlans" @locate="locate" @locate-range="locateRange" @locate-diff="locateDiff" @undo="undo" @baseline="confirmBaseline=true" @save="annotationPatch" @revise="revise" @remove="deleteAnnotation=$event" @accept="decide($event,'accept')" @partial-accept="partialAccept" @reject="decide($event,'reject')" @batch="batch" @reanchor="reanchor" @copy="copy" @handwrite="handwrite" @annotate="annotate()" @mark-read="markProposalRead" @resume-revising="resumeRevising"/>
+    <CoRevisionPane ref="mobilePane" compact :model-catalog="modelCatalog" :doc="state.doc" :diffs="diffs" :busy="state.busy" :streaming="state.streaming" :conflict="state.conflict" :readonly="isFinalizedReadOnly" :active="active" :has-selection="hasSelection" :locate-blocked="hasLocalUnsaved||syncState==='reconnecting'" :unread-ids="unreadProposalSet" :skipped-hunks-map="sharedSkippedHunks" :unselected-hunks-map="sharedUnselectedHunks" :full-doc-plans-cache="sharedFullDocPlans" @locate="locate" @locate-range="locateRange" @locate-diff="locateDiff" @undo="undo" @baseline="confirmBaseline=true" @save="annotationPatch" @revise="revise" @polish="polish" @remove="deleteAnnotation=$event" @accept="decide($event,'accept')" @partial-accept="partialAccept" @reject="decide($event,'reject')" @batch="batch" @reanchor="reanchor" @copy="copy" @handwrite="handwrite" @annotate="annotate()" @mark-read="markProposalRead" @resume-revising="resumeRevising"/>
    </CoModal>
    <CoHistory v-if="history" :controller="controller" :finalize-busy="finalizeBusy" @close="history=false" @restored="lastUndo=null"/>
+   <CoModal v-if="sourceDrawer" title="来源清单" drawer @close="sourceDrawer=false">
+    <p v-if="sourceError" class="co-alert" role="alert">{{sourceError}}</p>
+    <p v-else-if="!sourceList.length" class="co-muted" role="status">正在读取来源…</p>
+    <article v-for="source in sourceList" :key="source.position" class="co-ref-source">
+     <strong>{{source.title}} · v{{source.version_no}}</strong>
+     <p class="co-muted">{{new Date(source.finalized_at).toLocaleString()}} 定稿 · {{referencePurpose(source.purpose)}} · {{source.part_count}} 段</p>
+     <button type="button" class="co-text-button" @click="sourcePreview=source">查看原文</button>
+    </article>
+   </CoModal>
+   <CoReferencePreview v-if="sourcePreview" :doc-id="sourcePreview.doc_id" :snapshot-id="sourcePreview.snapshot_id" @close="sourcePreview=null"/>
+   <CoModal v-if="organizeConfirm" title="AI 补标" @close="organizeConfirm=undefined">
+    <p>将额外调用一次 {{organizeConfirm.label}}，发送标题和正文摘录到 {{organizeConfirm.base_url}}。</p>
+    <template #footer><button class="co-button" type="button" @click="organizeConfirm=undefined">取消</button><button class="co-button co-primary" type="button" data-confirm-auto-tag :disabled="locked" @click="runAutoTag">确认补标</button></template>
+   </CoModal>
+   <CoModal v-if="organizationPrompt&&state.doc.organization_suggestion" title="标签与分类建议" @close="organizationPrompt=false">
+    <label v-if="state.doc.organization_suggestion.tags.length" class="co-model-toggle">
+     <input v-model="applySuggestedTags" type="checkbox">添加标签 {{state.doc.organization_suggestion.tags.join('、')}}
+    </label>
+    <label v-if="state.doc.organization_suggestion.folder_path" class="co-model-toggle">
+     <input v-model="applySuggestedFolder" type="checkbox" :disabled="!!state.doc.folder_id">归档到 {{state.doc.organization_suggestion.folder_path}}
+    </label>
+    <template #footer><button class="co-button" type="button" :disabled="locked" @click="decideOrganization(false)">忽略建议</button><button class="co-button co-primary" type="button" :disabled="locked" @click="decideOrganization(true)">采纳所选</button></template>
+   </CoModal>
    <CoModal v-if="pendingFinalize" title="仍有未处理修订项" @close="closePendingFinalize">
     <div data-finalize-pending-modal>
      <p style="margin-top:0">当前文档还有 <strong>{{pendingFinalize.pendingCount}}</strong> 条未处理项<template v-if="pendingFinalize.openCount||pendingFinalize.proposedCount">（待处理批注 {{pendingFinalize.openCount}} 条、待验收建议 {{pendingFinalize.proposedCount}} 条）</template>。</p>

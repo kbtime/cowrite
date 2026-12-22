@@ -53,8 +53,8 @@ export function patchDocStatus(id: string, input: DocStatus | DocStatusPatch) {
   return request<Doc>(`${docPath(id)}/status`, { method: 'PATCH', body })
 }
 
-export function autoTagDoc(id: string, mode: 'merge' | 'replace' = 'merge') {
-  return request<AutoTagOut>(`${docPath(id)}/auto-tag`, { method: 'POST', body: { mode } })
+export function autoTagDoc(id: string, mode: 'merge' | 'replace' = 'merge', modelConfirmation?: string) {
+  return request<AutoTagOut>(`${docPath(id)}/auto-tag`, { method: 'POST', body: { mode, model_confirmation: modelConfirmation } })
 }
 
 export function getFolders(signal?: AbortSignal) {
@@ -148,8 +148,14 @@ export async function revise(
   followUp: string,
   receive: (event: StreamEvent) => void,
   signal?: AbortSignal,
+  selected?: import('./models').ModelChoice,
+  fullInstruction?: string,
 ) {
-  const payload = { revision, content_revision: revision, annotation_ids: ids, mode: 'annotations', model, follow_up: followUp }
+  const payload = {
+    revision, content_revision: revision, annotation_ids: ids,
+    mode: fullInstruction ? 'full_doc' : 'annotations', global_instruction: fullInstruction,
+    model, follow_up: followUp, ...selected,
+  }
   const response = await fetch(apiUrl(`${docPath(id)}/revise`), {
     method: 'POST',
     credentials: 'same-origin',

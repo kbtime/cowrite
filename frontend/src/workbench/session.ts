@@ -2,6 +2,7 @@ import {reactive} from 'vue'
 import {ApiError,errorMessage,request} from '../api'
 import {docPath,getDoc,revise} from './api'
 import type {Annotation,Doc,DocSync,Model,Patch} from './types'
+import type {ModelChoice} from './models'
 
 export function isRevisionConflict(error:unknown):boolean {
  return error instanceof ApiError&&error.status===409&&error.code==='revision_conflict'
@@ -160,7 +161,7 @@ export function documentSession(initial:Doc) {
    :'修订中断且服务器正文已有新版本。本地编辑已保留，自动保存已暂停，请先对照服务器版本。'
   return 'conflict_preserved'
  }
- function stream(ids:string[],model:Model,followUp='') {
+ function stream(ids:string[],model:Model,followUp='',selected?:ModelChoice,fullInstruction?:string) {
   clearTimeout(timer)
   return serialize(async()=>{
    await saveNow()
@@ -188,7 +189,7 @@ export function documentSession(initial:Doc) {
       proposalErrorMsg=String(event.data.message||event.data.error||'一条修订未能完成，请检查指令后重试')
       state.error=proposalErrorMsg
      }
-    },streamAbort.signal)
+    },streamAbort.signal,selected,fullInstruction)
     const remote=await getDoc(state.doc.id)
     const outcome=reconcileStreamRemote(remote,startContentRev,original,epoch)
     if(outcome!=='conflict_preserved'&&proposalErrorMsg)state.error=proposalErrorMsg
@@ -236,6 +237,7 @@ export function documentSession(initial:Doc) {
   if(sync.folder_path!==undefined)state.doc.folder_path=sync.folder_path
   if(sync.tags!==null&&sync.tags!==undefined)state.doc.tags=sync.tags
   if(sync.pending_count!==null&&sync.pending_count!==undefined)state.doc.pending_count=sync.pending_count
+  if(sync.processed_count!==null&&sync.processed_count!==undefined)state.doc.processed_count=sync.processed_count
   if(sync.snapshot_count!==null&&sync.snapshot_count!==undefined)state.doc.snapshot_count=sync.snapshot_count
   if('latest_final_version' in sync&&sync.latest_final_version!==undefined)state.doc.latest_final_version=sync.latest_final_version
   if(sync.annotations!==null&&sync.annotations!==undefined)state.doc.annotations=sync.annotations
@@ -265,6 +267,7 @@ export function documentSession(initial:Doc) {
   state.doc.folder_path=updated.folder_path
   state.doc.tags=updated.tags
   state.doc.pending_count=updated.pending_count
+  if(updated.processed_count!==undefined)state.doc.processed_count=updated.processed_count
   state.doc.snapshot_count=updated.snapshot_count
   if(updated.latest_final_version!==undefined)state.doc.latest_final_version=updated.latest_final_version
   state.doc.annotations=updated.annotations

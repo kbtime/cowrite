@@ -12,6 +12,7 @@ import { applySelectedHunks, diffParagraphHunks, type DiffHunk } from '../src/wo
 import { createLivePoller } from '../src/workbench/liveSync'
 import { stripReviewMarks } from '../src/workbench/markdownClean'
 import { documentSession } from '../src/workbench/session'
+import CoRevisionEvents from '../src/workbench/CoRevisionEvents.vue'
 import type { Annotation, Doc } from '../src/workbench/types'
 
 function makeDoc(overrides: Partial<Doc> = {}): Doc {
@@ -499,10 +500,10 @@ describe('#06: frontend sends expected_version/expected_versions and handles 409
     const vm = wrapper.vm as unknown as {
       controller: ReturnType<typeof documentSession>
       decide: (a: Annotation, act: 'accept' | 'reject') => Promise<void>
-      batch: (act: 'accept' | 'reject') => Promise<void>
+      batch: (act: 'accept' | 'reject', reviewed: Annotation[]) => Promise<void>
     }
     await vm.decide(ann, 'accept')
-    await vm.batch('accept')
+    await vm.batch('accept', [ann])
     expect(sentBodies[0]?.expected_version).toBe(3)
     expect(sentBodies[1]?.expected_versions).toEqual({ ann_s: 3 })
     expect(vm.controller.state.conflict).toBe(false)
@@ -558,8 +559,12 @@ describe('#07: batch accept matches skipped hunks across desktop top, card, and 
 
     // Desktop top button, desktop card button, and mobile top button all emit identical partialText
     await desktop.find('[data-batch-accept]').trigger('click')
+    document.querySelector<HTMLButtonElement>('[data-batch-confirm]')?.click()
+    await flushPromises()
     await desktop.find('.co-proposal > .co-actions > .co-primary').trigger('click')
     await mobile.find('[data-batch-accept]').trigger('click')
+    document.querySelector<HTMLButtonElement>('[data-batch-confirm]')?.click()
+    await flushPromises()
 
     const topEmit = desktop.emitted('partialAccept')?.[0]
     const cardEmit = desktop.emitted('partialAccept')?.[1]
@@ -619,6 +624,67 @@ describe('#13: liveSync recovers polling after manual refresh skipped by shouldP
 })
 
 describe('#14: partial metadata updates never skip intermediate Bot proposals', () => {
+  it('keeps pages on refresh and discards late details after switching documents', async () => {
+    vi.useFakeTimers()
+    const oldDetail = deferred<Response>()
+    const row = (id:number, actor_label:string) => ({
+      id, actor_label, action:'save', actor_kind:'user', created_at:'2026-01-01T00:00:00Z',
+      content_before:1, content_after:2, item_count:1,
+    })
+    const fetcher = vi.fn(async (input:RequestInfo|URL) => {
+      const url=String(input)
+      if(url.includes('/doc_a/revision-events/2'))return oldDetail.promise
+      if(url.includes('/doc_b/'))return jsonResponse({items:[row(4,'New document')],next_before:null})
+      if(url.includes('newer=2'))return jsonResponse({items:[row(3,'Newer event')],next_before:null})
+      if(url.includes('before=2'))return jsonResponse({items:[row(1,'Older event')],next_before:null})
+      return jsonResponse({items:[row(2,'Original event')],next_before:2})
+    })
+    vi.stubGlobal('fetch',fetcher)
+    const wrapper=mount(CoRevisionEvents,{props:{
+      doc:makeDoc({id:'doc_a',sync_version:1}),active:true,annotation:null,
+      filters:{type:'',person:'',date:'',query:''},safeLocate:false,
+    }})
+    try{
+      await vi.advanceTimersByTimeAsync(130)
+      await flushPromises()
+      await wrapper.find('button.co-card-toggle').trigger('click')
+      await wrapper.findAll('button').find(button=>button.text()==='加载更早记录')!.trigger('click')
+      await flushPromises()
+      await wrapper.setProps({doc:makeDoc({id:'doc_a',sync_version:2})})
+      await vi.advanceTimersByTimeAsync(130)
+      await flushPromises()
+      expect(wrapper.text()).toContain('Older event')
+      expect(wrapper.text()).toContain('Newer event')
+      expect(wrapper.findAll('[aria-expanded=true]')).toHaveLength(1)
+      await wrapper.setProps({doc:makeDoc({id:'doc_b',sync_version:1})})
+      expect(wrapper.text()).not.toContain('Original event')
+      oldDetail.resolve(jsonResponse({items:[{id:1,action:'comment',detail:{instruction:'Old private detail'}}]}))
+      await vi.advanceTimersByTimeAsync(130)
+      await flushPromises()
+      expect(wrapper.text()).toContain('New document')
+      expect(wrapper.text()).not.toContain('Old private detail')
+    }finally{
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('merges current processed counts, including zero, without accepting older metadata', () => {
+    const session = documentSession(makeDoc({ sync_version: 5, processed_count: 1 }))
+    session.mergeDocMeta(makeDoc({ sync_version: 6, processed_count: 2, status: 'finalized' }))
+    expect(session.state.doc.processed_count).toBe(2)
+    session.mergeDocMeta(makeDoc({ sync_version: 5, processed_count: 8, status: 'revising' }))
+    expect(session.state.doc.status).toBe('finalized')
+    expect(session.state.doc.processed_count).toBe(2)
+    session.mergeDocMeta(makeDoc({ sync_version: 7, processed_count: 0, status: 'revising' }))
+    expect(session.state.doc.processed_count).toBe(0)
+    session.applyMetaSync({changed:true,content_changed:false,meta_changed:true,revision:1,content_revision:1,
+      sync_version:8,updated_at:'',processed_count:3,title:null,status:null,folder_id:null,folder_path:null,
+      tags:null,pending_count:null,snapshot_count:null,annotations:null})
+    expect(session.state.doc.processed_count).toBe(3)
+    session.dispose()
+  })
+
   it('merges annotations on status/folder/tags updates and triggers sync on auto-tag', async () => {
     sessionState.loaded = true
     sessionState.auth_mode = 'password'
@@ -630,6 +696,12 @@ describe('#14: partial metadata updates never skip intermediate Bot proposals', 
         const url = String(input)
         const method = init?.method || 'GET'
         if (method === 'GET' && url.endsWith('/api/docs/doc_1')) return jsonResponse(serverDoc)
+        if (method === 'GET' && url.endsWith('/api/settings/models')) {
+          return jsonResponse({ connections: [], options: [{
+            id: 'legacy:fast', label: 'Synthetic model', model: 'fake', connection_name: 'Synthetic',
+            base_url: 'http://127.0.0.1:9000/v1', configured: true, confirmation: 'a'.repeat(64),
+          }], defaults: { draft: 'legacy:fast', revise: 'legacy:fast', organize: 'legacy:fast', suggest_organization: false } })
+        }
         if (method === 'PATCH' && url.endsWith('/status')) {
           const body = JSON.parse(String(init?.body || '{}'))
           serverDoc = { ...serverDoc, status: body.status || 'pending_review', sync_version: 7, annotations: [botAnn] }
@@ -686,6 +758,7 @@ describe('#14: partial metadata updates never skip intermediate Bot proposals', 
     await wrapper.find('[data-doc-tags-trigger]').trigger('click')
     await flushPromises()
     await wrapper.find('[data-auto-tag-btn]').trigger('click')
+    document.querySelector<HTMLButtonElement>('[data-confirm-auto-tag]')?.click()
     await flushPromises()
     expect(vm.controller.state.doc.tags).toEqual(['新标签'])
     wrapper.unmount()
@@ -954,6 +1027,8 @@ describe('PR #2 re-review regressions (5 P1 + 7 P2)', () => {
       },
     })
     await mobile.find('[data-batch-accept]').trigger('click')
+    document.querySelector<HTMLButtonElement>('[data-batch-confirm]')?.click()
+    await flushPromises()
     expect(mobile.emitted('batch')).toBeUndefined()
     expect(mobile.emitted('partialAccept')?.[0]?.[1]).toBe('A\n\nkeep\n\nD')
 
@@ -1217,11 +1292,14 @@ describe('batch accept empty state (cowrite-accept-261)', () => {
     const p1 = makeAnnotation({ id: 'ann_p1', status: 'proposed', anchor_valid: true })
     const p2 = makeAnnotation({ id: 'ann_p2', status: 'proposed', anchor_valid: true })
     await wrapper.setProps(mountProps([p1, p2]))
-    expect(wrapper.find('.co-batch-actions .co-muted').text()).toBe('待验收 2 条')
+    expect(wrapper.find('.co-batch-actions .co-muted').text()).toBe('本次可采纳 2 条')
     expect((wrapper.find('[data-batch-accept]').element as HTMLButtonElement).disabled).toBe(false)
     expect(wrapper.find('[data-batch-reject]').exists()).toBe(true)
     await wrapper.find('[data-batch-accept]').trigger('click')
-    expect(wrapper.emitted('batch')).toEqual([['accept']])
+    expect(wrapper.emitted('batch')).toBeUndefined()
+    document.querySelector<HTMLButtonElement>('[data-batch-confirm]')?.click()
+    await flushPromises()
+    expect(wrapper.emitted('batch')).toEqual([['accept', [p1, p2]]])
 
     // 5. After resolution -> returns to empty disabled state
     await wrapper.setProps(mountProps([
@@ -1250,7 +1328,9 @@ describe('batch accept empty state (cowrite-accept-261)', () => {
 
     // Reject still works when all anchors are invalid
     await staleRow.find('[data-batch-reject]').trigger('click')
-    expect(wrapper.emitted('batch')).toEqual([['accept'], ['reject']])
+    document.querySelector<HTMLButtonElement>('[data-batch-confirm]')?.click()
+    await flushPromises()
+    expect(wrapper.emitted('batch')?.map(call => call[0])).toEqual(['accept', 'reject'])
 
     wrapper.unmount()
   })

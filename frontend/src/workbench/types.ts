@@ -20,6 +20,14 @@ export interface Annotation {
   proposal_text: string | null
   proposal_note: string | null
   proposal_model: string | null
+  proposer_label?: string | null
+  proposer_kind?: string | null
+  proposed_at?: string | null
+  recorded_model?: string | null
+  recorded_model_source?: string | null
+  commenter_label?: string | null
+  has_revision_history?: boolean
+  proposal_origin_verified?: boolean
   version: number
   created_at: string
   updated_at: string
@@ -131,6 +139,10 @@ export interface Doc extends Summary {
   semantic_marks: SemanticMark[]
   mark_semantics?: Partial<Record<MarkKey, MarkSemanticBrief>>
   snapshot_count: number
+  processed_count?: number
+  organization_suggestion?: { tags: string[]; folder_id: string | null; folder_path: string | null } | null
+  organization_error?: string | null
+  reference_source_count?: number
   undo_snapshot_id: string | null
 }
 
@@ -172,6 +184,7 @@ export interface DocSync {
   content_revision: number
   sync_version: number
   updated_at: string
+  processed_count?: number | null
   title: string | null
   status: DocStatus | null
   folder_id: string | null

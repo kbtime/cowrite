@@ -5,11 +5,13 @@ import re
 import sqlite3
 import unicodedata
 from contextlib import contextmanager
+from hashlib import sha256
 from typing import Literal
 from uuid import uuid4
 
 from app.core.mark_semantics import resolve_mark_semantics_map
-from app.docs import document, markdown_json
+from app.docs import document, markdown_json, references
+from app.docs import revision_history as history
 from app.docs.schemas import (
     MAX_TAGS,
     Annotation,
@@ -536,6 +538,27 @@ def annotation_out(row) -> dict:
     return item
 
 
+def _annotations_with_history(db, doc_id):
+    return [
+        annotation_out(row)
+        for row in db.execute(
+            "SELECT a.*,pe.actor_label AS proposer_label,pe.actor_kind AS proposer_kind,"
+            " pe.model AS recorded_model,pe.model_source AS recorded_model_source,"
+            " pe.created_at AS proposed_at,"
+            " EXISTS(SELECT 1 FROM doc_revision_items i JOIN doc_revision_events e ON i.event_id=e.id"
+            "   WHERE i.annotation_id=a.id AND e.doc_id=a.doc_id) AS has_revision_history,"
+            " (SELECT e.actor_label FROM doc_revision_items i JOIN doc_revision_events e ON e.id=i.event_id"
+            "  WHERE i.annotation_id=a.id AND e.doc_id=a.doc_id AND i.action IN ('comment','comment_edit')"
+            "  ORDER BY i.id DESC LIMIT 1) AS commenter_label"
+            " FROM doc_annotations a"
+            " LEFT JOIN doc_revision_items p ON p.id=a.proposal_event_item_id"
+            " LEFT JOIN doc_revision_events pe ON pe.id=p.event_id AND pe.doc_id=a.doc_id"
+            " WHERE a.doc_id=? ORDER BY a.created_at,a.id",
+            (doc_id,),
+        )
+    ]
+
+
 def detail(db, doc_id: str, settings, *, undo_snapshot_id: str | None = None) -> dict:
     row = get(db, doc_id)
     tree = json.loads(row["doc_json"]) if row["doc_json"] else None
@@ -558,12 +581,29 @@ def detail(db, doc_id: str, settings, *, undo_snapshot_id: str | None = None) ->
         "manual_diffs": document.manual_diffs(row["base_content_md"], row["content_md"]),
         "semantic_marks": enriched_marks,
         "mark_semantics": semantics_map,
-        "annotations": [
-            annotation_out(r)
-            for r in db.execute("SELECT * FROM doc_annotations WHERE doc_id=? ORDER BY created_at,id", (doc_id,))
-        ],
+        "annotations": _annotations_with_history(db, doc_id),
+        "processed_count": history.processed_count(db, doc_id),
+        "organization_suggestion": organization_suggestion(db, row),
+        "reference_source_count": db.execute(
+            "SELECT count(*) FROM doc_reference_sources WHERE draft_id=?", (doc_id,)
+        ).fetchone()[0],
         "snapshot_count": db.execute("SELECT COUNT(*) FROM doc_snapshots WHERE doc_id=?", (doc_id,)).fetchone()[0],
         "undo_snapshot_id": undo_snapshot_id,
+    }
+
+
+def organization_suggestion(db, row):
+    suggestion = db.execute(
+        "SELECT tags_json,folder_id FROM doc_organization_suggestions WHERE doc_id=? AND content_revision=?",
+        (row["id"], row["content_revision"]),
+    ).fetchone()
+    if suggestion is None:
+        return None
+    folder_id = suggestion["folder_id"]
+    return {
+        "tags": _parse_tags_json(suggestion["tags_json"]),
+        "folder_id": folder_id,
+        "folder_path": _folder_map(db).get(folder_id, {}).get("path") if folder_id else None,
     }
 
 
@@ -595,10 +635,7 @@ def doc_sync(db: sqlite3.Connection, doc_id: str, since_content_rev: int = 0, si
     if meta_changed:
         fid = row["folder_id"]
         folder_path = _folder_map(db).get(fid, {}).get("path") if fid else None
-        annotations = [
-            annotation_out(r)
-            for r in db.execute("SELECT * FROM doc_annotations WHERE doc_id=? ORDER BY created_at,id", (doc_id,))
-        ]
+        annotations = _annotations_with_history(db, doc_id)
         pending_count = sum(
             1
             for ann in annotations
@@ -613,6 +650,7 @@ def doc_sync(db: sqlite3.Connection, doc_id: str, since_content_rev: int = 0, si
                 "folder_path": folder_path,
                 "tags": _parse_tags_json(row["tags_json"]),
                 "pending_count": pending_count,
+                "processed_count": history.processed_count(db, doc_id),
                 "snapshot_count": snapshot_count,
                 "latest_final_version": _latest_final_version(db, doc_id),
                 "annotations": annotations,
@@ -655,6 +693,7 @@ def edit(
     snapshot_settings=None,
     snapshot_out: dict | None = None,
     undo_snapshot_id_box: dict[str, str | None] | None = None,
+    history_action: history.Action | None = None,
 ):
     db.execute("BEGIN IMMEDIATE")
     try:
@@ -687,6 +726,8 @@ def edit(
                 "UPDATE docs SET sync_version=sync_version+1,updated_at=? WHERE id=?",
                 (now, doc_id),
             )
+        if history_action is not None:
+            history_action.append(db, row, get(db, doc_id), now)
         if snapshot_settings is not None and snapshot_out is not None:
             undo_id = undo_snapshot_id_box.get("id") if undo_snapshot_id_box is not None else None
             snapshot_out["doc"] = detail(db, doc_id, snapshot_settings, undo_snapshot_id=undo_id)
@@ -748,6 +789,8 @@ def _snapshot_accept_meta(db, doc_id: str, ann_ids: list[str], summary_text: str
                 "proposal_note": row["proposal_note"],
                 "proposal_model": row["proposal_model"],
                 "proposal_revision": row["proposal_revision"],
+                "proposal_event_item_id": row["proposal_event_item_id"],
+                "proposal_origin_verified": row["proposal_origin_verified"],
             }
         )
     active_anchors = [
@@ -824,7 +867,18 @@ def normalize_doc_source_meta(
     return meta
 
 
-def create(db, body: Create, source, settings, clock, *, token_name: str = "") -> dict:
+def create(
+    db,
+    body: Create,
+    source,
+    settings,
+    clock,
+    *,
+    token_name: str = "",
+    actor=None,
+    llm_call_id=None,
+    reference_claim: tuple[str, int, str] | None = None,
+) -> dict:
     title = body.title.strip()
     if not title:
         _, body_md = markdown_json.extract_frontmatter(body.content_md)
@@ -856,7 +910,17 @@ def create(db, body: Create, source, settings, clock, *, token_name: str = "") -
                 now,
             ),
         )
-        snapshot(db, get(db, doc_id), "initial", clock)
+        row = get(db, doc_id)
+        snap_id = snapshot(db, row, "initial", clock)
+        event = history.Action("create", actor, snapshot_id=snap_id)
+        if source == "ai_draft":
+            event.model = normalized_meta.get("model")
+            event.model_source = "server"
+            event.llm_call_id = llm_call_id
+        event.items.append(history.Item("create", {"source_type": source, "title": title}))
+        event.append(db, None, row, now)
+        if reference_claim is not None:
+            references.finish_draft(db, clock, *reference_claim, doc_id)
         db.commit()
     except BaseException:
         db.rollback()
@@ -981,9 +1045,10 @@ def remap_annotations(db, doc_id, old, new, *, exclude_ids: set[str] | None = No
             )
 
 
-def save(db, doc_id, body: Patch, settings, clock) -> dict:
+def save(db, doc_id, body: Patch, settings, clock, *, actor=None) -> dict:
     control = {"bumps_content": False, "bumps_sync": True}
     snapshot_out: dict = {}
+    event = history.Action("save", actor)
     with edit(
         db,
         doc_id,
@@ -995,6 +1060,7 @@ def save(db, doc_id, body: Patch, settings, clock) -> dict:
         control=control,
         snapshot_settings=settings,
         snapshot_out=snapshot_out,
+        history_action=event,
     ) as row:
         base_changed = body.canonical_base_md is not None and body.canonical_base_md != row["base_content_md"]
         if base_changed:
@@ -1054,11 +1120,28 @@ def save(db, doc_id, body: Patch, settings, clock) -> dict:
             (new_title, content, tree, status, folder_id, tags_json, doc_id),
         )
         if body.commit_baseline:
-            snapshot(db, get(db, doc_id), "manual", clock)
+            event.snapshot_id = snapshot(db, get(db, doc_id), "manual", clock)
             db.execute("UPDATE docs SET base_content_md=? WHERE id=?", (content, doc_id))
+            event.items.append(history.Item("baseline", {"snapshot_id": event.snapshot_id}))
         wrote_final = False
         if body.status == "finalized":
-            _, wrote_final = _archive_final_snapshot_if_needed(db, get(db, doc_id), clock, pending_count=pending_count)
+            final_id, wrote_final = _archive_final_snapshot_if_needed(
+                db, get(db, doc_id), clock, pending_count=pending_count
+            )
+            if status_changed or wrote_final:
+                event.action = "finalize"
+                event.snapshot_id = final_id
+                event.items.append(history.Item("finalize", {"snapshot_id": final_id, "pending_count": pending_count}))
+        elif status_changed and body.status:
+            event.items.append(history.Item("status", {"before": row["status"], "after": status}))
+        if title_changed or changed or doc_json_changed:
+            evidence = {
+                "changes": history.changes(row["content_md"], content),
+                "editor_state_changed": doc_json_changed,
+            }
+            if title_changed:
+                evidence["title"] = {"before": row["title"], "after": new_title}
+            event.items.insert(0, history.Item("manual_edit", evidence, contributes=title_changed or changed))
         control["bumps_sync"] = bool(
             control["bumps_content"] or status_changed or folder_changed or tags_changed or wrote_final
         )
@@ -1149,9 +1232,10 @@ def apply_auto_tags(
         raise
 
 
-def update_status(db: sqlite3.Connection, doc_id: str, body: DocStatusPatch, settings, clock) -> dict:
+def update_status(db: sqlite3.Connection, doc_id: str, body: DocStatusPatch, settings, clock, *, actor=None) -> dict:
     control = {"bumps_content": False, "bumps_sync": False}
     snapshot_out: dict = {}
+    event = history.Action("finalize" if body.status == "finalized" else "status", actor)
     with edit(
         db,
         doc_id,
@@ -1163,6 +1247,7 @@ def update_status(db: sqlite3.Connection, doc_id: str, body: DocStatusPatch, set
         control=control,
         snapshot_settings=settings,
         snapshot_out=snapshot_out,
+        history_action=event,
     ) as row:
         pending_count = 0
         if body.status == "finalized":
@@ -1178,7 +1263,17 @@ def update_status(db: sqlite3.Connection, doc_id: str, body: DocStatusPatch, set
             db.execute("UPDATE docs SET status=? WHERE id=?", (body.status, doc_id))
         wrote_final = False
         if body.status == "finalized":
-            _, wrote_final = _archive_final_snapshot_if_needed(db, get(db, doc_id), clock, pending_count=pending_count)
+            event.snapshot_id, wrote_final = _archive_final_snapshot_if_needed(
+                db, get(db, doc_id), clock, pending_count=pending_count
+            )
+        if status_changed or wrote_final:
+            event.items.append(
+                history.Item(
+                    event.action, {"before": row["status"], "after": body.status, "pending_count": pending_count}
+                )
+            )
+        else:
+            event.snapshot_id = None
         control["bumps_sync"] = bool(status_changed or wrote_final)
     return snapshot_out["doc"]
 
@@ -1256,9 +1351,18 @@ def anchors_overlap(left, right, other_left, other_right):
     return max(left, other_left) < min(right, other_right)
 
 
-def add_annotation(db, doc_id, body: Annotation, clock) -> dict:
+def add_annotation(db, doc_id, body: Annotation, clock, *, actor=None) -> dict:
     ann_id = uid("ann_")
-    with edit(db, doc_id, body.revision, clock, content_revision=body.content_revision, bumps_content=False) as row:
+    event = history.Action("comment", actor)
+    with edit(
+        db,
+        doc_id,
+        body.revision,
+        clock,
+        content_revision=body.content_revision,
+        bumps_content=False,
+        history_action=event,
+    ) as row:
         content = row["content_md"]
         validate_anchor(content, body.kind, body.start, body.end, body.quote_text)
         for existing in db.execute(
@@ -1294,6 +1398,18 @@ def add_annotation(db, doc_id, body: Annotation, clock) -> dict:
             ),
         )
         db.execute("UPDATE docs SET status='revising' WHERE id=?", (doc_id,))
+        event.items.append(
+            history.Item(
+                "comment",
+                {
+                    "range": [body.start, body.end],
+                    "kind": body.kind,
+                    "instruction": body.instruction,
+                    "anchor_valid": True,
+                },
+                ann_id,
+            )
+        )
     return annotation_out(get_annotation(db, doc_id, ann_id))
 
 
@@ -1304,17 +1420,18 @@ def get_annotation(db, doc_id, ann_id):
     return row
 
 
-def apply_annotation(db, doc_id, ann_id, action, clock):
-    ann = get_annotation(db, doc_id, ann_id)
+def apply_annotation(db, doc_id, ann, action, clock):
+    ann_id = ann["id"]
     if action == "reject":
         if ann["status"] != "proposed":
             raise ApiError(409, "proposal_not_pending", "只可驳回待验收提案")
         db.execute(
             "UPDATE doc_annotations SET status=?,proposal_text=NULL,proposal_note=NULL,proposal_model=NULL,"
+            "proposal_event_item_id=NULL,"
             "version=version+1,updated_at=? WHERE id=?",
             ("rejected" if ann["kind"] == "full_doc" else "open", clock.now_iso(), ann_id),
         )
-        return
+        return _decision_item(ann, action, "", "")
     if ann["status"] != "proposed" or ann["proposal_text"] is None or not ann["anchor_valid"]:
         raise ApiError(409, "anchor_changed", "锚点已变动·仅供参考，请复制建议或重新定位")
     doc = get(db, doc_id)
@@ -1351,6 +1468,7 @@ def apply_annotation(db, doc_id, ann_id, action, clock):
         "UPDATE docs SET content_md=?,base_content_md=?,doc_json=?,status='revising' WHERE id=?",
         (new, baseline, json.dumps(tree, ensure_ascii=False) if tree else None, doc_id),
     )
+    return _decision_item(ann, action, doc["content_md"], new, verified=bool(ann["proposal_origin_verified"]))
 
 
 def apply_partial_full_doc(
@@ -1402,10 +1520,50 @@ def apply_partial_full_doc(
     return snap_id
 
 
-def change_annotation(db, doc_id, ann_id, body: AnnotationPatch, settings, clock):
+def _decision_item(ann, action, before, after, *, partial=False, verified=True):
+    changes = []
+    if action == "accept" and ann["kind"] != "full_doc":
+        start, end = ann["start_pos"], ann["end_pos"]
+        text = ann["proposal_text"]
+        old = before[start:end]
+        if old != text:
+            changes.append(
+                {
+                    "before_range": [start, end],
+                    "after_range": [start, start + len(text)],
+                    "before": old,
+                    "after": text,
+                }
+            )
+    elif action == "accept":
+        changes = history.changes(before, after)
+    detail = history.proposal_range(ann)
+    detail.update(changes=changes, status_before=ann["status"])
+    if partial or not verified:
+        detail["proposal_match_verified"] = verified
+    return history.Item(
+        "partial_accept" if partial else action,
+        detail,
+        ann["id"],
+        ann["proposal_event_item_id"],
+        bool(changes),
+    )
+
+
+def _edits_in_original(before, after):
+    """Compare edit coordinates in the common original, where omission cannot shift offsets."""
+    return {
+        (left, right, after[start:end])
+        for tag, left, right, start, end in document.opcodes(before, after)
+        if tag != "equal"
+    }
+
+
+def change_annotation(db, doc_id, ann_id, body: AnnotationPatch, settings, clock, *, actor=None):
     undo_box: dict[str, str | None] = {"id": None}
     snapshot_out: dict = {}
     control = {"bumps_content": body.action == "accept"}
+    event = history.Action(body.action or "comment_edit", actor)
     with edit(
         db,
         doc_id,
@@ -1417,6 +1575,7 @@ def change_annotation(db, doc_id, ann_id, body: AnnotationPatch, settings, clock
         snapshot_settings=settings,
         snapshot_out=snapshot_out,
         undo_snapshot_id_box=undo_box,
+        history_action=event,
     ) as row:
         ann = get_annotation(db, doc_id, ann_id)
         if body.expected_version is not None and int(ann["version"]) != body.expected_version:
@@ -1439,13 +1598,27 @@ def change_annotation(db, doc_id, ann_id, body: AnnotationPatch, settings, clock
             undo_box["id"] = apply_partial_full_doc(
                 db, doc_id, ann_id, body.partial_text, body.remaining_proposal_text, clock
             )
+            baseline = row["content_md"]
+            offered = _edits_in_original(baseline, ann["proposal_text"])
+            chosen = _edits_in_original(baseline, body.partial_text)
+            verified = bool(ann["proposal_origin_verified"]) and chosen <= offered
+            event.items.append(
+                _decision_item(ann, "accept", row["content_md"], body.partial_text, partial=True, verified=verified)
+            )
+            event.items[-1].detail["remaining"] = get_annotation(db, doc_id, ann_id)["status"] == "proposed"
+            if body.remaining_proposal_text is not None and event.items[-1].detail["remaining"]:
+                remaining = _edits_in_original(baseline, body.remaining_proposal_text)
+                db.execute(
+                    "UPDATE doc_annotations SET proposal_origin_verified=? WHERE id=?",
+                    (verified and chosen <= remaining <= offered, ann_id),
+                )
         elif body.action:
             if body.action == "accept":
                 summary_text = "采纳全文提案" if ann["kind"] == "full_doc" else "采纳局部提案"
                 undo_box["id"] = snapshot(
                     db, row, "before_accept", clock, meta=_snapshot_accept_meta(db, doc_id, [ann_id], summary_text)
                 )
-            apply_annotation(db, doc_id, ann_id, body.action, clock)
+            event.items.append(apply_annotation(db, doc_id, ann, body.action, clock))
         else:
             if body.start is not None or body.end is not None or body.quote_text is not None:
                 if ann["kind"] == "full_doc":
@@ -1468,7 +1641,7 @@ def change_annotation(db, doc_id, ann_id, body: AnnotationPatch, settings, clock
                 db.execute(
                     "UPDATE doc_annotations SET start_pos=?,end_pos=?,quote_text=?,context_before=?,"
                     "context_after=?,anchor_valid=1,proposal_text=NULL,proposal_note=NULL,"
-                    "proposal_model=NULL,status='open' WHERE id=?",
+                    "proposal_model=NULL,proposal_event_item_id=NULL,status='open' WHERE id=?",
                     (
                         start,
                         end,
@@ -1481,19 +1654,29 @@ def change_annotation(db, doc_id, ann_id, body: AnnotationPatch, settings, clock
             if body.instruction is not None:
                 db.execute(
                     "UPDATE doc_annotations SET instruction=?,status=?,proposal_text=NULL,"
-                    "proposal_note=NULL,proposal_model=NULL WHERE id=?",
+                    "proposal_note=NULL,proposal_model=NULL,proposal_event_item_id=NULL WHERE id=?",
                     (body.instruction, "rejected" if ann["kind"] == "full_doc" else "open", ann_id),
                 )
             db.execute(
                 "UPDATE doc_annotations SET version=version+1,updated_at=? WHERE id=?", (clock.now_iso(), ann_id)
             )
+            updated = get_annotation(db, doc_id, ann_id)
+            detail = {
+                "before": history.proposal_range(ann),
+                "after": history.proposal_range(updated),
+                "instruction_before": ann["instruction"],
+                "instruction_after": updated["instruction"],
+            }
+            event.items.append(history.Item("comment_edit", detail, ann_id, ann["proposal_event_item_id"]))
+        event.snapshot_id = undo_box["id"]
     return snapshot_out["doc"]
 
 
-def batch_annotations(db, doc_id: str, body: Batch, settings, clock) -> dict:
+def batch_annotations(db, doc_id: str, body: Batch, settings, clock, *, actor=None) -> dict:
     undo_box: dict[str, str | None] = {"id": None}
     snapshot_out: dict = {}
-    control = {"bumps_content": False}
+    control = {"bumps_content": False, "bumps_sync": False}
+    event = history.Action(f"batch_{body.action}", actor)
     with edit(
         db,
         doc_id,
@@ -1505,6 +1688,7 @@ def batch_annotations(db, doc_id: str, body: Batch, settings, clock) -> dict:
         snapshot_settings=settings,
         snapshot_out=snapshot_out,
         undo_snapshot_id_box=undo_box,
+        history_action=event,
     ) as row:
         anns = [get_annotation(db, doc_id, ann_id) for ann_id in dict.fromkeys(body.annotation_ids)]
         if body.expected_versions is not None:
@@ -1537,16 +1721,19 @@ def batch_annotations(db, doc_id: str, body: Batch, settings, clock) -> dict:
         if body.action == "accept" and eligible:
             meta = _snapshot_accept_meta(db, doc_id, [a["id"] for a in eligible], f"批量采纳 {len(eligible)} 条提案")
             undo_box["id"] = snapshot(db, row, "before_batch_accept", clock, meta=meta)
+            event.snapshot_id = undo_box["id"]
         for ann in eligible:
             fresh = get_annotation(db, doc_id, ann["id"])
             if fresh["status"] != "proposed" or (body.action == "accept" and not fresh["anchor_valid"]):
                 continue
-            apply_annotation(db, doc_id, ann["id"], body.action, clock)
+            event.items.append(apply_annotation(db, doc_id, fresh, body.action, clock))
+        control["bumps_sync"] = bool(event.items)
     return snapshot_out["doc"]
 
 
-def restore_snapshot(db, doc_id: str, snap_id: str, body: RestoreSnapshot, settings, clock) -> dict:
+def restore_snapshot(db, doc_id: str, snap_id: str, body: RestoreSnapshot, settings, clock, *, actor=None) -> dict:
     snapshot_out: dict = {}
+    event = history.Action("undo" if body.reopen_annotation_ids else "restore", actor, snapshot_id=snap_id)
     with edit(
         db,
         doc_id,
@@ -1556,12 +1743,24 @@ def restore_snapshot(db, doc_id: str, snap_id: str, body: RestoreSnapshot, setti
         bumps_content=True,
         snapshot_settings=settings,
         snapshot_out=snapshot_out,
+        history_action=event,
     ) as row:
         snap = db.execute("SELECT * FROM doc_snapshots WHERE doc_id=? AND id=?", (doc_id, snap_id)).fetchone()
         if snap is None:
             raise ApiError(404, "not_found", "版本不存在")
         snapshot(db, row, "before_restore", clock, meta={"summary": f"恢复到 v{snap['version_no']} 前备份"})
         snap_content = snap["content_md"]
+        event.items.append(
+            history.Item(
+                event.action,
+                {
+                    "changes": history.changes(row["content_md"], snap_content),
+                    "title": {"before": row["title"], "after": snap["title"]},
+                    "snapshot_version": snap["version_no"],
+                },
+                contributes=row["content_md"] != snap_content or row["title"] != snap["title"],
+            )
+        )
         target_base = (
             snap["base_content_md"]
             if (body.reopen_annotation_ids and snap["base_content_md"] is not None)
@@ -1619,7 +1818,8 @@ def restore_snapshot(db, doc_id: str, snap_id: str, body: RestoreSnapshot, setti
                     db.execute(
                         "UPDATE doc_annotations SET status='proposed',quote_text=?,start_pos=?,end_pos=?,"
                         "context_before=?,context_after=?,anchor_valid=?,proposal_text=?,proposal_note=?,"
-                        "proposal_model=?,proposal_revision=?,version=version+1,updated_at=? WHERE id=?",
+                        "proposal_model=?,proposal_revision=?,proposal_event_item_id=?,proposal_origin_verified=?,"
+                        "version=version+1,updated_at=? WHERE id=?",
                         (
                             rec["quote_text"],
                             rec["start_pos"],
@@ -1631,6 +1831,8 @@ def restore_snapshot(db, doc_id: str, snap_id: str, body: RestoreSnapshot, setti
                             rec["proposal_note"],
                             rec["proposal_model"],
                             rec["proposal_revision"],
+                            rec.get("proposal_event_item_id"),
+                            rec.get("proposal_origin_verified", 1),
                             now,
                             ann_id,
                         ),
@@ -1658,6 +1860,13 @@ def restore_snapshot(db, doc_id: str, snap_id: str, body: RestoreSnapshot, setti
                             "updated_at=? WHERE id=?",
                             (valid, now, ann_id),
                         )
+                updated = get_annotation(db, doc_id, ann_id)
+                if updated["status"] == "proposed":
+                    event.items.append(
+                        history.Item(
+                            "reopen", history.proposal_range(updated), ann_id, updated["proposal_event_item_id"]
+                        )
+                    )
     return snapshot_out["doc"]
 
 
@@ -1712,8 +1921,19 @@ def store_proposals(
     *,
     content_revision: int | None = None,
     created_ids_out: list[str] | None = None,
+    actor: history.Actor | None = None,
+    model_source: str = "declared",
+    history_model: str | None = None,
+    expected_versions: dict[str, int] | None = None,
+    llm_call_id: int | None = None,
 ):
     snapshot_out: dict = {}
+    event = history.Action("propose", actor, history_model, model_source if history_model else None)
+    event.llm_call_id = llm_call_id
+    control = {"bumps_sync": True}
+    if actor is not None and model_source == "declared":
+        payload = [actor.kind, actor.id, history_model, [proposal.model_dump() for proposal in proposals]]
+        event.request_fingerprint = sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
     with edit(
         db,
         doc_id,
@@ -1721,9 +1941,20 @@ def store_proposals(
         clock,
         content_revision=content_revision,
         bumps_content=False,
+        control=control,
         snapshot_settings=settings,
         snapshot_out=snapshot_out,
+        history_action=event,
     ) as row:
+        if (
+            event.request_fingerprint
+            and db.execute(
+                "SELECT 1 FROM doc_revision_events WHERE doc_id=? AND sync_after=? AND request_fingerprint=?",
+                (doc_id, row["sync_version"], event.request_fingerprint),
+            ).fetchone()
+        ):
+            control["bumps_sync"] = False
+            return detail(db, doc_id, settings)
         content = row["content_md"]
         marks: list[dict] | None = None
         semantics_map: dict[str, dict[str, str]] | None = None
@@ -1850,6 +2081,8 @@ def store_proposals(
             else:
                 ann_id = prop.annotation_id
                 ann = get_annotation(db, doc_id, ann_id)
+                if expected_versions is not None and expected_versions.get(ann_id) != ann["version"]:
+                    raise ApiError(409, "proposal_stale", "批注已变更，请刷新后重试")
                 if ann["kind"] == "full_doc":
                     raise ApiError(422, "invalid_proposal_mode", "全文提案请使用 full_doc 模式")
                 if not ann["anchor_valid"] or ann["status"] not in {"open", "proposed"}:
@@ -1871,6 +2104,25 @@ def store_proposals(
                 )
             )
             prop_now = clock.now_iso()
+            ann = get_annotation(db, doc_id, ann_id)
+            evidence = history.proposal_range(ann)
+            before = ann["quote_text"]
+            evidence.update(
+                changes=history.changes(before, prop.text),
+                note=prop.note,
+                range_offset=ann["start_pos"],
+                annotation_version=ann["version"] + 1,
+            )
+            event.items.append(
+                history.Item(
+                    "propose",
+                    evidence,
+                    ann_id,
+                    ann["proposal_event_item_id"],
+                    search_text=ann["instruction"],
+                    becomes_proposal=True,
+                )
+            )
             db.execute(
                 "UPDATE doc_annotations SET proposal_text=?,proposal_note=?,proposal_model=?,"
                 "proposal_revision=?,status='proposed',version=version+1,updated_at=? WHERE id=?",

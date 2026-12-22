@@ -9,6 +9,7 @@ import httpx
 
 from app.core.llm_config import EffectiveLLMConfig
 from app.core.mark_semantics import default_mark_semantics_map, format_mark_semantics_prompt
+from app.core.model_usage import capture_usage, current_attempt
 from app.docs.schemas import MAX_BYTES, MAX_TAG_LEN, MAX_TAGS, normalize_tags
 from app.errors import ApiError
 
@@ -16,17 +17,22 @@ _AUTO_TAG_MAX_RESPONSE_BYTES = 64 * 1024
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
 
 
-async def generate(llm_cfg: EffectiveLLMConfig, payload: dict):
+async def generate(llm_cfg: EffectiveLLMConfig, payload: dict, *, require_complete: bool = False):
     if not llm_cfg.configured:
         raise ApiError(503, "llm_unconfigured", "AI 模型尚未配置，请前往「设置 → AI 模型配置」填写或使用外部 Agent CLI")
     total = 0
+    complete_stream = False
+    options = {}
+    attempt = current_attempt.get()
+    if attempt is not None and attempt.route.include_stream_usage:
+        options["stream_options"] = {"include_usage": True}
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(llm_cfg.timeout_s, connect=10)) as client:
             async with client.stream(
                 "POST",
                 llm_cfg.base_url.rstrip("/") + "/chat/completions",
                 headers={"Authorization": "Bearer " + llm_cfg.api_key},
-                json={**payload, "stream": True},
+                json={**payload, **options, "stream": True},
             ) as response:
                 response.raise_for_status()
                 async for line in response.aiter_lines():
@@ -34,13 +40,21 @@ async def generate(llm_cfg: EffectiveLLMConfig, payload: dict):
                         continue
                     raw = line[5:].strip()
                     if raw == "[DONE]":
+                        complete_stream = True
                         break
                     if len(raw.encode()) > MAX_BYTES:
                         raise ApiError(503, "llm_invalid", "AI 返回内容过大")
                     item = json.loads(raw)
+                    capture_usage(item)
                     choices = item.get("choices") or []
                     if not choices:
                         continue
+                    if require_complete:
+                        reason = choices[0].get("finish_reason")
+                        if reason in {"length", "content_filter"}:
+                            raise ApiError(503, "llm_incomplete", "生成内容被截断，请调整范围后重试")
+                        if reason == "stop":
+                            complete_stream = True
                     text = choices[0].get("delta", {}).get("content") or ""
                     if not isinstance(text, str):
                         raise ValueError("invalid content")
@@ -49,12 +63,44 @@ async def generate(llm_cfg: EffectiveLLMConfig, payload: dict):
                         raise ApiError(503, "llm_invalid", "AI 返回内容过大")
                     if text:
                         yield text
+        if require_complete and not complete_stream:
+            raise ApiError(503, "llm_incomplete", "模型响应未完整结束，请重试")
     except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
         raise ApiError(503, "llm_unavailable", "AI 暂时未能完成，请保留意见后重试") from exc
 
 
 def model(llm_cfg: EffectiveLLMConfig, choice: str) -> str:
     return llm_cfg.model_for(choice)
+
+
+async def complete(llm_cfg: EffectiveLLMConfig, payload: dict, *, limit: int = _AUTO_TAG_MAX_RESPONSE_BYTES) -> str:
+    if not llm_cfg.configured:
+        raise ApiError(503, "llm_unconfigured", "所选模型尚未配置")
+    headers = {"Authorization": "Bearer " + llm_cfg.api_key}
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(llm_cfg.timeout_s, connect=8)) as client:
+            async with client.stream(
+                "POST",
+                llm_cfg.base_url.rstrip("/") + "/chat/completions",
+                headers=headers,
+                json={**payload, "stream": False},
+            ) as response:
+                response.raise_for_status()
+                result = bytearray()
+                async for chunk in response.aiter_bytes():
+                    result.extend(chunk)
+                    if len(result) > limit:
+                        raise ValueError("response too large")
+        body = json.loads(result)
+        capture_usage(body)
+        content = body["choices"][0]["message"]["content"]
+        if not isinstance(content, str):
+            raise ValueError("missing message content")
+        if body["choices"][0].get("finish_reason") in {"length", "content_filter"}:
+            raise ApiError(503, "llm_incomplete", "AI 响应被截断或过滤，请调整材料后重试")
+        return content
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError) as exc:
+        raise ApiError(503, "llm_unavailable", "模型服务请求未完成，请检查连接后重试") from exc
 
 
 def revision_payload(
@@ -141,6 +187,8 @@ async def suggest_tags(
     title: str,
     content_md: str,
     existing_tags: list[str],
+    *,
+    model_name: str | None = None,
 ) -> list[str]:
     if not llm_cfg.configured:
         raise ApiError(503, "llm_unconfigured", "AI 自动打标尚未配置，请先前往「设置 → AI 模型配置」填写或手动添加标签")
@@ -165,7 +213,7 @@ async def suggest_tags(
                 llm_cfg.base_url.rstrip("/") + "/chat/completions",
                 headers={"Authorization": "Bearer " + llm_cfg.api_key},
                 json={
-                    "model": llm_cfg.fast_model,
+                    "model": model_name or llm_cfg.fast_model,
                     "messages": [
                         {"role": "system", "content": prompt},
                         {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
@@ -179,6 +227,7 @@ async def suggest_tags(
             if len(raw_bytes) > _AUTO_TAG_MAX_RESPONSE_BYTES:
                 raise ValueError("auto-tag response too large")
             body = json.loads(raw_bytes.decode("utf-8"))
+            capture_usage(body)
             content = body["choices"][0]["message"]["content"]
             if not isinstance(content, str):
                 raise ValueError("invalid message content")

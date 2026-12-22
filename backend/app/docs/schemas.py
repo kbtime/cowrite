@@ -219,12 +219,20 @@ class Revise(Version):
     global_instruction: str = Field(default="", max_length=8000)
     follow_up: str = Field(default="", max_length=8000)
     model: Literal["fast", "reasoning"] = "fast"
+    model_id: str | None = Field(default=None, max_length=40)
+    model_confirmation: str | None = Field(default=None, min_length=64, max_length=64)
 
 
 class Draft(Input):
     title: str = Field(default="", max_length=300)
     instruction: str = Field(min_length=1, max_length=12000)
     model: Literal["fast", "reasoning"] = "fast"
+    model_id: str | None = Field(default=None, max_length=40)
+    model_confirmation: str | None = Field(default=None, min_length=64, max_length=64)
+    suggest_organization: bool = False
+    organize_confirmation: str | None = Field(default=None, min_length=64, max_length=64)
+    reference_plan_id: str | None = Field(default=None, min_length=1, max_length=100)
+    confirm_reference_conflicts: bool = False
     folder_id: str | None = Field(default=None, max_length=100)
     folder_path: str | None = Field(default=None, max_length=200)
     tags: list[str] = Field(default_factory=list)
@@ -256,6 +264,14 @@ class DocStatusPatch(Input):
 
 class AutoTagRequest(Input):
     mode: Literal["merge", "replace"] = "merge"
+    model_confirmation: str | None = Field(default=None, min_length=64, max_length=64)
+
+
+class OrganizationDecision(Input):
+    content_revision: int = Field(ge=1)
+    sync_version: int = Field(ge=1)
+    apply_tags: bool = False
+    apply_folder: bool = False
 
 
 class AutoTagOut(BaseModel):
@@ -335,6 +351,14 @@ class AnnotationOut(BaseModel):
     version: int
     created_at: str
     updated_at: str
+    proposer_label: str | None = None
+    proposer_kind: str | None = None
+    proposed_at: str | None = None
+    recorded_model: str | None = None
+    recorded_model_source: str | None = None
+    commenter_label: str | None = None
+    has_revision_history: bool = False
+    proposal_origin_verified: bool = True
 
 
 class ManualDiff(BaseModel):
@@ -393,6 +417,10 @@ class Doc(DocSummary):
     semantic_marks: list[SemanticMark]
     mark_semantics: dict[str, MarkSemanticBrief] = Field(default_factory=dict)
     snapshot_count: int
+    processed_count: int = 0
+    organization_suggestion: dict[str, Any] | None = None
+    organization_error: str | None = None
+    reference_source_count: int = 0
     undo_snapshot_id: str | None = None
 
 
@@ -410,6 +438,7 @@ class DocSync(BaseModel):
     folder_path: str | None = None
     tags: list[str] | None = None
     pending_count: int | None = None
+    processed_count: int | None = None
     snapshot_count: int | None = None
     latest_final_version: int | None = None
     annotations: list[AnnotationOut] | None = None

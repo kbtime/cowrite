@@ -3,12 +3,15 @@ import {computed,nextTick,onBeforeUnmount,onMounted,ref,watch} from 'vue'
 import {useRoute,useRouter} from 'vue-router'
 import Shell from '../components/AppShell.vue'
 import {SourceIcon} from '../source'
-import {errorMessage,request} from '../api'
+import {ApiError,errorMessage,request} from '../api'
 import {keyboardOutlineFocus} from '../outlineFocus'
+import {findModel,loadModelCatalog,routeFields,type ModelCatalog} from '../workbench/models'
 import CoModal from '../workbench/CoModal.vue'
 import CoTagInput from '../workbench/CoTagInput.vue'
 import CoFolderRail from '../workbench/CoFolderRail.vue'
 import CoFolderDrawer from '../workbench/CoFolderDrawer.vue'
+import CoDraftReferences from '../workbench/CoDraftReferences.vue'
+import type {ReadingState} from '../workbench/references'
 import {createFolder,deleteFolder,docsPath,getDocs,getListSync,updateFolder} from '../workbench/api'
 import {listQuery,listState,pageNumbers,validateUpload,type ListState} from '../workbench/list'
 import {createLivePoller} from '../workbench/liveSync'
@@ -22,6 +25,27 @@ const data=ref<Listing|null>(null),loading=ref(false),busy=ref(false),error=ref(
 const create=ref<'manual'|'ai'|null>(null),remove=ref<Summary|null>(null),fileInput=ref<HTMLInputElement|null>(null),modalFileInput=ref<HTMLInputElement|null>(null),results=ref<HTMLElement|null>(null)
 const pagination=ref<HTMLElement|null>(null)
 const title=ref(''),content=ref(''),instruction=ref(''),style=ref(''),words=ref(''),model=ref<Model>('fast'),dragging=ref(false)
+const catalog=ref<ModelCatalog|null>(null),draftModelId=ref(''),suggestOrganization=ref(false),modelLoading=ref(false)
+const draftRoute=computed(()=>findModel(catalog.value,'draft',draftModelId.value))
+const organizeRoute=computed(()=>findModel(catalog.value,'organize'))
+const referencePanel=ref<InstanceType<typeof CoDraftReferences>|null>(null)
+const initialReading:ReadingState={phase:'select',selected:0,planId:null,canDraft:false,confirmConflicts:false}
+const reading=ref<ReadingState>({...initialReading})
+const readingSelection=computed(()=>create.value==='ai'&&reading.value.phase!=='select')
+const draftModalTitle=computed(()=>{
+ if(create.value!=='ai')return '新建文档 / 粘贴 Markdown'
+ return {select:'AI 起草',confirm:'确认通读范围',reading:'通读参考资料',paused:'起草已暂停',ready:'来源清单'}[reading.value.phase]
+})
+let draftingRequest:AbortController|null=null
+async function loadDraftModels(){
+ modelLoading.value=true
+ try {
+  const fresh=await loadModelCatalog()
+  catalog.value=fresh
+  if(create.value==='ai')suggestOrganization.value=fresh.defaults.suggest_organization&&!!findModel(fresh,'organize')?.configured
+ }catch{catalog.value=null}
+ finally{modelLoading.value=false}
+}
 const createFolderId=ref(''),createTags=ref<string[]>([])
 const railCollapsed=ref(false),mobileOrgOpen=ref(false),manualRefreshing=ref(false)
 type RefreshFeedbackTone='success'|'error'
@@ -102,28 +126,59 @@ function toggleTag(name:string) {
 }
 function search() {clearTimeout(searchTimer);searchTimer=setTimeout(()=>void change({q:query.value}),300)}
 function open(doc:Summary){return router.push({path:docRoutePath(doc.id),query:listQuery(state.value)})}
-async function enter(doc:Doc){await router.push({path:docRoutePath(doc.id),query:{page:'1',page_size:String(state.value.page_size)}})}
+async function enter(doc:Doc){await router.push({
+ path:docRoutePath(doc.id),query:{page:'1',page_size:String(state.value.page_size)},
+ state:doc.organization_error?{organizationSuggestionFailed:true}:undefined,
+})}
 function newDocument(kind:'manual'|'ai'){
  title.value='';content.value='';instruction.value='';style.value='';words.value='';error.value=''
  createFolderId.value=state.value.folder_id&&state.value.folder_id!=='unfiled'?state.value.folder_id:''
  createTags.value=[]
  create.value=kind
+ draftModelId.value='';model.value='fast';suggestOrganization.value=false
+ reading.value={...initialReading}
+ if(kind==='ai')void loadDraftModels()
 }
 async function submit() {
- if(busy.value)return
+ if(busy.value||modelLoading.value)return
+ const plan=create.value==='ai'&&reading.value.selected?reading.value.planId:null
+ if(create.value==='ai'&&reading.value.selected&&(!plan||!reading.value.canDraft))return
  busy.value=true;error.value=''
+ const abort=new AbortController()
+ draftingRequest=abort
  const orgFields:{folder_id?:string;tags?:string[]}={}
  if(createFolderId.value)orgFields.folder_id=createFolderId.value
  if(createTags.value.length)orgFields.tags=[...createTags.value]
  try{
   const doc=create.value==='manual'
    ?await request<Doc>(docsPath,{method:'POST',body:{title:title.value,content_md:content.value,...orgFields}})
-   :await request<Doc>(docsPath+'/draft',{method:'POST',body:{title:title.value,model:model.value,instruction:[
+   :await request<Doc>(docsPath+'/draft',{method:'POST',signal:abort.signal,body:{title:title.value,model:model.value,...routeFields(draftRoute.value),
+    reference_plan_id:plan,confirm_reference_conflicts:reading.value.confirmConflicts,
+    suggest_organization:suggestOrganization.value,
+    organize_confirmation:suggestOrganization.value?organizeRoute.value?.confirmation:undefined,instruction:[
     title.value?'标题：'+title.value:'', '需求：'+instruction.value,style.value?'风格：'+style.value:'',words.value?'字数：'+words.value:'',
    ].filter(Boolean).join('\n'),...orgFields}})
   create.value=null;await enter(doc)
- }catch(e){error.value=errorMessage(e)}
- finally{busy.value=false}
+ }catch(e){
+  if(!abort.signal.aborted){
+   error.value=errorMessage(e)
+   if(e instanceof ApiError&&e.code==='model_route_changed')void loadDraftModels()
+  }
+ }
+ finally{busy.value=false;draftingRequest=null}
+}
+function draftAction(){
+ if(create.value!=='ai'||reading.value.selected===0||reading.value.phase==='ready')void submit()
+ else if(reading.value.phase==='select')void referencePanel.value?.preflight()
+ else if(reading.value.phase==='confirm'||reading.value.phase==='paused')void referencePanel.value?.read()
+}
+function closeDraft(){
+ if(busy.value&&reading.value.planId){
+  draftingRequest?.abort()
+  void referencePanel.value?.stop()
+  return
+ }
+ if(!busy.value)create.value=null
 }
 async function upload(files:FileList|File[]|null,opts?:{folder_id?:string;tags?:string[]}) {
  dragging.value=false
@@ -404,12 +459,26 @@ onBeforeUnmount(()=>{unmounted=true;clearRefreshFeedback();poller.stop();control
    @clear-tag="change({tag:''})"
    @clear-all="change({folder_id:'',tag:''})"
   />
-  <CoModal v-if="create" :title="create==='ai'?'AI 起草文档':'新建文档 / 粘贴 Markdown'" @close="!busy&&(create=null)">
-   <form id="co-create" class="co-form" @submit.prevent="submit">
+  <CoModal v-if="create" :title="draftModalTitle" :wide="create==='ai'" :dialog-class="create==='ai'?'co-reference-draft-dialog':undefined" @close="closeDraft">
+   <form id="co-create" class="co-form" @submit.prevent="draftAction">
+    <div v-show="!readingSelection" class="co-form">
     <label>文档标题<input v-model="title" class="co-input" maxlength="300" placeholder="未填写时按正文标题命名"></label>
     <template v-if="create==='ai'"><label>需求说明<textarea v-model="instruction" class="co-input" rows="5" required placeholder="文档用途、读者和需要覆盖的内容"></textarea></label>
      <label>风格提示（可选）<input v-model="style" class="co-input" maxlength="500"></label><label>字数提示（可选）<input v-model="words" class="co-input" maxlength="100"></label>
-     <label>模型<select v-model="model" class="co-input"><option value="fast">快模型</option><option value="reasoning">强推理</option></select></label>
+     <fieldset v-if="catalog?.options.some(option=>option.configured)" class="co-model-choices">
+      <legend>本次使用</legend>
+      <label v-for="option in catalog.options.filter(option=>option.configured)" :key="option.id" class="co-model-choice">
+       <input v-model="draftModelId" type="radio" :value="option.id===catalog.defaults.draft?'':option.id" name="draft-model">
+       <span><strong>{{option.label}}</strong><small>{{option.connection_name}}</small></span>
+       <small v-if="option.id===catalog.defaults.draft">写新稿默认</small><small v-else-if="option.id===draftModelId">仅本次</small>
+      </label>
+      <p v-if="draftRoute?.configured" class="co-muted">写作要求将发送到 {{draftRoute.base_url}}。</p>
+     </fieldset>
+     <label v-else>模型<select v-model="model" class="co-input"><option value="fast">快模型</option><option value="reasoning">强推理</option></select></label>
+     <label v-if="organizeRoute?.configured" class="co-model-toggle">
+      <input v-model="suggestOrganization" type="checkbox">
+      <span><strong>完成后建议标签和分类</strong><small>增加一次 {{organizeRoute.label}} 调用，正文摘录发送到 {{organizeRoute.base_url}}。</small></span>
+     </label>
     </template>
     <label v-else>正文 Markdown（可空白）<textarea v-model="content" class="co-input co-mono" rows="10" placeholder="粘贴 Markdown，或留空开始写作"></textarea></label>
     <label>所属文件夹（可选）
@@ -423,9 +492,22 @@ onBeforeUnmount(()=>{unmounted=true;clearRefreshFeedback();poller.stop();control
      <input ref="modalFileInput" type="file" accept=".md,.markdown,.txt" class="co-file-input" aria-label="按所选目录与标签上传 Markdown" @change="upload(($event.target as HTMLInputElement).files,{folder_id:createFolderId,tags:createTags})">
      <button type="button" class="co-button" :disabled="busy" @click="modalFileInput?.click()"><SourceIcon name="docs-upload"/>或选择本地 .md 按以上目录与标签上传</button>
     </div>
+    </div>
+    <CoDraftReferences v-if="create==='ai'" ref="referencePanel" :folders="folders" :tags="tagSuggestions" :route="draftRoute" @state="reading=$event" @route-changed="loadDraftModels"/>
     <p v-if="error" class="co-alert" role="alert">{{error}}</p><p v-if="busy" role="status">正在{{create==='ai'?'生成初稿，请稍候':'创建文档'}}…</p>
    </form>
-   <template #footer><button class="co-button" :disabled="busy" @click="create=null">取消</button><button type="submit" form="co-create" class="co-button co-primary" :disabled="busy">{{busy?'处理中…':create==='ai'?'生成初稿':'创建文档'}}</button></template>
+   <template #footer>
+    <button v-if="reading.phase==='reading'" type="button" class="co-button" @click="referencePanel?.stop()">停止通读</button>
+    <button v-else-if="busy&&reading.planId" type="button" class="co-button" @click="closeDraft">停止起草</button>
+    <template v-else>
+     <button v-if="readingSelection" type="button" class="co-button" @click="referencePanel?.back()">返回选择</button>
+     <button v-else type="button" class="co-button" :disabled="busy" @click="closeDraft">取消</button>
+     <button type="submit" form="co-create" class="co-button co-primary"
+      :disabled="busy||modelLoading||referencePanel?.loading||(create==='ai'&&!!catalog&&!draftRoute?.configured&&catalog.options.some(option=>option.configured))||(reading.phase==='ready'&&!reading.canDraft)">
+      {{busy?'处理中…':create!=='ai'?'创建文档':reading.phase==='confirm'?'确认并开始通读':reading.phase==='paused'?'重试通读':reading.phase==='ready'?'开始起草':reading.selected?`通读所选 ${reading.selected} 篇`:'开始起草'}}
+     </button>
+    </template>
+   </template>
   </CoModal>
   <CoModal v-if="folderModal" :title="folderModal.mode==='create'?'新建文件夹':'重命名文件夹'" @close="!folderBusy&&(folderModal=null)">
    <form id="co-folder-form" class="co-form" data-folder-modal @submit.prevent="submitFolder">
