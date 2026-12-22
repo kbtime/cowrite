@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { keyboardOutlineFocus } from '../outlineFocus'
 import { SourceIcon } from '../source'
 import { filterTags, highlightTagName, isSameTag, sortTags } from './tagFilter'
@@ -142,6 +142,13 @@ function resetSearch() {
 onMounted(() => {
   if (props.autoFocusSearch) {
     focusSearch()
+  }
+})
+
+onBeforeUnmount(() => {
+  if (isComposingRef.value) {
+    isComposingRef.value = false
+    emit('composingChange', false)
   }
 })
 

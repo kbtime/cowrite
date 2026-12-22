@@ -30,6 +30,10 @@ const triggerRef = ref<HTMLButtonElement | null>(null)
 
 const sortedTags = computed(() => sortTags(props.tags))
 const quickTags = computed(() => buildQuickTags(sortedTags.value, props.selectedTag, props.maxRows))
+const selectedQuickTag = computed(() => quickTags.value.find((item) => item.selected) ?? null)
+const visibleQuickTags = computed(() =>
+  tagsCollapsed.value ? (selectedQuickTag.value ? [selectedQuickTag.value] : []) : quickTags.value,
+)
 const hasCandidateTags = computed(() => props.tags.length > 0)
 const hasSelectedTag = computed(() => props.selectedTag.trim().length > 0)
 
@@ -99,42 +103,44 @@ defineExpose({
         <span>查找全部标签</span>
         <SourceIcon name="docs-right" class="co-tag-picker-trigger-arrow" />
       </button>
+    </template>
 
-      <div v-if="quickTags.length" class="co-folder-list co-rail-tag-list">
-        <div
-          v-for="item in quickTags"
-          :key="item.selected ? `selected:${item.name}` : item.name"
-          class="co-folder-row co-tag-quick-row"
-          :class="{ 'co-folder-active co-tag-quick-row-selected': item.selected }"
+    <div v-if="visibleQuickTags.length" class="co-folder-list co-rail-tag-list">
+      <div
+        v-for="item in visibleQuickTags"
+        :key="item.selected ? `selected:${item.name}` : item.name"
+        class="co-folder-row co-tag-quick-row"
+        :class="{ 'co-folder-active co-tag-quick-row-selected': item.selected }"
+      >
+        <button
+          type="button"
+          class="co-folder-item co-rail-tag-item"
+          :class="{ 'co-current': item.selected }"
+          :aria-pressed="item.selected"
+          :data-tag-pill="item.name"
+          :data-tag-missing="item.missingInScope ? 'true' : undefined"
+          :title="item.name"
+          @click="emit('toggleTag', item.name)"
         >
-          <button
-            type="button"
-            class="co-folder-item co-rail-tag-item"
-            :class="{ 'co-current': item.selected }"
-            :aria-pressed="item.selected"
-            :data-tag-pill="item.name"
-            :data-tag-missing="item.missingInScope ? 'true' : undefined"
-            :title="item.name"
-            @click="emit('toggleTag', item.name)"
-          >
-            <SourceIcon v-if="item.selected" name="check" class="co-tag-check-icon" />
-            <span v-else class="co-tag-prefix" aria-hidden="true">#</span>
-            <span class="co-folder-name">{{ item.name }}</span>
-            <span class="co-folder-count">{{ item.count }}</span>
-          </button>
-          <button
-            v-if="item.selected"
-            type="button"
-            class="co-tag-row-clear"
-            data-tag-clear-inline
-            :aria-label="'清除标签筛选 ' + item.name"
-            @click="emit('clearTag')"
-          >
-            <SourceIcon name="docs-close" />
-          </button>
-        </div>
+          <SourceIcon v-if="item.selected" name="check" class="co-tag-check-icon" />
+          <span v-else class="co-tag-prefix" aria-hidden="true">#</span>
+          <span class="co-folder-name">{{ item.name }}</span>
+          <span class="co-folder-count">{{ item.count }}</span>
+        </button>
+        <button
+          v-if="item.selected"
+          type="button"
+          class="co-tag-row-clear"
+          data-tag-clear-inline
+          :aria-label="'清除标签筛选 ' + item.name"
+          @click="emit('clearTag')"
+        >
+          <SourceIcon name="docs-close" />
+        </button>
       </div>
+    </div>
 
+    <template v-if="!tagsCollapsed">
       <p v-if="!hasCandidateTags && !hasSelectedTag" class="co-rail-empty" data-tag-empty>暂无标签</p>
       <p v-else-if="!hasCandidateTags && hasSelectedTag" class="co-rail-empty" data-tag-empty-scope>
         当前范围内暂无其他标签

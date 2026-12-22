@@ -611,3 +611,351 @@ describe('Docs.vue integration with 96 synthetic docs and 120 tags', () => {
     wrapper.unmount()
   })
 })
+
+describe('Issue #9 review regressions', () => {
+  async function mountDocsWithRoute(initialUrl: string) {
+    sessionState.loaded = true
+    sessionState.authenticated = true
+    sessionState.auth_mode = 'local'
+    sessionState.user = { id: 1, username: 'admin', display_name: '管理员', role: 'admin' }
+
+    const tags = buildSample120Tags()
+    const docs = buildSynthetic96Docs(tags)
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input)
+      if (url.includes('/api/sync')) {
+        return jsonResponse({
+          doc_count: docs.length,
+          max_updated_at: '2026-12-20T09:00:00+00:00',
+          max_sync_version: 1,
+          sync_version_sum: 96,
+          folder_count: 1,
+          folder_max_updated_at: '2026-12-01T00:00:00+00:00',
+        })
+      }
+      return jsonResponse(filterDocsResponse(docs, tags, url))
+    })
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', component: Docs },
+        { path: '/settings', component: { template: '<div />' } },
+      ],
+    })
+    await router.push(initialUrl)
+    await router.isReady()
+
+    const wrapper = mount(RouterView, {
+      attachTo: document.body,
+      global: { plugins: [router] },
+    })
+    await flushPromises()
+    return { wrapper, router, tags }
+  }
+
+  it('keeps active low-frequency tag visible and clearable when only the tag section is collapsed', async () => {
+    setViewport(1440, 900)
+    const { wrapper, router } = await mountDocsWithRoute(
+      '/?folder_id=f_demo&status=pending_review&q=读屏&tag=无障碍走查&page=2',
+    )
+
+    // Collapse ONLY the tag section while keeping the desktop rail expanded
+    const sectionToggle = wrapper.find('[data-tag-section-toggle]')
+    await sectionToggle.trigger('click')
+    await flushPromises()
+
+    expect(sectionToggle.attributes('aria-expanded')).toBe('false')
+    expect(wrapper.find('[data-folder-rail-toggle]').attributes('aria-expanded')).toBe('true')
+    expect(wrapper.find('[data-tag-picker-trigger]').exists()).toBe(false)
+    expect(wrapper.find('[data-active-tag-chip]').exists()).toBe(false)
+
+    const collapsedPills = wrapper.findAll('[data-tag-pill]')
+    expect(collapsedPills).toHaveLength(1)
+    expect(collapsedPills[0].attributes('data-tag-pill')).toBe('无障碍走查')
+    expect(collapsedPills[0].attributes('aria-pressed')).toBe('true')
+    expect(wrapper.find('[data-tag-clear-inline]').exists()).toBe(true)
+
+    // Re-expand: selected tag stays in row 1 without duplication (folder_id=f_demo & q=读屏 has 4 scoped tags)
+    await sectionToggle.trigger('click')
+    await flushPromises()
+    expect(sectionToggle.attributes('aria-expanded')).toBe('true')
+    const expandedPills = wrapper.findAll('[data-tag-pill]')
+    expect(expandedPills).toHaveLength(4)
+    expect(expandedPills[0].attributes('data-tag-pill')).toBe('无障碍走查')
+    expect(wrapper.findAll('[data-tag-pill="无障碍走查"]')).toHaveLength(1)
+
+    // Collapse again and clear tag inline: preserve folder/status/q, reset page=1, keep section collapsed & rail expanded
+    await sectionToggle.trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-tag-clear-inline]').trigger('click')
+    await flushPromises()
+
+    expect(router.currentRoute.value.query.tag).toBeUndefined()
+    expect(router.currentRoute.value.query.folder_id).toBe('f_demo')
+    expect(router.currentRoute.value.query.status).toBe('pending_review')
+    expect(router.currentRoute.value.query.q).toBe('读屏')
+    expect(router.currentRoute.value.query.page).toBe('1')
+    expect(sectionToggle.attributes('aria-expanded')).toBe('false')
+    expect(wrapper.find('[data-folder-rail-toggle]').attributes('aria-expanded')).toBe('true')
+    expect(wrapper.findAll('[data-tag-pill]')).toHaveLength(0)
+
+    wrapper.unmount()
+  })
+
+  it('keeps 1 row when collapsed and restores 5 deduplicated rows when re-expanded with 120 tags', async () => {
+    const wrapper = mount(CoFolderRail, {
+      attachTo: document.body,
+      props: {
+        folders: [SAMPLE_FOLDER],
+        tags: buildSample120Tags(),
+        selectedFolderId: '',
+        selectedTag: '无障碍走查',
+        totalCount: 96,
+        unfiledCount: 80,
+        collapsed: false,
+      },
+    })
+    const toggle = wrapper.find('[data-tag-section-toggle]')
+    await toggle.trigger('click')
+    expect(wrapper.findAll('[data-tag-pill]')).toHaveLength(1)
+    expect(wrapper.find('[data-tag-pill="无障碍走查"]').exists()).toBe(true)
+    expect(wrapper.find('[data-tag-clear-inline]').exists()).toBe(true)
+
+    await toggle.trigger('click')
+    const pills = wrapper.findAll('[data-tag-pill]')
+    expect(pills).toHaveLength(5)
+    expect(pills[0].attributes('data-tag-pill')).toBe('无障碍走查')
+    expect(wrapper.findAll('[data-tag-pill="无障碍走查"]')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('keeps missing-in-scope selected tag visible and clearable when tag section is collapsed', async () => {
+    const wrapper = mount(CoFolderRail, {
+      attachTo: document.body,
+      props: {
+        folders: [SAMPLE_FOLDER],
+        tags: [],
+        selectedFolderId: 'f_demo',
+        selectedTag: '过时标签',
+        totalCount: 96,
+        unfiledCount: 80,
+        collapsed: false,
+      },
+    })
+    await wrapper.find('[data-tag-section-toggle]').trigger('click')
+    expect(wrapper.find('[data-tag-total-count]').text()).toBe('0')
+    expect(wrapper.find('[data-tag-empty-scope]').exists()).toBe(false)
+    const missingPill = wrapper.find('[data-tag-pill="过时标签"]')
+    expect(missingPill.exists()).toBe(true)
+    expect(missingPill.attributes('data-tag-missing')).toBe('true')
+    expect(missingPill.text()).toContain('0')
+    await wrapper.find('[data-tag-clear-inline]').trigger('click')
+    expect(wrapper.emitted('clearTag')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('collapses cleanly with zero rows and no empty text when no tag is selected', async () => {
+    const wrapper = mount(CoFolderRail, {
+      attachTo: document.body,
+      props: {
+        folders: [SAMPLE_FOLDER],
+        tags: [],
+        selectedFolderId: '',
+        selectedTag: '',
+        totalCount: 96,
+        unfiledCount: 80,
+        collapsed: false,
+      },
+    })
+    await wrapper.find('[data-tag-section-toggle]').trigger('click')
+    expect(wrapper.findAll('[data-tag-pill]')).toHaveLength(0)
+    expect(wrapper.find('[data-tag-picker-trigger]').exists()).toBe(false)
+    expect(wrapper.find('[data-tag-empty]').exists()).toBe(false)
+    expect(wrapper.find('[data-tag-empty-scope]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps active-tag-chip clear path when the entire desktop rail is collapsed', async () => {
+    setViewport(1440, 900)
+    const { wrapper, router } = await mountDocsWithRoute('/?folder_id=f_demo&status=pending_review&q=读屏&tag=无障碍走查')
+
+    await wrapper.find('[data-folder-rail-toggle]').trigger('click')
+    await flushPromises()
+    const chip = wrapper.find('[data-active-tag-chip]')
+    expect(chip.exists()).toBe(true)
+    expect(chip.text()).toContain('无障碍走查')
+    await chip.trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.query.tag).toBeUndefined()
+    expect(router.currentRoute.value.query.folder_id).toBe('f_demo')
+    expect(router.currentRoute.value.query.status).toBe('pending_review')
+    expect(router.currentRoute.value.query.q).toBe('读屏')
+    wrapper.unmount()
+  })
+
+  it.each([
+    [390, 844, 5],
+    [320, 568, 2],
+  ])('keeps single selected row without duplication when mobile drawer tag section collapses at %ix%i', async (w, h, expandedCount) => {
+    setViewport(w, h)
+    const wrapper = mount(CoFolderDrawer, {
+      attachTo: document.body,
+      props: {
+        folders: [SAMPLE_FOLDER],
+        tags: buildSample120Tags(),
+        selectedFolderId: '',
+        selectedTag: '无障碍走查',
+        totalCount: 96,
+        unfiledCount: 80,
+      },
+    })
+    await flushPromises()
+    expect(document.body.querySelectorAll('[data-tag-pill]')).toHaveLength(expandedCount)
+    expect(document.body.querySelectorAll('[data-tag-pill="无障碍走查"]')).toHaveLength(1)
+
+    document.body.querySelector<HTMLButtonElement>('[data-tag-section-toggle]')!.click()
+    await flushPromises()
+    expect(document.body.querySelectorAll('[data-tag-pill]')).toHaveLength(1)
+    expect(document.body.querySelectorAll('[data-tag-pill="无障碍走查"]')).toHaveLength(1)
+    expect(document.body.querySelector('[data-tag-clear-inline]')).not.toBeNull()
+    document.body.querySelector<HTMLButtonElement>('[data-tag-clear-inline]')!.click()
+    expect(wrapper.emitted('clearTag')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('blocks Escape while actively composing, then allows Escape after returning to directory without compositionend', async () => {
+    setViewport(390, 844)
+    const wrapper = mount(CoFolderDrawer, {
+      attachTo: document.body,
+      props: {
+        folders: [SAMPLE_FOLDER],
+        tags: buildSample120Tags(),
+        selectedFolderId: '',
+        selectedTag: '',
+        totalCount: 96,
+        unfiledCount: 80,
+      },
+    })
+    await flushPromises()
+    document.body.querySelector<HTMLButtonElement>('[data-tag-picker-trigger]')!.click()
+    await flushPromises()
+
+    const search = document.body.querySelector<HTMLInputElement>('[data-tag-picker-search]')!
+    search.dispatchEvent(new Event('compositionstart'))
+    await flushPromises()
+
+    // While actively composing in picker, Escape must NOT close
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect(wrapper.emitted('close')).toBeUndefined()
+
+    // Return to directory WITHOUT firing compositionend
+    document.body.querySelector<HTMLButtonElement>('[data-tag-picker-back]')!.click()
+    await flushPromises()
+
+    // Escape MUST now close the drawer
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect(wrapper.emitted('close')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('allows backdrop click to close after returning to directory without compositionend', async () => {
+    setViewport(390, 844)
+    const wrapper = mount(CoFolderDrawer, {
+      attachTo: document.body,
+      props: {
+        folders: [SAMPLE_FOLDER],
+        tags: buildSample120Tags(),
+        selectedFolderId: '',
+        selectedTag: '',
+        totalCount: 96,
+        unfiledCount: 80,
+      },
+    })
+    await flushPromises()
+    document.body.querySelector<HTMLButtonElement>('[data-tag-picker-trigger]')!.click()
+    await flushPromises()
+
+    const search = document.body.querySelector<HTMLInputElement>('[data-tag-picker-search]')!
+    search.dispatchEvent(new Event('compositionstart'))
+    document.body.querySelector<HTMLButtonElement>('[data-tag-picker-back]')!.click()
+    await flushPromises()
+
+    const backdrop = document.body.querySelector<HTMLElement>('.co-drawer-backdrop')!
+    backdrop.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushPromises()
+    expect(wrapper.emitted('close')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('does not inherit stale composing state when re-entering picker after returning without compositionend', async () => {
+    setViewport(390, 844)
+    const wrapper = mount(CoFolderDrawer, {
+      attachTo: document.body,
+      props: {
+        folders: [SAMPLE_FOLDER],
+        tags: buildSample120Tags(),
+        selectedFolderId: '',
+        selectedTag: '',
+        totalCount: 96,
+        unfiledCount: 80,
+      },
+    })
+    await flushPromises()
+    document.body.querySelector<HTMLButtonElement>('[data-tag-picker-trigger]')!.click()
+    await flushPromises()
+    document.body.querySelector<HTMLInputElement>('[data-tag-picker-search]')!.dispatchEvent(new Event('compositionstart'))
+    document.body.querySelector<HTMLButtonElement>('[data-tag-picker-back]')!.click()
+    await flushPromises()
+
+    // Re-enter picker: fresh input is NOT composing, so Escape and backdrop must close
+    document.body.querySelector<HTMLButtonElement>('[data-tag-picker-trigger]')!.click()
+    await flushPromises()
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect(wrapper.emitted('close')).toHaveLength(1)
+
+    const backdrop = document.body.querySelector<HTMLElement>('.co-drawer-backdrop')!
+    backdrop.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushPromises()
+    expect(wrapper.emitted('close')).toHaveLength(2)
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['close button', '[data-modal-close]'],
+    ['done button', '[data-drawer-done]'],
+  ])('closes cleanly via %s mid-composition and reopens without stale composing state', async (_label, selector) => {
+    setViewport(390, 844)
+    const { wrapper } = await mountDocsWithRoute('/')
+
+    // First open: start composition and explicitly close
+    await wrapper.find('[data-mobile-org-trigger]').trigger('click')
+    await flushPromises()
+    document.body.querySelector<HTMLButtonElement>('.co-folder-drawer-dialog [data-tag-picker-trigger]')!.click()
+    await flushPromises()
+    document.body.querySelector<HTMLInputElement>('[data-tag-picker-search]')!.dispatchEvent(new Event('compositionstart'))
+    document.body.querySelector<HTMLButtonElement>(selector)!.click()
+    await flushPromises()
+    expect(document.body.querySelector('.co-folder-drawer-dialog')).toBeNull()
+
+    // Reopen: Escape closes cleanly
+    await wrapper.find('[data-mobile-org-trigger]').trigger('click')
+    await flushPromises()
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    await flushPromises()
+    expect(document.body.querySelector('.co-folder-drawer-dialog')).toBeNull()
+
+    // Reopen again: backdrop click closes cleanly
+    await wrapper.find('[data-mobile-org-trigger]').trigger('click')
+    await flushPromises()
+    document.body.querySelector<HTMLElement>('.co-drawer-backdrop')!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    await flushPromises()
+    expect(document.body.querySelector('.co-folder-drawer-dialog')).toBeNull()
+
+    wrapper.unmount()
+  })
+})

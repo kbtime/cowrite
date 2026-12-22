@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import {computed,onBeforeUnmount,onMounted,ref} from 'vue'
+import {computed,onBeforeUnmount,onMounted,ref,watch} from 'vue'
 import {SourceIcon} from '../source'
 import CoModal from './CoModal.vue'
 import CoTagPickerList from './CoTagPickerList.vue'
@@ -33,6 +33,27 @@ const emit=defineEmits<{
 
 const drawerView=ref<'main'|'picker'>('main')
 const pickerComposing=ref(false)
+const pickerListRef=ref<InstanceType<typeof CoTagPickerList>|null>(null)
+
+function openPicker(){
+ pickerComposing.value=false
+ drawerView.value='picker'
+}
+function backToDirectory(){
+ pickerComposing.value=false
+ drawerView.value='main'
+}
+function onPickerComposingChange(composing:boolean){
+ pickerComposing.value=drawerView.value==='picker'?composing:false
+}
+function canCloseDrawer():boolean{
+ if(drawerView.value!=='picker')return true
+ if(!pickerListRef.value)return true
+ return !(pickerComposing.value&&pickerListRef.value.isComposing())
+}
+watch(drawerView,()=>{
+ pickerComposing.value=false
+})
 const viewportWidth=ref(typeof window!=='undefined'?(window.visualViewport?.width??window.innerWidth):390)
 const viewportHeight=ref(typeof window!=='undefined'?(window.visualViewport?.height??window.innerHeight):844)
 const viewportOffsetTop=ref(typeof window!=='undefined'?(window.visualViewport?.offsetTop??0):0)
@@ -84,6 +105,7 @@ onMounted(()=>{
 })
 
 onBeforeUnmount(()=>{
+ pickerComposing.value=false
  window.removeEventListener('resize',updateViewport)
  window.visualViewport?.removeEventListener('resize',updateViewport)
  window.visualViewport?.removeEventListener('scroll',updateViewport)
@@ -96,12 +118,12 @@ onBeforeUnmount(()=>{
   :dialog-class="dialogClass"
   :backdrop-style="backdropStyle"
   :dialog-style="dialogStyle"
-  :can-close="()=>!pickerComposing"
+  :can-close="canCloseDrawer"
   @close="emit('close')"
  >
   <template #header>
    <div v-if="drawerView==='picker'" class="co-drawer-picker-head">
-    <button type="button" class="co-drawer-back-btn" data-tag-picker-back @click="drawerView='main'">
+    <button type="button" class="co-drawer-back-btn" data-tag-picker-back @click="backToDirectory">
      <SourceIcon name="chevron-left"/><span>返回</span>
     </button>
     <h2>选择标签</h2>
@@ -144,7 +166,7 @@ onBeforeUnmount(()=>{
      :selected-tag="selectedTag"
      :max-rows="maxQuickTags"
      :compact="isCompactDrawer"
-     @open-picker="drawerView='picker'"
+     @open-picker="openPicker"
      @toggle-tag="emit('toggleTag',$event)"
      @clear-tag="emit('clearTag')"
     />
@@ -153,12 +175,13 @@ onBeforeUnmount(()=>{
 
   <CoTagPickerList
    v-else
+   ref="pickerListRef"
    :tags="tags"
    :selected-tag="selectedTag"
    :auto-focus-search="false"
    :enable-keyboard-nav="true"
    @select="(name)=>emit('toggleTag',name)"
-   @composing-change="pickerComposing=$event"
+   @composing-change="onPickerComposingChange"
   />
 
   <template #footer>
