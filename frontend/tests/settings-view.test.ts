@@ -2,12 +2,28 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { describe, expect, it, vi } from 'vitest'
 import { createRouter, createWebHistory } from 'vue-router'
 import Settings from '../src/views/Settings.vue'
+import CoModelSettings from '../src/workbench/CoModelSettings.vue'
 
 vi.mock('../src/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/api')>()
   return {
     ...actual,
     request: vi.fn(async (url: string) => {
+      if (url === '/api/settings/models') {
+        return { connections: [], options: [], defaults: { draft:'legacy:fast', revise:'legacy:fast', organize:'legacy:fast' } }
+      }
+      if (url.startsWith('/api/settings/models/usage')) {
+        return {
+          items: [{
+            id:1,purpose:'organize',connection_name:'Synthetic',configured_model:'legacy-strong-v2',
+            reported_model:null,one_time:false,started_at:'2026-12-21T00:00:00Z',status:'succeeded',
+            input_tokens:42,output_tokens:null,billed_amount:null,billed_currency:null,
+            estimated_amount:null,estimated_currency:null,
+          }],
+          costs:[],next_before:null,acceptance:{submitted:0,accepted:0},
+          totals:{calls:1,input_tokens:42,output_tokens:null,unknown_usage:1,unknown_cost:1},
+        }
+      }
       if (url === '/api/settings/llm') {
         return {
           configured: true,
@@ -47,6 +63,23 @@ vi.mock('../src/api', async (importOriginal) => {
 })
 
 describe('Settings view', () => {
+  it('shows partial tokens and unknown cost explicitly in the summary and usage drawer', async () => {
+    const wrapper = mount(CoModelSettings)
+    try {
+      await flushPromises()
+      expect(wrapper.text()).toContain('1 次用量不完整')
+      expect(wrapper.text()).toContain('已知费用未知')
+      await wrapper.findAll('button').find(button=>button.text().includes('查看明细'))!.trigger('click')
+      await flushPromises()
+      const details = document.querySelector('[aria-label="用量与费用"]')?.textContent
+      expect(details).toContain('输入 42')
+      expect(details).toContain('输出 未知')
+      expect(details).toContain('费用未知')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('renders masked LLM key without echoing secret and displays token table in tab 2', async () => {
     const router = createRouter({
       history: createWebHistory(),

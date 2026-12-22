@@ -515,7 +515,9 @@ async def auto_tag_doc(
         read_doc_context
     )
     with model_usage.record(settings, clock, route):
-        suggested = await llm_client.suggest_tags(route.config, title, content_md, existing_tags)
+        suggested = await llm_client.suggest_tags(
+            route.config, title, content_md, existing_tags, model_name=route.model
+        )
     if not suggested:
         return {
             "tags": json.loads(raw_tags or "[]"),

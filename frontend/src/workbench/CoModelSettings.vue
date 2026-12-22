@@ -151,6 +151,9 @@ onMounted(() => { void action(refresh); void loadUsage() })
       <div>已知用量<strong>{{knownTokens}}</strong></div>
       <div>已知费用<strong v-if="!usage.costs.length">未知</strong><p v-for="cost in usage.costs" :key="cost.kind+cost.currency">{{cost.currency}} {{cost.amount}} {{cost.kind==='actual'?'实际':'估算'}}</p></div>
     </div>
+    <p v-if="usage&&(usage.totals.unknown_usage||usage.totals.unknown_cost)" class="co-muted">
+      {{usage.totals.unknown_usage}} 次用量不完整 · {{usage.totals.unknown_cost}} 次费用未知
+    </p>
   </section>
   <p v-else-if="error" class="cw-alert" role="alert">{{error}}</p>
   <CoModal v-if="form" :title="form.id?'编辑连接与模型':'添加连接'" drawer @close="form=null">

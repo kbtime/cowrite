@@ -177,6 +177,8 @@ async def suggest_tags(
     title: str,
     content_md: str,
     existing_tags: list[str],
+    *,
+    model_name: str | None = None,
 ) -> list[str]:
     if not llm_cfg.configured:
         raise ApiError(503, "llm_unconfigured", "AI 自动打标尚未配置，请先前往「设置 → AI 模型配置」填写或手动添加标签")
@@ -201,7 +203,7 @@ async def suggest_tags(
                 llm_cfg.base_url.rstrip("/") + "/chat/completions",
                 headers={"Authorization": "Bearer " + llm_cfg.api_key},
                 json={
-                    "model": llm_cfg.fast_model,
+                    "model": model_name or llm_cfg.fast_model,
                     "messages": [
                         {"role": "system", "content": prompt},
                         {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},

@@ -23,7 +23,7 @@ def fake_provider(*, status=200, cost=None):
             if cost:
                 output["usage"]["cost"] = cost
             self.send_response(status)
-            if request["stream"]:
+            if request.get("stream", False):
                 text = (
                     '{"mode":"full_doc","text":"Polished synthetic paragraphs.","note":"Synthetic change"}\n'
                     if request["model"] == "polish-model"
