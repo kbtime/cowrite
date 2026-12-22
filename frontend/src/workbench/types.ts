@@ -28,15 +28,25 @@ export interface Annotation {
 export interface Patch {
   revision?: number
   content_revision?: number
+  sync_version?: number
   title?: string
   content_md?: string
   canonical_base_md?: string
   doc_json?: Record<string, unknown> | null
   status?: DocStatus
+  confirm_pending?: boolean
   commit_baseline?: boolean
   folder_id?: string | null
   folder_path?: string | null
   tags?: string[] | null
+}
+
+export interface DocStatusPatch {
+  status: DocStatus
+  revision?: number
+  content_revision?: number
+  sync_version?: number
+  confirm_pending?: boolean
 }
 
 export interface ManualDiff {
@@ -106,6 +116,7 @@ export interface Summary {
   sync_version: number
   open_count: number
   pending_count: number
+  latest_final_version?: number | null
   review_url: string
   created_at: string
   updated_at: string
@@ -168,6 +179,7 @@ export interface DocSync {
   tags: string[] | null
   pending_count: number | null
   snapshot_count: number | null
+  latest_final_version?: number | null
   annotations: Annotation[] | null
 }
 

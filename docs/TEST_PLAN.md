@@ -50,4 +50,10 @@
 - **继续修订、二次定稿与下载防冒充**：覆盖修改标题/正文/富文本/批注/提案回到 `revising` 而改标签/目录保持 `finalized`、草稿不覆盖旧定稿、二次定稿保留旧版、恢复历史先备份且回到 `revising`；覆盖未定稿、普通历史（`initial`/`manual`/`before_*`）、跨文档定稿 ID 返回 `404 final_not_found`；覆盖密码模式与本机模式下管理员 Cookie、`docs:read`/`docs:write` Token 与未登录的权限矩阵、`strip_marks=1|0`、危险文件名清洗与 `BASE_PATH=/cowrite` 子路径。
 - **旧版留存迁移**：构造仅含 `0001_init.sql` 的合成旧库，验证幂等前向 SQL 迁移 `0002_finalize_snapshots.sql` 留存 `summary='旧版定稿留存'`、不改动旧正文、记录真实留存时间而非过去签认时间，且重复执行不重复插入。
 - **CLI 与资产校验**：覆盖 `cowrite pull --final`（含 `-o`、`--force`、`--keep-marks`、`--stdout`、`--json`、子路径），验证服务端 `404 final_not_found` 时直接报错退出且绝不静默回退 `/download` 或写入文件；覆盖 `cowrite read` 展示与透出 `latest_final_version`；校验 `cli/` 与 `backend/app/cli_assets/` 三对文件 SHA-256 逐字节一致。
-- **范围说明**：本阶段仅完成后端、迁移、CLI 与文档，前端界面交互及 `1440/1024/390/320` 视口验收留待后续 UI 任务。
+- **范围说明**：后端、迁移、CLI 已完成专项测试；前端已完成工作台精简工具栏、确认定稿闭环、只读定稿态与历史筛选下载的 Vitest 回归覆盖（`finalize-workbench.test.ts` 及受影响用例）。真实浏览器全链路及 `1440/1024/390/320` 视口视觉与触控热区实测由独立 QA 统一执行。
+
+## 7. 工作台确认定稿与精简工具栏前端回归（Vitest）
+
+- **定稿闭环与防错**：覆盖标题与源码 300ms 缓冲输入先 flush + 串行保存后定稿、连续点击防重、保存失败/冲突/远端新正文阻断定稿、待处理项弹窗展示服务器 `pending_count`/`open_count`/`proposed_count` 与取消/确认（固化 `content_revision` + `sync_version` + `confirm_pending: true`，不修改批注）、确认期间 `sync_conflict` 取消不自动补签。
+- **状态与只读保护**：覆盖状态菜单不含单独「已定稿」、展示真实 `latest_final_version`（含超三位 `v1234` 与不误用 `snapshot_count`）、定稿后「编辑」变「正文」且标题/源码/修订栏只读可查看复制、引导「继续修订」、`/sync` 同步最近定稿号以及远端定稿时保护本地未保存稿。
+- **工具栏、历史与子路径**：覆盖长标题/长自定义 Agent 来源/8 标签、「更多」桌面浮层与手机抽屉（复制链接规范 `BASE_PATH/doc/<id>`、复制纯净 MD、下载 `.md`、同步刷新）、`Esc` 仅键盘态还焦点与点外关闭、`CoTagInput` 中文组词保护、历史抽屉「全部/仅定稿」筛选、旧版定稿留存标注与仅定稿显示 `下载 vN`（含 `/cowrite` 子路径）。

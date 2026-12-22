@@ -3,9 +3,11 @@ import { apiUrl } from './runtimeConfig'
 export class ApiError extends Error {
   status: number
   code?: string
+  data: Record<string, unknown>
   constructor(status: number, body: Record<string, unknown> = {}) {
     super(String(body.message || body.detail || `请求失败 (${status})`))
     this.status = status
+    this.data = body
     this.code =
       typeof body.error === 'string'
         ? body.error

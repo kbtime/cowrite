@@ -64,6 +64,7 @@ function addFromText(raw:string) {
 }
 
 function onKeydown(event:KeyboardEvent) {
+ if(event.isComposing||event.keyCode===229)return
  if(event.key==='Enter'||event.key===','||event.key==='，'){
   if(!draft.value.trim())return
   event.preventDefault()

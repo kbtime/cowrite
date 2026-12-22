@@ -631,7 +631,8 @@ describe('#14: partial metadata updates never skip intermediate Bot proposals', 
         const method = init?.method || 'GET'
         if (method === 'GET' && url.endsWith('/api/docs/doc_1')) return jsonResponse(serverDoc)
         if (method === 'PATCH' && url.endsWith('/status')) {
-          serverDoc = { ...serverDoc, status: 'finalized', sync_version: 7, annotations: [botAnn] }
+          const body = JSON.parse(String(init?.body || '{}'))
+          serverDoc = { ...serverDoc, status: body.status || 'pending_review', sync_version: 7, annotations: [botAnn] }
           return jsonResponse(serverDoc)
         }
         if (method === 'POST' && url.endsWith('/auto-tag')) {
@@ -673,13 +674,17 @@ describe('#14: partial metadata updates never skip intermediate Bot proposals', 
     vm.controller.edit({ md: '本地未保存修改' })
 
     // Bot pushed at sync=6, user changes status at sync=7 -> ann_bot merged & marked unread while local edit intact
-    await wrapper.find('[data-doc-status-select]').setValue('finalized')
+    await wrapper.find('[data-doc-status-trigger]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-doc-status-option="pending_review"]').trigger('click')
     await flushPromises()
     expect(vm.controller.state.doc.annotations.map((a) => a.id)).toContain('ann_bot')
     expect(wrapper.find('[data-incoming-proposal-hint]').exists()).toBe(true)
     expect(vm.controller.state.md).toBe('本地未保存修改')
 
     // Auto-tag bumps sync to 8 without skipping sync cursor
+    await wrapper.find('[data-doc-tags-trigger]').trigger('click')
+    await flushPromises()
     await wrapper.find('[data-auto-tag-btn]').trigger('click')
     await flushPromises()
     expect(vm.controller.state.doc.tags).toEqual(['新标签'])
