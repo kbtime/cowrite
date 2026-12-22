@@ -218,6 +218,9 @@ def _option(route, label):
         "base_url": route.config.base_url,
         "configured": route.config.configured,
         "confirmation": route.confirmation,
+        "currency": route.currency,
+        "input_price": str(route.input_price) if route.input_price is not None else None,
+        "output_price": str(route.output_price) if route.output_price is not None else None,
     }
 
 

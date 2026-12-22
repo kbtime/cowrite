@@ -231,6 +231,8 @@ class Draft(Input):
     model_confirmation: str | None = Field(default=None, min_length=64, max_length=64)
     suggest_organization: bool = False
     organize_confirmation: str | None = Field(default=None, min_length=64, max_length=64)
+    reference_plan_id: str | None = Field(default=None, min_length=1, max_length=100)
+    confirm_reference_conflicts: bool = False
     folder_id: str | None = Field(default=None, max_length=100)
     folder_path: str | None = Field(default=None, max_length=200)
     tags: list[str] = Field(default_factory=list)
@@ -418,6 +420,7 @@ class Doc(DocSummary):
     processed_count: int = 0
     organization_suggestion: dict[str, Any] | None = None
     organization_error: str | None = None
+    reference_source_count: int = 0
     undo_snapshot_id: str | None = None
 
 

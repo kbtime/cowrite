@@ -10,7 +10,7 @@ from typing import Literal
 from uuid import uuid4
 
 from app.core.mark_semantics import resolve_mark_semantics_map
-from app.docs import document, markdown_json
+from app.docs import document, markdown_json, references
 from app.docs import revision_history as history
 from app.docs.schemas import (
     MAX_TAGS,
@@ -584,6 +584,9 @@ def detail(db, doc_id: str, settings, *, undo_snapshot_id: str | None = None) ->
         "annotations": _annotations_with_history(db, doc_id),
         "processed_count": history.processed_count(db, doc_id),
         "organization_suggestion": organization_suggestion(db, row),
+        "reference_source_count": db.execute(
+            "SELECT count(*) FROM doc_reference_sources WHERE draft_id=?", (doc_id,)
+        ).fetchone()[0],
         "snapshot_count": db.execute("SELECT COUNT(*) FROM doc_snapshots WHERE doc_id=?", (doc_id,)).fetchone()[0],
         "undo_snapshot_id": undo_snapshot_id,
     }
@@ -864,7 +867,18 @@ def normalize_doc_source_meta(
     return meta
 
 
-def create(db, body: Create, source, settings, clock, *, token_name: str = "", actor=None, llm_call_id=None) -> dict:
+def create(
+    db,
+    body: Create,
+    source,
+    settings,
+    clock,
+    *,
+    token_name: str = "",
+    actor=None,
+    llm_call_id=None,
+    reference_claim: tuple[str, int, str] | None = None,
+) -> dict:
     title = body.title.strip()
     if not title:
         _, body_md = markdown_json.extract_frontmatter(body.content_md)
@@ -905,6 +919,8 @@ def create(db, body: Create, source, settings, clock, *, token_name: str = "", a
             event.llm_call_id = llm_call_id
         event.items.append(history.Item("create", {"source_type": source, "title": title}))
         event.append(db, None, row, now)
+        if reference_claim is not None:
+            references.finish_draft(db, clock, *reference_claim, doc_id)
         db.commit()
     except BaseException:
         db.rollback()

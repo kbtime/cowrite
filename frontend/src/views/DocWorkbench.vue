@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import {findModel,loadModelCatalog,routeFields,type ModelCatalog,type ModelChoice} from '../workbench/models'
+import CoReferencePreview from '../workbench/CoReferencePreview.vue'
+import {referencePurpose,type ReferenceSource} from '../workbench/references'
 import {computed,nextTick,onBeforeUnmount,onMounted,reactive,ref,shallowRef,watch} from 'vue'
 import {onBeforeRouteLeave,onBeforeRouteUpdate,useRoute,useRouter} from 'vue-router'
 import Shell from '../components/AppShell.vue'
@@ -69,6 +71,17 @@ const annotationDialog=ref(false),annotationKind=ref<'modify'|'delete'|'insert'>
 const modelCatalog=ref<ModelCatalog|null>(null)
 const organizeConfirm=ref<ReturnType<typeof findModel>>(undefined)
 const organizationPrompt=ref(false),applySuggestedTags=ref(true),applySuggestedFolder=ref(false)
+const sourceDrawer=ref(false),sourceError=ref(''),sourceList=ref<(ReferenceSource&{part_count:number})[]>([])
+const sourcePreview=ref<ReferenceSource|null>(null)
+async function showSources(){
+ const docId=state.value?.doc.id
+ if(!docId)return
+ sourceList.value=[];sourceError.value='';sourceDrawer.value=true
+ try{
+  const result=await request<{items:(ReferenceSource&{part_count:number})[]}>(docPath(docId)+'/reference-sources')
+  if(state.value?.doc.id===docId)sourceList.value=result.items
+ }catch(cause){if(state.value?.doc.id===docId)sourceError.value=errorMessage(cause)}
+}
 const metaFolders=ref<Folder[]>([]),metaTags=ref<string[]>([]),metaBusy=ref(false),autoTagBusy=ref(false),foldersLoaded=ref(false),tagsLoaded=ref(false)
 let cleanCopyTimer:ReturnType<typeof setTimeout>|undefined
 
@@ -1402,6 +1415,10 @@ function showHistory(){closePopover(false);flush();history.value=true}
     <span>AI 提议了标签和分类</span>
     <button type="button" class="co-button" @click="organizationPrompt=true;applySuggestedTags=true;applySuggestedFolder=false">查看建议</button>
    </div>
+   <div v-if="state.doc.reference_source_count" class="co-undo-banner">
+    <span>起草参考 {{state.doc.reference_source_count}} 篇定稿</span>
+    <button type="button" class="co-button" @click="showSources">来源清单</button>
+   </div>
    <div v-if="lastUndo&&!isFinalized" class="co-undo-banner" data-undo-banner role="status">
     <span class="co-undo-text"><SourceIcon name="docs-done"/><span>{{lastUndo.label}}</span></span>
     <div class="co-undo-actions">
@@ -1461,6 +1478,16 @@ function showHistory(){closePopover(false);flush();history.value=true}
     <CoRevisionPane ref="mobilePane" compact :model-catalog="modelCatalog" :doc="state.doc" :diffs="diffs" :busy="state.busy" :streaming="state.streaming" :conflict="state.conflict" :readonly="isFinalizedReadOnly" :active="active" :has-selection="hasSelection" :locate-blocked="hasLocalUnsaved||syncState==='reconnecting'" :unread-ids="unreadProposalSet" :skipped-hunks-map="sharedSkippedHunks" :unselected-hunks-map="sharedUnselectedHunks" :full-doc-plans-cache="sharedFullDocPlans" @locate="locate" @locate-range="locateRange" @locate-diff="locateDiff" @undo="undo" @baseline="confirmBaseline=true" @save="annotationPatch" @revise="revise" @polish="polish" @remove="deleteAnnotation=$event" @accept="decide($event,'accept')" @partial-accept="partialAccept" @reject="decide($event,'reject')" @batch="batch" @reanchor="reanchor" @copy="copy" @handwrite="handwrite" @annotate="annotate()" @mark-read="markProposalRead" @resume-revising="resumeRevising"/>
    </CoModal>
    <CoHistory v-if="history" :controller="controller" :finalize-busy="finalizeBusy" @close="history=false" @restored="lastUndo=null"/>
+   <CoModal v-if="sourceDrawer" title="来源清单" drawer @close="sourceDrawer=false">
+    <p v-if="sourceError" class="co-alert" role="alert">{{sourceError}}</p>
+    <p v-else-if="!sourceList.length" class="co-muted" role="status">正在读取来源…</p>
+    <article v-for="source in sourceList" :key="source.position" class="co-ref-source">
+     <strong>{{source.title}} · v{{source.version_no}}</strong>
+     <p class="co-muted">{{new Date(source.finalized_at).toLocaleString()}} 定稿 · {{referencePurpose(source.purpose)}} · {{source.part_count}} 段</p>
+     <button type="button" class="co-text-button" @click="sourcePreview=source">查看原文</button>
+    </article>
+   </CoModal>
+   <CoReferencePreview v-if="sourcePreview" :doc-id="sourcePreview.doc_id" :snapshot-id="sourcePreview.snapshot_id" @close="sourcePreview=null"/>
    <CoModal v-if="organizeConfirm" title="AI 补标" @close="organizeConfirm=undefined">
     <p>将额外调用一次 {{organizeConfirm.label}}，发送标题和正文摘录到 {{organizeConfirm.base_url}}。</p>
     <template #footer><button class="co-button" type="button" @click="organizeConfirm=undefined">取消</button><button class="co-button co-primary" type="button" data-confirm-auto-tag :disabled="locked" @click="runAutoTag">确认补标</button></template>

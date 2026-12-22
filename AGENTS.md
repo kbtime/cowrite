@@ -1,6 +1,6 @@
 # CoWrite（双写）项目开发宪法（AGENTS.md）
 
-本项目是「双写（CoWrite）」独立开源仓（Apache-2.0，v1.0.0）：面向人机协同审阅与修订 Markdown 文档的轻量级工作台（FastAPI + SQLite WAL + Vue 3 + TipTap + 零依赖 Python CLI）。
+本项目是「双写（CoWrite）」独立开源仓（Apache-2.0）：面向人机协同审阅与修订 Markdown 文档的轻量级工作台（FastAPI + SQLite WAL + Vue 3 + TipTap + 零依赖 Python CLI）。
 
 ## 1. 目录与架构边界
 
@@ -59,6 +59,7 @@ grep -rnEi "${COWRITE_DENY_PATTERN:?set deny pattern}" . \
 - 管理员密码使用 stdlib `hashlib.scrypt` 加盐哈希 + 恒时校验；首次初始化仅允许空库执行，已初始化返 `409`。
 - Agent Token 前缀 `cw_`，`secrets.token_urlsafe(32)` 生成，数据库仅存 SHA-256 hex；Scope 仅支持 `docs:read` 与 `docs:write`。
 - LLM `api_key` 经 `APP_SECRET_KEY`（未配时自动生成 32 字节密钥存 `DATA_DIR/.secret_key` `0600`）派生的 Fernet 加密落库；`GET /api/settings/llm` 永不回显明文。
+- 内置模型按起草、改写、标签与分类选路，变更连接地址须重新提供密钥。用量按实际请求记账，估算与实际费用分币种，缺失量保持未知。
 - Cookie `cowrite_session` 强制 `HttpOnly` + `SameSite=Lax`；写操作校验 `X-Requested-With: cowrite`（或同源 Origin/Referer），Bot Token 仅限双鉴权接口。
 - OIDC 白名单 `OIDC_ALLOWED_SUBS` / `OIDC_ALLOWED_EMAILS` 全空时必须 fail-closed 拒绝登录。
 - Docker 镜像以非 root UID/GID `10001:10001` 运行，默认 `COWRITE_AUTH_MODE=password`。
@@ -75,6 +76,7 @@ grep -rnEi "${COWRITE_DENY_PATTERN:?set deny pattern}" . \
 ## 8. 文档组织与协同红线
 
 - 文件夹最多 2 级，仅限管理员在网页端手动新建/重命名/删除；Bot `folder_path` 仅匹配已有目录，未命中返 `400 folder_not_found`。
+- 参考起草仅由管理员主动选择和通读定稿。所选版本、接收服务或完整性发生变化时，须重新核对后才能生成独立草稿。
 - 标签去重最多 8 个；异步 AI 自动打标写前二次校验 `tags_json == '[]'` 且仅自增 `sync_version`，不污染正文 `content_revision`。
 - 发给外部 Agent 的接入 Prompt 严格遵守单一事实源（SSOT）：只留 4 行极简自举引导，不把 `README.md` 内容复读进 Prompt，绝不包含明文 Token。
 - 变更 CLI 前须同步 `cli/` 与 `backend/app/cli_assets/` 并保持 SHA-256 完全一致。

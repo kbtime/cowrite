@@ -17,6 +17,9 @@ export interface ModelOption {
   base_url: string
   configured: boolean
   confirmation: string
+  currency?: string | null
+  input_price?: string | null
+  output_price?: string | null
 }
 
 export interface ConnectionModel {

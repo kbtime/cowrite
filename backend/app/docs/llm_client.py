@@ -17,10 +17,11 @@ _AUTO_TAG_MAX_RESPONSE_BYTES = 64 * 1024
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
 
 
-async def generate(llm_cfg: EffectiveLLMConfig, payload: dict):
+async def generate(llm_cfg: EffectiveLLMConfig, payload: dict, *, require_complete: bool = False):
     if not llm_cfg.configured:
         raise ApiError(503, "llm_unconfigured", "AI 模型尚未配置，请前往「设置 → AI 模型配置」填写或使用外部 Agent CLI")
     total = 0
+    complete_stream = False
     options = {}
     attempt = current_attempt.get()
     if attempt is not None and attempt.route.include_stream_usage:
@@ -39,6 +40,7 @@ async def generate(llm_cfg: EffectiveLLMConfig, payload: dict):
                         continue
                     raw = line[5:].strip()
                     if raw == "[DONE]":
+                        complete_stream = True
                         break
                     if len(raw.encode()) > MAX_BYTES:
                         raise ApiError(503, "llm_invalid", "AI 返回内容过大")
@@ -47,6 +49,12 @@ async def generate(llm_cfg: EffectiveLLMConfig, payload: dict):
                     choices = item.get("choices") or []
                     if not choices:
                         continue
+                    if require_complete:
+                        reason = choices[0].get("finish_reason")
+                        if reason in {"length", "content_filter"}:
+                            raise ApiError(503, "llm_incomplete", "生成内容被截断，请调整范围后重试")
+                        if reason == "stop":
+                            complete_stream = True
                     text = choices[0].get("delta", {}).get("content") or ""
                     if not isinstance(text, str):
                         raise ValueError("invalid content")
@@ -55,6 +63,8 @@ async def generate(llm_cfg: EffectiveLLMConfig, payload: dict):
                         raise ApiError(503, "llm_invalid", "AI 返回内容过大")
                     if text:
                         yield text
+        if require_complete and not complete_stream:
+            raise ApiError(503, "llm_incomplete", "模型响应未完整结束，请重试")
     except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
         raise ApiError(503, "llm_unavailable", "AI 暂时未能完成，请保留意见后重试") from exc
 

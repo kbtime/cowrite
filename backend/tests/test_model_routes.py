@@ -9,7 +9,7 @@ from app.db import sqlite
 
 
 @contextmanager
-def fake_provider(*, status=200, cost=None):
+def fake_provider(*, status=200, cost=None, reading_handler=None):
     received = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -34,7 +34,12 @@ def fake_provider(*, status=200, cost=None):
                 self.end_headers()
                 self.wfile.write(("data: " + json.dumps(output) + "\n\ndata: [DONE]\n\n").encode())
             else:
-                output["choices"] = [{"message": {"content": '{"tags":["Suggested"],"folder_id":"invented"}'}}]
+                content = (
+                    reading_handler(json.loads(request["messages"][-1]["content"]))
+                    if reading_handler
+                    else '{"tags":["Suggested"],"folder_id":"invented"}'
+                )
+                output["choices"] = [{"message": {"content": content}}]
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
                 self.wfile.write(json.dumps(output).encode())

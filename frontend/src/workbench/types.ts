@@ -142,6 +142,7 @@ export interface Doc extends Summary {
   processed_count?: number
   organization_suggestion?: { tags: string[]; folder_id: string | null; folder_path: string | null } | null
   organization_error?: string | null
+  reference_source_count?: number
   undo_snapshot_id: string | null
 }
 
