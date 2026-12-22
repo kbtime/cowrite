@@ -55,7 +55,7 @@ const setOnline = (online: boolean) => {
   }
 }
 
-describe('Docs.vue manual list refresh feedback', () => {
+describe('Docs.vue inline list refresh button states', () => {
   let stylesheet: HTMLStyleElement
   let activeWrapper: VueWrapper | null = null
 
@@ -89,6 +89,12 @@ describe('Docs.vue manual list refresh feedback', () => {
     await flushPromises()
   }
 
+  const assertNoFloatingFeedback = (wrapper: VueWrapper) => {
+    expect(wrapper.find('[data-list-refresh-feedback]').exists()).toBe(false)
+    expect(wrapper.find('[data-list-refresh-wrap]').exists()).toBe(false)
+    expect(wrapper.find('.co-notice').exists()).toBe(false)
+  }
+
   beforeEach(() => {
     vi.useFakeTimers()
     setOnline(true)
@@ -107,7 +113,7 @@ describe('Docs.vue manual list refresh feedback', () => {
     document.body.innerHTML = ''
   })
 
-  it('shows "已是最新" for 1500ms without global notice, hides native title while active, and keeps spinning during flight', async () => {
+  it('shows spinning icon while loading, then inline "已是最新" without icon for 1500ms and no floating pill', async () => {
     const sync = makeSync(1)
     let resolveSync: ((res: Response) => void) | undefined
     const { wrapper } = await mountDocs((url) =>
@@ -116,56 +122,74 @@ describe('Docs.vue manual list refresh feedback', () => {
         : json(makeListing(['初始文档'], 1)),
     )
     const btn = wrapper.find('[data-list-manual-refresh]')
+    expect(btn.text()).toBe('刷新')
+    expect(btn.find('svg').exists()).toBe(true)
+    expect(btn.attributes('data-refresh-state')).toBe('idle')
     expect(btn.attributes('title')).toBe('刷新文档列表')
+    assertNoFloatingFeedback(wrapper)
 
     await btn.trigger('click')
     expect(btn.attributes('disabled')).toBeDefined()
+    expect(btn.attributes('data-refresh-state')).toBe('loading')
     expect(btn.find('.co-spin').exists()).toBe(true)
+    expect(btn.text()).toBe('刷新')
     expect(btn.attributes('title')).toBeUndefined()
 
     resolveSync!(json(sync))
     await flushPromises()
 
-    const pill = wrapper.find('[data-list-refresh-feedback]')
-    expect(wrapper.find('.co-notice').exists()).toBe(false)
-    expect(pill.text()).toBe('已是最新')
-    expect(pill.attributes('data-refresh-state')).toBe('success')
-    expect(wrapper.find('[role="status"]').text()).toBe('已是最新')
-    expect(getComputedStyle(pill.element).pointerEvents).toBe('none')
+    assertNoFloatingFeedback(wrapper)
+    expect(btn.attributes('disabled')).toBeUndefined()
+    expect(btn.attributes('data-refresh-state')).toBe('success')
+    expect(btn.classes()).toContain('co-list-refresh-btn-success')
+    expect(btn.find('svg').exists()).toBe(false)
+    expect(btn.text()).toBe('已是最新')
+    expect(btn.attributes('aria-label')).toBe('刷新文档列表')
     expect(btn.attributes('title')).toBeUndefined()
+    expect(wrapper.find('[role="status"]').text()).toBe('已是最新')
+    expect(getComputedStyle(btn.element).width).toBe('74px')
+    expect(getComputedStyle(btn.element).paddingLeft).toBe('8px')
+    expect(getComputedStyle(btn.element).paddingRight).toBe('8px')
 
     await advance(1499)
-    expect(wrapper.find('[data-list-refresh-feedback]').exists()).toBe(true)
+    expect(btn.text()).toBe('已是最新')
     await advance(1)
-    expect(wrapper.find('[data-list-refresh-feedback]').exists()).toBe(false)
+    expect(btn.text()).toBe('刷新')
+    expect(btn.find('svg').exists()).toBe(true)
+    expect(btn.attributes('data-refresh-state')).toBe('idle')
     expect(btn.attributes('title')).toBe('刷新文档列表')
   })
 
-  it('shows "列表已刷新" for 1500ms when sync changes and resets timer on repeated click', async () => {
+  it('shows inline "已刷新" for 1500ms when sync changes and resets timer on repeated click', async () => {
     let ver = 1
     let titles = ['旧文档']
     const { wrapper } = await mountDocs((url) =>
       url.includes('/api/sync') ? json(makeSync(ver, titles.length)) : json(makeListing(titles, ver)),
     )
+    const btn = wrapper.find('[data-list-manual-refresh]')
 
     await clickRefresh(wrapper)
-    expect(wrapper.find('[data-list-refresh-feedback]').text()).toBe('已是最新')
+    expect(btn.text()).toBe('已是最新')
     await advance(1000)
 
     ver = 2
     titles = ['旧文档', '新文档']
     await clickRefresh(wrapper)
-    expect(wrapper.find('.co-notice').exists()).toBe(false)
+    assertNoFloatingFeedback(wrapper)
     expect(wrapper.text()).toContain('新文档')
-    expect(wrapper.find('[data-list-refresh-feedback]').text()).toBe('列表已刷新')
+    expect(btn.text()).toBe('已刷新')
+    expect(btn.find('svg').exists()).toBe(false)
+    expect(btn.attributes('data-refresh-state')).toBe('success')
+    expect(wrapper.find('[role="status"]').text()).toBe('已刷新')
 
     await advance(1000)
-    expect(wrapper.find('[data-list-refresh-feedback]').exists()).toBe(true)
+    expect(btn.text()).toBe('已刷新')
     await advance(500)
-    expect(wrapper.find('[data-list-refresh-feedback]').exists()).toBe(false)
+    expect(btn.text()).toBe('刷新')
+    expect(btn.find('svg').exists()).toBe(true)
   })
 
-  it('shows red error pill for 3000ms on failure and supports direct retry', async () => {
+  it('shows red inline "点击重试" for 3000ms on failure with retryable aria-label and direct retry', async () => {
     let fail = true
     const { wrapper } = await mountDocs((url) =>
       url.includes('/api/sync')
@@ -175,26 +199,33 @@ describe('Docs.vue manual list refresh feedback', () => {
     const btn = wrapper.find('[data-list-manual-refresh]')
 
     await clickRefresh(wrapper)
-    expect(wrapper.find('.co-notice').exists()).toBe(false)
+    assertNoFloatingFeedback(wrapper)
     expect(btn.attributes('disabled')).toBeUndefined()
-    expect(wrapper.find('[data-list-refresh-feedback]').text()).toBe('刷新失败，请重试')
-    expect(wrapper.find('[data-list-refresh-feedback]').attributes('data-refresh-state')).toBe('error')
+    expect(btn.attributes('data-refresh-state')).toBe('error')
+    expect(btn.classes()).toContain('co-list-refresh-btn-error')
+    expect(btn.find('svg').exists()).toBe(false)
+    expect(btn.text()).toBe('点击重试')
+    expect(btn.attributes('aria-label')).toBe('刷新失败，点击重试')
+    expect(wrapper.find('[role="status"]').text()).toBe('刷新失败，点击重试')
 
     await advance(2999)
-    expect(wrapper.find('[data-list-refresh-feedback]').exists()).toBe(true)
+    expect(btn.text()).toBe('点击重试')
     await advance(1)
-    expect(wrapper.find('[data-list-refresh-feedback]').exists()).toBe(false)
+    expect(btn.text()).toBe('刷新')
+    expect(btn.find('svg').exists()).toBe(true)
+    expect(btn.attributes('aria-label')).toBe('刷新文档列表')
 
     await clickRefresh(wrapper)
-    expect(wrapper.find('[data-list-refresh-feedback]').text()).toBe('刷新失败，请重试')
+    expect(btn.text()).toBe('点击重试')
 
     fail = false
     await clickRefresh(wrapper)
-    expect(wrapper.find('[data-list-refresh-feedback]').text()).toBe('已是最新')
-    expect(wrapper.find('[data-list-refresh-feedback]').attributes('data-refresh-state')).toBe('success')
+    expect(btn.text()).toBe('已是最新')
+    expect(btn.attributes('data-refresh-state')).toBe('success')
+    expect(btn.attributes('aria-label')).toBe('刷新文档列表')
   })
 
-  it('shows retryable failure when offline before or during refresh and recovers online', async () => {
+  it('shows retryable "点击重试" when offline before or during refresh and recovers online', async () => {
     let syncCalls = 0
     let resolveSync: ((res: Response) => void) | undefined
     const { wrapper } = await mountDocs((url, init) => {
@@ -207,34 +238,32 @@ describe('Docs.vue manual list refresh feedback', () => {
           })
         : json(makeSync(1))
     })
+    const btn = wrapper.find('[data-list-manual-refresh]')
 
-    // Offline before click
     setOnline(false)
     await clickRefresh(wrapper)
     expect(syncCalls).toBe(0)
-    expect(wrapper.find('[data-list-refresh-feedback]').text()).toBe('刷新失败，请重试')
+    expect(btn.text()).toBe('点击重试')
+    assertNoFloatingFeedback(wrapper)
 
-    // Re-click offline resets 3000ms timer
     await advance(2000)
     await clickRefresh(wrapper)
     await advance(2000)
-    expect(wrapper.find('[data-list-refresh-feedback]').exists()).toBe(true)
+    expect(btn.text()).toBe('点击重试')
     await advance(1000)
-    expect(wrapper.find('[data-list-refresh-feedback]').exists()).toBe(false)
+    expect(btn.text()).toBe('刷新')
 
-    // Go offline mid-flight
     setOnline(true)
-    await wrapper.find('[data-list-manual-refresh]').trigger('click')
+    await btn.trigger('click')
     setOnline(false)
     window.dispatchEvent(new Event('offline'))
     await flushPromises()
-    expect(wrapper.find('[data-list-refresh-feedback]').text()).toBe('刷新失败，请重试')
+    expect(btn.text()).toBe('点击重试')
     resolveSync?.(json(makeSync(1)))
 
-    // Recover online
     setOnline(true)
     await clickRefresh(wrapper)
-    expect(wrapper.find('[data-list-refresh-feedback]').text()).toBe('已是最新')
+    expect(btn.text()).toBe('已是最新')
   })
 
   it('keeps automatic polling silent and ignores aborted or stale manual responses', async () => {
@@ -251,6 +280,7 @@ describe('Docs.vue manual list refresh feedback', () => {
       if (mode === 'stale') return new Promise<Response>((resolve) => { resolveDocs = resolve })
       return json(mode === 'updated' ? makeListing(['文档A', '自动更新'], 2) : makeListing(['文档A'], 1))
     })
+    const btn = wrapper.find('[data-list-manual-refresh]')
 
     await advance(5000)
     mode = 'updated'
@@ -258,24 +288,22 @@ describe('Docs.vue manual list refresh feedback', () => {
     expect(wrapper.text()).toContain('自动更新')
     mode = 'error'
     await advance(5000)
-    expect(wrapper.find('[data-list-refresh-feedback]').exists()).toBe(false)
-    expect(wrapper.find('.co-notice').exists()).toBe(false)
+    expect(btn.text()).toBe('刷新')
+    assertNoFloatingFeedback(wrapper)
 
-    // Aborted manual request
     mode = 'abort'
-    await wrapper.find('[data-list-manual-refresh]').trigger('click')
+    await btn.trigger('click')
     rejectSync!(new DOMException('Aborted', 'AbortError'))
     await flushPromises()
-    expect(wrapper.find('[data-list-refresh-feedback]').exists()).toBe(false)
+    expect(btn.text()).toBe('刷新')
 
-    // Stale manual response after route query change
     mode = 'stale'
-    await wrapper.find('[data-list-manual-refresh]').trigger('click')
+    await btn.trigger('click')
     await flushPromises()
     await router.push('/?status=finalized')
     resolveDocs!(json(makeListing(['过期数据'], 2)))
     await flushPromises()
-    expect(wrapper.find('[data-list-refresh-feedback]').exists()).toBe(false)
+    expect(btn.text()).toBe('刷新')
   })
 
   it('clears pending timer on unmount and leaves copy-link notice on global .co-notice', async () => {
@@ -292,7 +320,7 @@ describe('Docs.vue manual list refresh feedback', () => {
     expect(wrapper.find('.co-notice').text()).toBe('链接已复制')
 
     await clickRefresh(wrapper)
-    expect(wrapper.find('[data-list-refresh-feedback]').text()).toBe('已是最新')
+    expect(wrapper.find('[data-list-manual-refresh]').text()).toBe('已是最新')
 
     const clearSpy = vi.spyOn(globalThis, 'clearTimeout')
     wrapper.unmount()

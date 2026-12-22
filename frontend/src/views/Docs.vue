@@ -270,7 +270,7 @@ async function manualRefreshList() {
  if(manualRefreshing.value||loading.value||hasOpenModal.value)return
  clearRefreshFeedback()
  if(!isBrowserOnline()){
-  showRefreshFeedback('error','刷新失败，请重试',3000)
+  showRefreshFeedback('error','点击重试',3000)
   return
  }
  manualRefreshing.value=true
@@ -282,9 +282,9 @@ async function manualRefreshList() {
   if(manualPollOutcome==='latest'){
    showRefreshFeedback('success','已是最新',1500)
   }else if(manualPollOutcome==='updated'){
-   showRefreshFeedback('success','列表已刷新',1500)
+   showRefreshFeedback('success','已刷新',1500)
   }else if(manualPollOutcome==='error'||(!ran&&!isBrowserOnline())){
-   showRefreshFeedback('error','刷新失败，请重试',3000)
+   showRefreshFeedback('error','点击重试',3000)
   }
  }finally{
   manualRefreshing.value=false
@@ -338,20 +338,21 @@ onBeforeUnmount(()=>{unmounted=true;clearRefreshFeedback();poller.stop();control
       <button v-if="state.tag&&railCollapsed" type="button" class="co-active-tag-chip" data-active-tag-chip :aria-label="'清除标签筛选 '+state.tag" @click="change({tag:''})">
        <span>#{{state.tag}}</span><SourceIcon name="docs-close"/>
       </button>
-      <div class="co-list-refresh-wrap" data-list-refresh-wrap>
-       <button type="button" class="co-button co-list-refresh-btn" data-list-manual-refresh aria-label="刷新文档列表" :title="manualRefreshing||refreshFeedback?undefined:'刷新文档列表'" :disabled="manualRefreshing" @mousedown.prevent @click="manualRefreshList">
-        <SourceIcon name="docs-retry" :class="{'co-spin':manualRefreshing}"/><span>刷新</span>
-       </button>
-       <span
-        v-if="refreshFeedback"
-        class="co-list-refresh-feedback"
-        :class="refreshFeedback.tone==='error'?'co-list-refresh-feedback-error':'co-list-refresh-feedback-success'"
-        :data-refresh-state="refreshFeedback.tone"
-        data-list-refresh-feedback
-        aria-hidden="true"
-       >{{refreshFeedback.text}}</span>
-       <span class="co-sr-only" role="status" aria-live="polite" aria-atomic="true"><span v-if="refreshFeedback" :key="refreshFeedback.seq">{{refreshFeedback.text}}</span></span>
-      </div>
+      <button
+       type="button"
+       class="co-button co-list-refresh-btn"
+       :class="refreshFeedback?`co-list-refresh-btn-${refreshFeedback.tone}`:undefined"
+       data-list-manual-refresh
+       :data-refresh-state="manualRefreshing?'loading':(refreshFeedback?.tone||'idle')"
+       :aria-label="refreshFeedback?.tone==='error'?'刷新失败，点击重试':'刷新文档列表'"
+       :title="manualRefreshing||refreshFeedback?undefined:'刷新文档列表'"
+       :disabled="manualRefreshing"
+       @mousedown.prevent
+       @click="manualRefreshList"
+      >
+       <SourceIcon v-if="!refreshFeedback" name="docs-retry" :class="{'co-spin':manualRefreshing}"/><span>{{refreshFeedback?refreshFeedback.text:'刷新'}}</span>
+      </button>
+      <span class="co-sr-only" role="status" aria-live="polite" aria-atomic="true"><span v-if="refreshFeedback" :key="refreshFeedback.seq">{{refreshFeedback.tone==='error'?'刷新失败，点击重试':refreshFeedback.text}}</span></span>
      </div>
      <div v-if="dragging" class="co-drop-zone">松开上传 .md / .markdown / .txt，最大 2 MiB</div>
      <div v-if="busy&&!create&&!remove" class="co-notice" role="status">正在上传文档…</div>
