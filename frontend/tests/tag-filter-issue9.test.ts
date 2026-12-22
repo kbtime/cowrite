@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
@@ -957,5 +958,160 @@ describe('Issue #9 review regressions', () => {
     expect(document.body.querySelector('.co-folder-drawer-dialog')).toBeNull()
 
     wrapper.unmount()
+  })
+})
+
+describe('P1 tag search focus & pointer-mode regressions', () => {
+  let stylesheet: HTMLStyleElement
+
+  beforeEach(() => {
+    stylesheet = document.createElement('style')
+    stylesheet.textContent = readFileSync('src/workbench/cowrite.css', 'utf8')
+    document.head.appendChild(stylesheet)
+  })
+
+  afterEach(() => {
+    stylesheet.remove()
+  })
+
+  it('does not auto-focus search or paint wrapper amber ring on desktop pointer open and pointer input focus', async () => {
+    setViewport(1440, 900)
+    document.documentElement.dataset.outlineInput = 'pointer'
+    const wrapper = mount(CoFolderRail, {
+      attachTo: document.body,
+      props: {
+        folders: [SAMPLE_FOLDER],
+        tags: buildSample120Tags(),
+        selectedFolderId: '',
+        selectedTag: '',
+        totalCount: 96,
+        unfiledCount: 80,
+        collapsed: false,
+      },
+    })
+    try {
+      const triggerEl = wrapper.find('[data-tag-picker-trigger]').element as HTMLButtonElement
+      triggerEl.dispatchEvent(new Event('pointerdown', { bubbles: true }))
+      triggerEl.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }))
+      await flushPromises()
+
+      const search = document.body.querySelector<HTMLInputElement>('[data-tag-picker-search]')!
+      const searchBox = document.body.querySelector<HTMLElement>('.co-tag-picker-search')!
+      expect(search).not.toBeNull()
+      expect(document.activeElement).not.toBe(search)
+
+      // Directly clicking/focusing search input in pointer mode keeps it editable without amber ring
+      search.dispatchEvent(new Event('pointerdown', { bubbles: true }))
+      search.focus()
+      search.value = '无障碍'
+      search.dispatchEvent(new Event('input'))
+      await flushPromises()
+
+      expect(document.activeElement).toBe(search)
+      expect(document.body.querySelector('[data-tag-picker-summary]')?.textContent).toBe('找到 3 个标签')
+      const boxStyle = getComputedStyle(searchBox)
+      expect(boxStyle.boxShadow).not.toMatch(/#b45309|rgb\(180,\s*83,\s*9\)/i)
+      expect(boxStyle.borderColor).not.toMatch(/#b45309|rgb\(180,\s*83,\s*9\)/i)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it.each(['Enter', ' '])(
+    'focuses search and shows wrapper amber ring on direct keyboard %j activation even after pointer mode, then handles Esc and switch back to pointer',
+    async (key) => {
+      setViewport(1440, 900)
+      document.documentElement.dataset.outlineInput = 'pointer'
+      const wrapper = mount(CoFolderRail, {
+        attachTo: document.body,
+        props: {
+          folders: [SAMPLE_FOLDER],
+          tags: buildSample120Tags(),
+          selectedFolderId: '',
+          selectedTag: '',
+          totalCount: 96,
+          unfiledCount: 80,
+          collapsed: false,
+        },
+      })
+      try {
+        const triggerEl = wrapper.find('[data-tag-picker-trigger]').element as HTMLButtonElement
+        triggerEl.focus()
+        triggerEl.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))
+        triggerEl.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 0 }))
+        await flushPromises()
+
+        const search = document.body.querySelector<HTMLInputElement>('[data-tag-picker-search]')!
+        const searchBox = document.body.querySelector<HTMLElement>('.co-tag-picker-search')!
+        expect(document.documentElement.dataset.outlineInput).toBe('keyboard')
+        expect(document.activeElement).toBe(search)
+        expect(searchBox.classList.contains('co-tag-picker-search-focused')).toBe(true)
+
+        const kbStyle = getComputedStyle(searchBox)
+        expect(kbStyle.boxShadow).toMatch(/#b45309|rgb\(180,\s*83,\s*9\)/i)
+        expect(kbStyle.borderColor).toMatch(/#b45309|rgb\(180,\s*83,\s*9\)/i)
+
+        // Escape closes and returns focus to trigger
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+        await flushPromises()
+        expect(document.body.querySelector('[data-tag-popover]')).toBeNull()
+        expect(document.activeElement).toBe(triggerEl)
+
+        // Switching back to mouse open must NOT auto-focus search or paint amber ring
+        document.documentElement.dataset.outlineInput = 'pointer'
+        triggerEl.dispatchEvent(new Event('pointerdown', { bubbles: true }))
+        triggerEl.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }))
+        await flushPromises()
+
+        const search2 = document.body.querySelector<HTMLInputElement>('[data-tag-picker-search]')!
+        const searchBox2 = document.body.querySelector<HTMLElement>('.co-tag-picker-search')!
+        expect(document.activeElement).not.toBe(search2)
+        expect(getComputedStyle(searchBox2).boxShadow).not.toMatch(/#b45309|rgb\(180,\s*83,\s*9\)/i)
+      } finally {
+        wrapper.unmount()
+      }
+    },
+  )
+
+  it('does not auto-focus or paint amber wrapper ring on mobile drawer pointer interaction', async () => {
+    setViewport(390, 844)
+    document.documentElement.dataset.outlineInput = 'pointer'
+    const wrapper = mount(CoFolderDrawer, {
+      attachTo: document.body,
+      props: {
+        folders: [SAMPLE_FOLDER],
+        tags: buildSample120Tags(),
+        selectedFolderId: '',
+        selectedTag: '',
+        totalCount: 96,
+        unfiledCount: 80,
+      },
+    })
+    try {
+      await flushPromises()
+
+      const triggerEl = document.body.querySelector<HTMLButtonElement>('[data-tag-picker-trigger]')!
+      triggerEl.dispatchEvent(new Event('pointerdown', { bubbles: true }))
+      triggerEl.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }))
+      await flushPromises()
+
+      const search = document.body.querySelector<HTMLInputElement>('[data-tag-picker-search]')!
+      const searchBox = document.body.querySelector<HTMLElement>('.co-tag-picker-search')!
+      expect(document.activeElement).not.toBe(search)
+
+      search.dispatchEvent(new Event('pointerdown', { bubbles: true }))
+      search.focus()
+      search.value = 'API'
+      search.dispatchEvent(new Event('input'))
+      await flushPromises()
+
+      expect(document.activeElement).toBe(search)
+      expect(document.body.querySelector('[data-tag-picker-summary]')?.textContent).toBe('找到 1 个标签')
+      const boxStyle = getComputedStyle(searchBox)
+      expect(boxStyle.boxShadow).not.toMatch(/#b45309|rgb\(180,\s*83,\s*9\)/i)
+      expect(boxStyle.borderColor).not.toMatch(/#b45309|rgb\(180,\s*83,\s*9\)/i)
+    } finally {
+      wrapper.unmount()
+    }
   })
 })

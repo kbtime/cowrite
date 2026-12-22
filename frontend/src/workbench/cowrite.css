@@ -473,7 +473,7 @@ html[data-outline-input=pointer] .co-focus :is(button,a,input,select,textarea,su
 .co-tag-picker-body{display:flex;flex-direction:column;flex:1 1 auto;min-height:0;min-width:0;overflow:hidden}
 .co-tag-picker-search-wrap{padding:0 12px 8px;flex:none}
 .co-tag-picker-search{display:flex;align-items:center;gap:8px;min-height:38px;padding:0 8px 0 10px;border:1px solid #d1d5db;border-radius:10px;background:#fff;color:#57534e}
-.co-tag-picker-search:focus-within{border-color:#b45309;box-shadow:0 0 0 1px #b45309}
+html:not([data-outline-input='pointer']) .co-tag-picker-search.co-tag-picker-search-focused{border-color:#b45309;box-shadow:0 0 0 1px #b45309}
 .co-tag-picker-search>svg{width:16px;height:16px;flex:none;color:#57534e}
 .co-tag-picker-search-input{flex:1;min-width:0;width:100%;border:0;background:transparent;color:#1c1917;font:inherit;font-size:14px;line-height:22px;padding:7px 0;outline:none!important}
 .co-tag-picker-search-input::placeholder{color:#57534e}

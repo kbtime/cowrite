@@ -27,6 +27,7 @@ const emit = defineEmits<{
 
 const tagsCollapsed = ref(false)
 const triggerRef = ref<HTMLButtonElement | null>(null)
+let lastTriggerInput: 'keyboard' | 'pointer' | null = null
 
 const sortedTags = computed(() => sortTags(props.tags))
 const quickTags = computed(() => buildQuickTags(sortedTags.value, props.selectedTag, props.maxRows))
@@ -37,8 +38,37 @@ const visibleQuickTags = computed(() =>
 const hasCandidateTags = computed(() => props.tags.length > 0)
 const hasSelectedTag = computed(() => props.selectedTag.trim().length > 0)
 
+function onTriggerPointerDown() {
+  lastTriggerInput = 'pointer'
+}
+
+function onTriggerKeydown(event: KeyboardEvent) {
+  if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
+    lastTriggerInput = 'keyboard'
+    document.documentElement.dataset.outlineInput = 'keyboard'
+  }
+}
+
 function onOpenPicker(event: MouseEvent) {
-  const byKeyboard = event.detail === 0 && keyboardOutlineFocus()
+  const pointerType = (event as PointerEvent).pointerType
+  let byKeyboard: boolean
+  if (lastTriggerInput === 'keyboard') {
+    byKeyboard = true
+  } else if (
+    lastTriggerInput === 'pointer' ||
+    pointerType === 'mouse' ||
+    pointerType === 'touch' ||
+    pointerType === 'pen' ||
+    event.detail > 0
+  ) {
+    byKeyboard = false
+  } else {
+    byKeyboard = keyboardOutlineFocus()
+  }
+  lastTriggerInput = null
+  if (byKeyboard) {
+    document.documentElement.dataset.outlineInput = 'keyboard'
+  }
   emit('openPicker', { byKeyboard })
 }
 
@@ -79,6 +109,9 @@ defineExpose({
         data-tag-picker-trigger
         aria-haspopup="dialog"
         :aria-expanded="Boolean(pickerOpen)"
+        @pointerdown="onTriggerPointerDown"
+        @keydown="onTriggerKeydown"
+        @blur="lastTriggerInput = null"
         @click="onOpenPicker"
       >
         <SourceIcon name="docs-search" />
@@ -97,6 +130,9 @@ defineExpose({
         data-tag-picker-trigger
         aria-haspopup="dialog"
         :aria-expanded="Boolean(pickerOpen)"
+        @pointerdown="onTriggerPointerDown"
+        @keydown="onTriggerKeydown"
+        @blur="lastTriggerInput = null"
         @click="onOpenPicker"
       >
         <SourceIcon name="docs-search" />

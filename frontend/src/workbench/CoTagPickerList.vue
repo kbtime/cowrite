@@ -26,6 +26,7 @@ const emit = defineEmits<{
 
 const query = ref('')
 const isComposingRef = ref(false)
+const searchFocused = ref(false)
 const activeIndex = ref(-1)
 const searchInputRef = ref<HTMLInputElement | null>(null)
 const resultsRef = ref<HTMLElement | null>(null)
@@ -146,6 +147,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  searchFocused.value = false
   if (isComposingRef.value) {
     isComposingRef.value = false
     emit('composingChange', false)
@@ -162,7 +164,7 @@ defineExpose({
 <template>
   <div class="co-tag-picker-body">
     <div class="co-tag-picker-search-wrap">
-      <div class="co-tag-picker-search">
+      <div class="co-tag-picker-search" :class="{ 'co-tag-picker-search-focused': searchFocused }">
         <SourceIcon name="docs-search" />
         <input
           ref="searchInputRef"
@@ -175,6 +177,8 @@ defineExpose({
           data-tag-picker-search
           placeholder="搜索标签名称"
           aria-label="搜索标签名称"
+          @focus="searchFocused = true"
+          @blur="searchFocused = false"
           @compositionstart="onCompositionStart"
           @compositionend="onCompositionEnd"
           @keydown="onKeydown"

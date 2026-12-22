@@ -29,6 +29,7 @@ const railRef=ref<HTMLElement|null>(null)
 const tagSectionRef=ref<InstanceType<typeof CoTagQuickSection>|null>(null)
 const triggerEl=ref<HTMLElement|null>(null)
 const pickerOpen=ref(false)
+const pickerFocusSearch=ref(false)
 
 const rootFolders=computed(()=>props.folders.filter(f=>!f.parent_id))
 const childrenOf=(parentId:string)=>props.folders.filter(f=>f.parent_id===parentId)
@@ -37,9 +38,15 @@ function syncTriggerEl(){
  triggerEl.value=tagSectionRef.value?.getTriggerElement()??null
 }
 
-function togglePicker(){
+function togglePicker(meta:{byKeyboard:boolean}){
  syncTriggerEl()
- pickerOpen.value=!pickerOpen.value
+ if(pickerOpen.value){
+  pickerOpen.value=false
+  pickerFocusSearch.value=false
+ }else{
+  pickerFocusSearch.value=meta.byKeyboard
+  pickerOpen.value=true
+ }
 }
 
 function onPickerSelect(name:string){
@@ -48,6 +55,7 @@ function onPickerSelect(name:string){
 
 async function onPickerClose(meta:{byKeyboard:boolean}){
  pickerOpen.value=false
+ pickerFocusSearch.value=false
  if(meta.byKeyboard){
   document.documentElement.dataset.outlineInput='keyboard'
   await nextTick()
@@ -58,15 +66,22 @@ async function onPickerClose(meta:{byKeyboard:boolean}){
 function onWindowResize(){
  if(pickerOpen.value&&window.innerWidth<800){
   pickerOpen.value=false
+  pickerFocusSearch.value=false
  }
 }
 
 watch(()=>props.collapsed,(collapsed)=>{
- if(collapsed)pickerOpen.value=false
+ if(collapsed){
+  pickerOpen.value=false
+  pickerFocusSearch.value=false
+ }
 })
 
 watch(()=>props.tags.length,(len)=>{
- if(len===0)pickerOpen.value=false
+ if(len===0){
+  pickerOpen.value=false
+  pickerFocusSearch.value=false
+ }
  void nextTick(syncTriggerEl)
 })
 
@@ -140,6 +155,7 @@ onBeforeUnmount(()=>{
     :selected-tag="selectedTag"
     :anchor-el="triggerEl"
     :rail-el="railRef"
+    :auto-focus-search="pickerFocusSearch"
     @select="onPickerSelect"
     @close="onPickerClose"
    />

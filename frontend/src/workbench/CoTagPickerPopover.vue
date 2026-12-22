@@ -6,13 +6,19 @@ import CoTagPickerList from './CoTagPickerList.vue'
 import { computeTagPopoverPosition, TAG_POPOVER_MAX_HEIGHT, TAG_POPOVER_WIDTH } from './tagFilter'
 import type { TagCount } from './types'
 
-const props = defineProps<{
-  open: boolean
-  tags: TagCount[]
-  selectedTag: string
-  anchorEl: HTMLElement | null
-  railEl: HTMLElement | null
-}>()
+const props = withDefaults(
+  defineProps<{
+    open: boolean
+    tags: TagCount[]
+    selectedTag: string
+    anchorEl: HTMLElement | null
+    railEl: HTMLElement | null
+    autoFocusSearch?: boolean
+  }>(),
+  {
+    autoFocusSearch: false,
+  },
+)
 
 const emit = defineEmits<{
   select: [name: string, meta: { byKeyboard: boolean }]
@@ -142,7 +148,9 @@ watch(
       await nextTick()
       if (!props.open) return
       updatePosition()
-      listRef.value?.focusSearch()
+      if (props.autoFocusSearch) {
+        listRef.value?.focusSearch()
+      }
     } else {
       detachListeners()
       listRef.value?.resetSearch()
