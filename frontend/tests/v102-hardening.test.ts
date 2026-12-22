@@ -1232,9 +1232,7 @@ describe('batch accept empty state (cowrite-accept-261)', () => {
       makeAnnotation({ id: 'ann_stale', status: 'proposed', anchor_valid: false }),
     ]))
     const staleRow = wrapper.find('.co-batch-actions')
-    expect(staleRow.find('.co-muted').text()).toContain('待验收 0 条')
-    expect(staleRow.find('.co-muted').text()).toContain('锚点')
-    expect(staleRow.find('.co-muted').text()).not.toBe('暂无待验收建议')
+    expect(staleRow.find('.co-muted').text()).toBe('原文已变，无法采纳')
     const staleAccept = staleRow.find('[data-batch-accept]').element as HTMLButtonElement
     expect(staleAccept.disabled).toBe(true)
     expect(staleRow.find('[data-batch-reject]').exists()).toBe(true)

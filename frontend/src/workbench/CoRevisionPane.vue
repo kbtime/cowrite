@@ -159,7 +159,7 @@ const hasSkippedOrPartial=computed(()=>proposed.value.some(ann=>ann.kind==='full
 const singleFullDocProposed=computed(()=>proposed.value.length===1&&proposed.value[0]?.kind==='full_doc'?proposed.value[0]:null)
 const batchStatusText=computed(()=>{
  if(!proposedAny.value.length)return '暂无待验收建议'
- if(!proposed.value.length)return '待验收 0 条 · 锚点均已失效，不可采纳'
+ if(!proposed.value.length)return '原文已变，无法采纳'
  return `待验收 ${proposed.value.length} 条`
 })
 const batchAcceptDisabled=computed(()=>{
