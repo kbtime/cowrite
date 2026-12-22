@@ -387,8 +387,13 @@ html[data-outline-input=pointer] .co-focus :is(button,a,input,select,textarea,su
 .co-active-tag-chip{display:inline-flex;align-items:center;gap:5px;min-height:36px;padding:4px 10px;border:1px solid #b45309;border-radius:999px;background:#fffbeb;color:#92400e;font:inherit;font-size:12px;line-height:18px;font-weight:600;cursor:pointer;white-space:nowrap;max-width:100%;flex:none}
 .co-active-tag-chip:hover{background:#fef3c7;color:#78350f}
 .co-active-tag-chip svg{width:13px;height:13px;flex:none}
-.co-list-refresh-btn.co-button{min-height:40px;min-width:auto;padding:6px 12px;gap:6px;font-size:13px;white-space:nowrap;flex:none}
+.co-list-refresh-btn.co-button{width:74px;min-width:74px;height:40px;min-height:40px;padding:6px 12px;gap:6px;font-size:13px;line-height:20px;white-space:nowrap;flex:none;box-sizing:border-box}
 .co-list-refresh-btn.co-button svg{width:16px;height:16px;flex:none}
+.co-list-refresh-btn.co-list-refresh-btn-success,.co-list-refresh-btn.co-list-refresh-btn-error{padding:0 8px}
+.co-list-refresh-btn.co-list-refresh-btn-success{background:#e9f8ef;border-color:#b6e3c8;color:#08633f}
+.co-list-refresh-btn.co-list-refresh-btn-success:hover{background:#def4e7;border-color:#9dd6b4;color:#08633f}
+.co-list-refresh-btn.co-list-refresh-btn-error{background:#fff5f4;border-color:#e6bcbc;color:#992d2d}
+.co-list-refresh-btn.co-list-refresh-btn-error:hover{background:#fcebe9;border-color:#dca6a6;color:#992d2d}
 
 .co-rail-divider{border:0;border-top:1px solid #f0f1f3;margin:6px 2px}
 .co-rail-tag-section{display:flex;flex-direction:column;gap:6px;min-width:0}
@@ -414,7 +419,8 @@ html[data-outline-input=pointer] .co-focus :is(button,a,input,select,textarea,su
  .co-meta-tags{flex-wrap:wrap}
  .co-meta-tags .co-tag-editor-compact{flex:1 1 180px}
  .co-active-tag-chip{min-height:44px;padding:8px 12px;font-size:13px}
- .co-list-refresh-btn.co-button{min-height:44px;min-width:44px;padding:8px 12px}
+ .co-list-refresh-btn.co-button{width:74px;min-width:74px;height:44px;min-height:44px;padding:8px 12px}
+ .co-list-refresh-btn.co-list-refresh-btn-success,.co-list-refresh-btn.co-list-refresh-btn-error{padding:0 8px}
  .co-rail-section-head{min-height:44px;padding:8px 10px;font-size:13px}
  .co-rail-tag-search{min-height:44px;padding:0 10px}
  .co-rail-tag-search-input{font-size:14px}
@@ -423,7 +429,8 @@ html[data-outline-input=pointer] .co-focus :is(button,a,input,select,textarea,su
 }
 @media(pointer:coarse){
  .co-sync-refresh.co-icon{width:44px;min-width:44px;height:44px;min-height:44px}
- .co-auto-tag-btn.co-button,.co-unread-hint-btn,.co-active-tag-chip,.co-list-refresh-btn.co-button,.co-rail-section-head,.co-rail-tag-search,.co-rail-expand-btn{min-height:44px;min-width:44px}
+ .co-auto-tag-btn.co-button,.co-unread-hint-btn,.co-active-tag-chip,.co-rail-section-head,.co-rail-tag-search,.co-rail-expand-btn{min-height:44px;min-width:44px}
+ .co-list-refresh-btn.co-button{width:74px;min-width:74px;height:44px;min-height:44px}
 }
 
 /* Download modal options and compact status select */

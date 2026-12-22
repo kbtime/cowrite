@@ -22,7 +22,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Optional, Tuple
 
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 DEFAULT_BASE_URL = "http://127.0.0.1:8092"
 DEFAULT_TIMEOUT = 30
 MAX_BYTES = 2 * 1024 * 1024

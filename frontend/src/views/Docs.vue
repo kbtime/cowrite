@@ -24,11 +24,15 @@ const pagination=ref<HTMLElement|null>(null)
 const title=ref(''),content=ref(''),instruction=ref(''),style=ref(''),words=ref(''),model=ref<Model>('fast'),dragging=ref(false)
 const createFolderId=ref(''),createTags=ref<string[]>([])
 const railCollapsed=ref(false),mobileOrgOpen=ref(false),manualRefreshing=ref(false)
+type RefreshFeedbackTone='success'|'error'
+const refreshFeedback=ref<{tone:RefreshFeedbackTone;text:string;seq:number}|null>(null)
 const folderModal=ref<{mode:'create'|'rename';target?:Folder}|null>(null),folderName=ref(''),folderParentId=ref(''),folderBusy=ref(false),folderError=ref('')
 const removeFolderTarget=ref<Folder|null>(null)
 let controller:AbortController|undefined,searchTimer:ReturnType<typeof setTimeout>|undefined
 let pageFocus:HTMLElement|null=null
-let lastSyncFingerprint:string|null=null,loadSeq=0,lastPollHadError=false
+let lastSyncFingerprint:string|null=null,loadSeq=0
+let manualPollOutcome:'none'|'latest'|'updated'|'error'='none'
+let refreshFeedbackTimer:ReturnType<typeof setTimeout>|undefined,refreshFeedbackSeq=0,unmounted=false
 const syncFingerprint=(s:ListSync)=>[s.doc_count,s.max_updated_at??'',s.max_sync_version,s.sync_version_sum??0,s.folder_count,s.folder_max_updated_at??''].join('|')
 const hasOpenModal=computed(()=>!!(create.value||remove.value||folderModal.value||removeFolderTarget.value||mobileOrgOpen.value))
 const pages=computed(()=>Math.max(1,Math.ceil((data.value?.total||0)/state.value.page_size)))
@@ -199,6 +203,27 @@ async function deleteDocument() {
  catch(e){error.value=errorMessage(e)}
  finally{busy.value=false}
 }
+const isBrowserOnline=()=>typeof navigator==='undefined'||navigator.onLine!==false
+function isAbortError(err:unknown):boolean {
+ return (typeof DOMException!=='undefined'&&err instanceof DOMException&&err.name==='AbortError')||(err instanceof Error&&err.name==='AbortError')
+}
+function clearRefreshFeedbackTimer() {
+ if(refreshFeedbackTimer!==undefined){clearTimeout(refreshFeedbackTimer);refreshFeedbackTimer=undefined}
+}
+function clearRefreshFeedback() {
+ clearRefreshFeedbackTimer()
+ refreshFeedback.value=null
+}
+function showRefreshFeedback(tone:RefreshFeedbackTone,text:string,durationMs:number) {
+ if(unmounted)return
+ clearRefreshFeedbackTimer()
+ refreshFeedbackSeq++
+ refreshFeedback.value={tone,text,seq:refreshFeedbackSeq}
+ refreshFeedbackTimer=setTimeout(()=>{
+  refreshFeedbackTimer=undefined
+  refreshFeedback.value=null
+ },durationMs)
+}
 const poller=createLivePoller({
  intervalMs:5000,
  backoffMs:10000,
@@ -207,52 +232,66 @@ const poller=createLivePoller({
   const manual=!!meta?.manual
   const seq=loadSeq
   const querySnapshot=JSON.stringify(listQuery(state.value))
+  const isStale=()=>unmounted||seq!==loadSeq||loading.value||hasOpenModal.value||JSON.stringify(listQuery(state.value))!==querySnapshot
   let sync
   try{
    sync=await getListSync(signal)
   }catch(err){
-   if(manual&&!signal.aborted)lastPollHadError=true
+   if(manual&&!signal.aborted&&!isAbortError(err)&&!isStale())manualPollOutcome='error'
    throw err
   }
-  if(signal.aborted||seq!==loadSeq||loading.value||hasOpenModal.value)return
+  if(signal.aborted||isStale())return
   const fp=syncFingerprint(sync)
   if(lastSyncFingerprint===null){
    lastSyncFingerprint=fp
-   if(manual)notice.value='已是最新'
+   if(manual)manualPollOutcome='latest'
    return
   }
   if(fp===lastSyncFingerprint){
-   if(manual)notice.value='已是最新'
+   if(manual)manualPollOutcome='latest'
    return
   }
   let listing
   try{
    listing=await getDocs(listQuery(state.value),signal)
   }catch(err){
-   if(manual&&!signal.aborted)lastPollHadError=true
+   if(manual&&!signal.aborted&&!isAbortError(err)&&!isStale())manualPollOutcome='error'
    throw err
   }
-  if(signal.aborted||seq!==loadSeq||loading.value||hasOpenModal.value||JSON.stringify(listQuery(state.value))!==querySnapshot)return
+  if(signal.aborted||isStale())return
   data.value=listing
   lastSyncFingerprint=listing.sync?syncFingerprint(listing.sync):fp
-  if(manual)notice.value='列表已刷新'
+  if(manual)manualPollOutcome='updated'
   const maxPage=Math.max(1,Math.ceil(listing.total/listing.page_size))
   if(state.value.page>maxPage)await change({page:maxPage})
  },
 })
 async function manualRefreshList() {
  if(manualRefreshing.value||loading.value||hasOpenModal.value)return
+ clearRefreshFeedback()
+ if(!isBrowserOnline()){
+  showRefreshFeedback('error','点击重试',3000)
+  return
+ }
  manualRefreshing.value=true
- lastPollHadError=false
+ const resetManualPoll=()=>{manualPollOutcome='none'}
+ resetManualPoll()
  try{
   const ran=await poller.refreshNow()
-  if(!ran&&lastPollHadError)notice.value='刷新失败，请稍后重试'
+  if(unmounted)return
+  if(manualPollOutcome==='latest'){
+   showRefreshFeedback('success','已是最新',1500)
+  }else if(manualPollOutcome==='updated'){
+   showRefreshFeedback('success','已刷新',1500)
+  }else if(manualPollOutcome==='error'||(!ran&&!isBrowserOnline())){
+   showRefreshFeedback('error','点击重试',3000)
+  }
  }finally{
   manualRefreshing.value=false
  }
 }
 onMounted(()=>{poller.start()})
-onBeforeUnmount(()=>{poller.stop();controller?.abort();clearTimeout(searchTimer)})
+onBeforeUnmount(()=>{unmounted=true;clearRefreshFeedback();poller.stop();controller?.abort();clearTimeout(searchTimer)})
 </script>
 <template>
  <Shell>
@@ -299,9 +338,21 @@ onBeforeUnmount(()=>{poller.stop();controller?.abort();clearTimeout(searchTimer)
       <button v-if="state.tag&&railCollapsed" type="button" class="co-active-tag-chip" data-active-tag-chip :aria-label="'清除标签筛选 '+state.tag" @click="change({tag:''})">
        <span>#{{state.tag}}</span><SourceIcon name="docs-close"/>
       </button>
-      <button type="button" class="co-button co-list-refresh-btn" data-list-manual-refresh aria-label="刷新文档列表" title="刷新文档列表" :disabled="manualRefreshing" @mousedown.prevent @click="manualRefreshList">
-       <SourceIcon name="docs-retry" :class="{'co-spin':manualRefreshing}"/><span>刷新</span>
+      <button
+       type="button"
+       class="co-button co-list-refresh-btn"
+       :class="refreshFeedback?`co-list-refresh-btn-${refreshFeedback.tone}`:undefined"
+       data-list-manual-refresh
+       :data-refresh-state="manualRefreshing?'loading':(refreshFeedback?.tone||'idle')"
+       :aria-label="refreshFeedback?.tone==='error'?'刷新失败，点击重试':'刷新文档列表'"
+       :title="manualRefreshing||refreshFeedback?undefined:'刷新文档列表'"
+       :disabled="manualRefreshing"
+       @mousedown.prevent
+       @click="manualRefreshList"
+      >
+       <SourceIcon v-if="!refreshFeedback" name="docs-retry" :class="{'co-spin':manualRefreshing}"/><span>{{refreshFeedback?refreshFeedback.text:'刷新'}}</span>
       </button>
+      <span class="co-sr-only" role="status" aria-live="polite" aria-atomic="true"><span v-if="refreshFeedback" :key="refreshFeedback.seq">{{refreshFeedback.tone==='error'?'刷新失败，点击重试':refreshFeedback.text}}</span></span>
      </div>
      <div v-if="dragging" class="co-drop-zone">松开上传 .md / .markdown / .txt，最大 2 MiB</div>
      <div v-if="busy&&!create&&!remove" class="co-notice" role="status">正在上传文档…</div>
