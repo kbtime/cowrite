@@ -1,6 +1,9 @@
 <script setup lang="ts">
-import {computed,ref} from 'vue'
+import {computed,nextTick,onBeforeUnmount,onMounted,ref,watch} from 'vue'
 import {SourceIcon} from '../source'
+import CoTagPickerPopover from './CoTagPickerPopover.vue'
+import CoTagQuickSection from './CoTagQuickSection.vue'
+import {DESKTOP_QUICK_TAG_LIMIT} from './tagFilter'
 import type {Folder,TagCount} from './types'
 
 const props=defineProps<{
@@ -19,31 +22,65 @@ const emit=defineEmits<{
  renameFolder:[folder:Folder]
  deleteFolder:[folder:Folder]
  toggleTag:[name:string]
+ clearTag:[]
 }>()
 
-const DEFAULT_VISIBLE_TAGS=8
-const tagsCollapsed=ref(false)
-const tagsExpandedAll=ref(false)
-const tagQuery=ref('')
+const railRef=ref<HTMLElement|null>(null)
+const tagSectionRef=ref<InstanceType<typeof CoTagQuickSection>|null>(null)
+const triggerEl=ref<HTMLElement|null>(null)
+const pickerOpen=ref(false)
 
 const rootFolders=computed(()=>props.folders.filter(f=>!f.parent_id))
 const childrenOf=(parentId:string)=>props.folders.filter(f=>f.parent_id===parentId)
-const sortedTags=computed(()=>[...props.tags].sort((a,b)=>b.count-a.count||a.name.localeCompare(b.name,'zh-CN')))
-const showTagSearch=computed(()=>!tagsCollapsed.value&&props.tags.length>10)
-const filteredTags=computed(()=>{
- const q=tagQuery.value.trim().toLowerCase()
- if(!q)return sortedTags.value
- return sortedTags.value.filter(t=>t.name.toLowerCase().includes(q))
+
+function syncTriggerEl(){
+ triggerEl.value=tagSectionRef.value?.getTriggerElement()??null
+}
+
+function togglePicker(){
+ syncTriggerEl()
+ pickerOpen.value=!pickerOpen.value
+}
+
+function onPickerSelect(name:string){
+ emit('toggleTag',name)
+}
+
+async function onPickerClose(meta:{byKeyboard:boolean}){
+ pickerOpen.value=false
+ if(meta.byKeyboard){
+  document.documentElement.dataset.outlineInput='keyboard'
+  await nextTick()
+  tagSectionRef.value?.focusPickerTrigger()
+ }
+}
+
+function onWindowResize(){
+ if(pickerOpen.value&&window.innerWidth<800){
+  pickerOpen.value=false
+ }
+}
+
+watch(()=>props.collapsed,(collapsed)=>{
+ if(collapsed)pickerOpen.value=false
 })
-const visibleTags=computed(()=>{
- if(tagQuery.value.trim()||tagsExpandedAll.value)return filteredTags.value
- return filteredTags.value.slice(0,DEFAULT_VISIBLE_TAGS)
+
+watch(()=>props.tags.length,(len)=>{
+ if(len===0)pickerOpen.value=false
+ void nextTick(syncTriggerEl)
 })
-const canToggleExpandAll=computed(()=>!tagQuery.value.trim()&&sortedTags.value.length>DEFAULT_VISIBLE_TAGS)
-const isTagActive=(name:string)=>props.selectedTag.toLowerCase()===name.toLowerCase()
+
+onMounted(()=>{
+ syncTriggerEl()
+ window.addEventListener('resize',onWindowResize)
+})
+
+onBeforeUnmount(()=>{
+ window.removeEventListener('resize',onWindowResize)
+})
 </script>
 <template>
- <aside class="co-folder-rail" :class="{'co-folder-rail-collapsed':collapsed}" aria-label="文件夹与标签目录">
+ <aside ref="railRef" class="co-folder-rail" :class="{'co-folder-rail-collapsed':collapsed}" aria-label="文件夹与标签目录">
   <div class="co-folder-rail-head">
    <button type="button" class="co-folder-mini-btn" data-folder-rail-toggle :aria-expanded="!collapsed" :aria-label="collapsed?'展开文件夹边栏':'收起文件夹边栏'" @click="emit('toggleCollapsed')">
     <SourceIcon :name="collapsed?'docs-right':'docs-back'"/>
@@ -87,32 +124,25 @@ const isTagActive=(name:string)=>props.selectedTag.toLowerCase()===name.toLowerC
     </template>
    </div>
    <hr class="co-rail-divider">
-   <section class="co-rail-tag-section" data-tag-section aria-label="标签筛选">
-    <button type="button" class="co-rail-section-head" data-tag-section-toggle :aria-expanded="!tagsCollapsed" @click="tagsCollapsed=!tagsCollapsed">
-     <SourceIcon name="docs-tag"/>
-     <span class="co-folder-rail-title">标签</span>
-     <span class="co-folder-count" data-tag-total-count>{{tags.length}}</span>
-     <SourceIcon :name="tagsCollapsed?'docs-right':'docs-down'" class="co-rail-chevron"/>
-    </button>
-    <template v-if="!tagsCollapsed">
-     <label v-if="showTagSearch" class="co-rail-tag-search">
-      <SourceIcon name="docs-search"/>
-      <input v-model="tagQuery" type="search" class="co-rail-tag-search-input" data-tag-search-input placeholder="筛选标签" aria-label="筛选标签">
-     </label>
-     <div v-if="visibleTags.length" class="co-folder-list co-rail-tag-list">
-      <div v-for="item in visibleTags" :key="item.name" class="co-folder-row" :class="{'co-folder-active':isTagActive(item.name)}">
-       <button type="button" class="co-folder-item co-rail-tag-item" :class="{'co-current':isTagActive(item.name)}" :aria-pressed="isTagActive(item.name)" :data-tag-pill="item.name" @click="emit('toggleTag',item.name)">
-        <span class="co-folder-name"># {{item.name}}</span>
-        <span class="co-folder-count">{{item.count}}</span>
-       </button>
-      </div>
-     </div>
-     <p v-else class="co-rail-empty">{{tagQuery.trim()?'无匹配标签':'暂无标签'}}</p>
-     <button v-if="canToggleExpandAll" type="button" class="co-rail-expand-btn" data-tag-expand-toggle @click="tagsExpandedAll=!tagsExpandedAll">
-      {{tagsExpandedAll?'收起':'展开全部（共 '+tags.length+' 个）'}}
-     </button>
-    </template>
-   </section>
+   <CoTagQuickSection
+    ref="tagSectionRef"
+    :tags="tags"
+    :selected-tag="selectedTag"
+    :max-rows="DESKTOP_QUICK_TAG_LIMIT"
+    :picker-open="pickerOpen"
+    @open-picker="togglePicker"
+    @toggle-tag="emit('toggleTag',$event)"
+    @clear-tag="emit('clearTag')"
+   />
+   <CoTagPickerPopover
+    :open="pickerOpen&&!collapsed"
+    :tags="tags"
+    :selected-tag="selectedTag"
+    :anchor-el="triggerEl"
+    :rail-el="railRef"
+    @select="onPickerSelect"
+    @close="onPickerClose"
+   />
   </template>
  </aside>
 </template>

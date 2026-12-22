@@ -47,6 +47,12 @@ const activeFolderLabel=computed(()=>{
  if(state.value.folder_id==='unfiled')return '未归档'
  return folders.value.find(f=>f.id===state.value.folder_id)?.path||'文件夹'
 })
+const mobileOrgSummary=computed(()=>{
+ const parts:string[]=[]
+ if(state.value.folder_id)parts.push(activeFolderLabel.value)
+ if(state.value.tag)parts.push(state.value.tag)
+ return parts.join(' · ')
+})
 const hasActiveFilters=computed(()=>!!(state.value.q||state.value.status||state.value.folder_id||state.value.tag))
 const canChooseParent=computed(()=>{
  if(folderModal.value?.mode!=='rename'||!folderModal.value.target)return true
@@ -275,15 +281,22 @@ onBeforeUnmount(()=>{poller.stop();controller?.abort();clearTimeout(searchTimer)
      @rename-folder="openRenameFolder"
      @delete-folder="askDeleteFolder"
      @toggle-tag="toggleTag"
+     @clear-tag="change({tag:''})"
     />
     <div class="co-list-main">
      <div class="co-list-filters">
-      <button type="button" class="co-button co-mobile-org-btn" data-mobile-org-trigger @click="mobileOrgOpen=true">
-       <SourceIcon name="docs-folder"/><span>目录与筛选{{state.folder_id||state.tag?'（'+activeFolderLabel+(state.tag?' · '+state.tag:'')+'）':''}}</span>
-      </button>
+      <div class="co-mobile-org-control" :class="{'co-mobile-org-active':!!(state.folder_id||state.tag)}" data-mobile-org-control>
+       <button type="button" class="co-button co-mobile-org-btn" data-mobile-org-trigger @click="mobileOrgOpen=true">
+        <SourceIcon name="docs-folder"/><span class="co-mobile-org-label">目录与筛选</span>
+        <template v-if="mobileOrgSummary"><span class="co-mobile-org-sep" aria-hidden="true"></span><span class="co-mobile-org-summary" :title="mobileOrgSummary">{{mobileOrgSummary}}</span></template>
+       </button>
+       <button v-if="state.tag" type="button" class="co-mobile-org-clear" data-mobile-tag-clear :aria-label="'清除标签筛选 '+state.tag" @click="change({tag:''})">
+        <SourceIcon name="docs-close"/>
+       </button>
+      </div>
       <label class="co-search"><SourceIcon name="docs-search"/><input v-model="query" type="search" maxlength="300" placeholder="搜索文档标题" aria-label="搜索文档标题" @input="search"></label>
       <div class="co-status-tabs" role="group" aria-label="筛选状态"><button v-for="item in statuses" :key="item.key" class="co-button" :class="{'co-current':state.status===item.key}" :aria-pressed="state.status===item.key" :aria-label="item.label" @click="change({status:item.key})">{{item.label}} <span>{{data?.status_counts?.[item.key||'all']??(item.key===state.status?data?.total:0)??0}}</span></button></div>
-      <button v-if="state.tag" type="button" class="co-active-tag-chip" data-active-tag-chip :aria-label="'清除标签筛选 '+state.tag" @click="change({tag:''})">
+      <button v-if="state.tag&&railCollapsed" type="button" class="co-active-tag-chip" data-active-tag-chip :aria-label="'清除标签筛选 '+state.tag" @click="change({tag:''})">
        <span>#{{state.tag}}</span><SourceIcon name="docs-close"/>
       </button>
       <button type="button" class="co-button co-list-refresh-btn" data-list-manual-refresh aria-label="刷新文档列表" title="刷新文档列表" :disabled="manualRefreshing" @mousedown.prevent @click="manualRefreshList">
@@ -337,6 +350,7 @@ onBeforeUnmount(()=>{poller.stop();controller?.abort();clearTimeout(searchTimer)
    @rename-folder="openRenameFolder"
    @delete-folder="askDeleteFolder"
    @toggle-tag="toggleTag"
+   @clear-tag="change({tag:''})"
    @clear-all="change({folder_id:'',tag:''})"
   />
   <CoModal v-if="create" :title="create==='ai'?'AI 起草文档':'新建文档 / 粘贴 Markdown'" @close="!busy&&(create=null)">

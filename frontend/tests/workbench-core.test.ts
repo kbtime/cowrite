@@ -83,9 +83,10 @@ describe('AppShell auth mode display', () => {
 })
 
 describe('CoFolderRail tag folding & search', () => {
-  it('shows top 8 tags by default, expands all, and filters inline', async () => {
+  it('shows up to 5 quick tags with a fixed picker trigger, no expand-all button, and searches in popover', async () => {
     const tags = Array.from({ length: 12 }, (_, i) => ({ name: `标签${i + 1}`, count: 20 - i }))
     const wrapper = mount(CoFolderRail, {
+      attachTo: document.body,
       props: {
         folders: [{ id: 'f1', name: '方案', parent_id: null, path: '方案', doc_count: 2, created_at: '', updated_at: '' }],
         selectedFolderId: '',
@@ -96,14 +97,24 @@ describe('CoFolderRail tag folding & search', () => {
         collapsed: false,
       },
     })
-    expect(wrapper.findAll('[data-tag-pill]')).toHaveLength(8)
-    await wrapper.find('[data-tag-expand-toggle]').trigger('click')
-    expect(wrapper.findAll('[data-tag-pill]')).toHaveLength(12)
+    expect(wrapper.findAll('[data-tag-pill]')).toHaveLength(5)
+    expect(wrapper.find('[data-tag-expand-toggle]').exists()).toBe(false)
+    expect(wrapper.find('[data-tag-picker-trigger]').exists()).toBe(true)
 
-    const search = wrapper.find('[data-tag-search-input]')
-    await search.setValue('标签11')
-    expect(wrapper.findAll('[data-tag-pill]')).toHaveLength(1)
-    await wrapper.find('[data-tag-pill="标签11"]').trigger('click')
+    await wrapper.find('[data-tag-picker-trigger]').trigger('click')
+    const search = document.body.querySelector<HTMLInputElement>('[data-tag-picker-search]')
+    expect(search).not.toBeNull()
+    search!.value = '标签11'
+    search!.dispatchEvent(new Event('input'))
+    await wrapper.vm.$nextTick()
+
+    const options = document.body.querySelectorAll<HTMLButtonElement>('[data-tag-option]')
+    expect(options).toHaveLength(1)
+    expect(options[0].getAttribute('data-tag-option')).toBe('标签11')
+    options[0].click()
+    await wrapper.vm.$nextTick()
     expect(wrapper.emitted('toggleTag')?.[0]).toEqual(['标签11'])
+    expect(document.body.querySelector('[data-tag-popover]')).toBeNull()
+    wrapper.unmount()
   })
 })
