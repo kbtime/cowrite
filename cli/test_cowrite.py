@@ -383,14 +383,14 @@ class TestCowriteCLI(unittest.TestCase):
             asset_hash = hashlib.sha256((assets_dir / name).read_bytes()).hexdigest()
             self.assertEqual(cli_hash, asset_hash, f"{name} mismatch between cli/ and backend/app/cli_assets/")
 
-    def test_cli_version_is_1_1_1(self) -> None:
-        self.assertEqual(cowrite.VERSION, "1.1.1")
+    def test_cli_version_is_1_1_2(self) -> None:
+        self.assertEqual(cowrite.VERSION, "1.1.2")
         buf = io.StringIO()
         with mock.patch("sys.stdout", buf):
             with self.assertRaises(SystemExit) as ctx:
                 cowrite.main(["--version"])
         self.assertEqual(ctx.exception.code, 0)
-        self.assertEqual(buf.getvalue().strip(), "cowrite-cli 1.1.1")
+        self.assertEqual(buf.getvalue().strip(), "cowrite-cli 1.1.2")
 
 
 if __name__ == "__main__":

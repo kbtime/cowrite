@@ -90,7 +90,7 @@
  .co-intent-pills{gap:8px}
  .co-intent-pill.co-button{min-height:44px;padding:8px 12px;font-size:13px}
 }
-.co-source-editor{padding:20px;display:flex;flex-direction:column;min-height:100%;gap:12px}.co-source-text{flex:1;resize:vertical;width:100%;min-height:60dvh;white-space:pre-wrap;overflow-wrap:anywhere}
+.co-source-editor{padding:20px;display:flex;flex-direction:column;min-height:100%;gap:12px}.co-source-text{flex:1 0 auto;resize:vertical;width:100%;min-height:60dvh;white-space:pre-wrap;overflow-wrap:anywhere}
 .co-desktop-revisions{min-width:0;min-height:0;overflow:hidden}.co-revision-pane{display:flex;flex-direction:column;gap:8px;height:100%;min-width:0;min-height:0}
 .co-revision-head{border:1px solid var(--co-line);background:#fff;border-radius:12px;padding:8px 12px;display:flex;flex-direction:column;gap:6px;flex:none}
 .co-rev-bar-top{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}
