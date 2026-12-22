@@ -237,6 +237,7 @@ export function documentSession(initial:Doc) {
   if(sync.tags!==null&&sync.tags!==undefined)state.doc.tags=sync.tags
   if(sync.pending_count!==null&&sync.pending_count!==undefined)state.doc.pending_count=sync.pending_count
   if(sync.snapshot_count!==null&&sync.snapshot_count!==undefined)state.doc.snapshot_count=sync.snapshot_count
+  if('latest_final_version' in sync&&sync.latest_final_version!==undefined)state.doc.latest_final_version=sync.latest_final_version
   if(sync.annotations!==null&&sync.annotations!==undefined)state.doc.annotations=sync.annotations
   return {newProposedIds,orgChanged,statusChanged}
  }
@@ -265,6 +266,7 @@ export function documentSession(initial:Doc) {
   state.doc.tags=updated.tags
   state.doc.pending_count=updated.pending_count
   state.doc.snapshot_count=updated.snapshot_count
+  if(updated.latest_final_version!==undefined)state.doc.latest_final_version=updated.latest_final_version
   state.doc.annotations=updated.annotations
   if(updated.content_revision>state.doc.content_revision&&(state.dirty||state.pendingInput)){
    state.remote=updated

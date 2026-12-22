@@ -9,7 +9,8 @@
 ## 核心特性
 
 - **8 类语义审阅标记**：内置标红、标黄、标绿、加粗、斜体、下划线、波浪线、删除线 8 类标记，让修改意图可精准传递给大模型或外部 Agent；复制、下载或 `cowrite pull` 时默认一键剥离审阅彩标，交付纯净 Markdown。
-- **双轨版本同步**：将正文 `content_revision` 与协同 `sync_version` 解耦，外部 Agent 提交修订提案或异步自动打标不会打断人类正在编辑的正文；顶栏实时显示同步状态点并支持手动刷新。
+- **定稿与继续修订**　点击「确认定稿」后，双写保存当前版本并切换到只读视图。点「继续修订」可接着编辑，原定稿保留在「历史版本」中。定稿不会自动下载文件。
+- **同步与取回**　正文版本和协作状态分别同步。打开「更多」即可复制链接、复制纯净 Markdown、下载当前稿或刷新同步状态。用 `cowrite pull` 取回当前稿，加 `--final` 只取最近的定稿。
 - **红绿 Diff 逐段取舍**：支持多段提案折叠未改动上下文、逐段勾选/采纳/跳过、每步快照一键撤销以及历史版本 Diff 对比。
 - **零外部中间件与双认证安全**：基于 FastAPI + SQLite WAL + Vue 3 + TipTap 构建，无需 Postgres、Redis 或对象存储。支持 `local`（本机免登 + 强制回环 Fail-Closed 护栏）与 `password`（`scrypt` 加盐哈希、Fernet 加密 LLM Key、SHA-256 `cw_` Token、非 root UID `10001`、可选 OIDC SSO 默认关闭）双模式。
 
@@ -81,7 +82,7 @@ cowrite propose <url-or-id> --quote '原文' --context-before '前文' --text '�
 cowrite propose <url-or-id> --ann <ann_id> --file patch.md --note '原因'
 cowrite propose <url-or-id> --full --file revised.md --note '全文修订'
 cowrite meta <url-or-id> [--folder '已有大类' | --unfiled] [--tag '标签1,标签2' | --clear-tags]
-cowrite pull <url-or-id> [-o out.md] [--force] [--keep-marks] [--stdout]
+cowrite pull <url-or-id> [--final] [-o out.md] [--force] [--keep-marks] [--stdout]
 ```
 
 ## 更多实景截图

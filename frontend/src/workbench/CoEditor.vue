@@ -25,9 +25,9 @@ function sameJson(a:unknown,b:unknown):boolean {
  for(const k of ka)if(!Object.prototype.hasOwnProperty.call(ob,k)||!sameJson(oa[k],ob[k]))return false
  return true
 }
-const props=defineProps<{md:string;baseMd:string;json:Record<string,unknown>|null;annotations:Annotation[];source:boolean;disabled?:boolean;suspend?:boolean;markSemantics?:Partial<Record<MarkKey,MarkSemanticBrief>>|null}>()
+const props=defineProps<{md:string;baseMd:string;json:Record<string,unknown>|null;annotations:Annotation[];source:boolean;disabled?:boolean;readonly?:boolean;suspend?:boolean;mobileRevisionsCount?:number;markSemantics?:Partial<Record<MarkKey,MarkSemanticBrief>>|null}>()
 const emit=defineEmits<{
- change:[value:{md:string;json:Record<string,unknown>;canonicalBase?:string}];locate:[id:string];insert:[range:{start:number;end:number;quote_text:string}];message:[text:string];annotate:[intent:string];selectionChange:[hasSelection:boolean];pendingChange:[pending:boolean]
+ change:[value:{md:string;json:Record<string,unknown>;canonicalBase?:string}];locate:[id:string];insert:[range:{start:number;end:number;quote_text:string}];message:[text:string];annotate:[intent:string];selectionChange:[hasSelection:boolean];pendingChange:[pending:boolean];openRevisions:[]
 }>()
 const editor=shallowRef<Editor>(),version=ref(0),sourceText=ref(props.md),sourceInput=ref<HTMLTextAreaElement|null>(null)
 const sourceHasSelection=ref(false),bubbleDismissed=ref(false)
@@ -115,7 +115,7 @@ function changed() {
 function queueDecorations() {
  clearTimeout(decorationsTimer)
  decorationsTimer=setTimeout(()=>{
-  if(props.disabled)return
+  if(props.disabled||props.readonly)return
   if(editor.value&&!editor.value.isDestroyed){
    const ed=editor.value,valid=new Set(props.annotations.filter(item=>item.anchor_valid&&['open','proposed'].includes(item.status)).map(item=>item.id))
    const tr=ed.state.tr
@@ -150,7 +150,7 @@ function receive() {
 }
 function flushSource() {
  clearTimeout(sourceTimer)
- if(!sourcePending.value||!editor.value)return
+ if(!sourcePending.value||!editor.value||props.readonly)return
  if(sourceText.value===rawSnapshot){
   sourcePending.value=false
   emit('pendingChange',false)
@@ -179,6 +179,7 @@ function discardPendingSource() {
  emit('pendingChange',false)
 }
 function sourceChange() {
+ if(props.readonly)return
  sourcePending.value=true
  emit('pendingChange',true)
  clearTimeout(sourceTimer)
@@ -193,7 +194,7 @@ function replaceMarkdown(source:string) {
 }
 watch(()=>[props.md,props.json],receive)
 watch(()=>props.annotations,queueDecorations,{deep:true})
-watch(()=>props.disabled,value=>{editor.value?.setEditable(!value,false);if(!value)queueDecorations()})
+watch(()=>[props.disabled,props.readonly],([dis,ro])=>{editor.value?.setEditable(!(dis||ro),false);if(ro)showBlocks.value=false;if(!dis&&!ro)queueDecorations()})
 watch(()=>props.source,()=>{flushSource();sourceText.value=rawSnapshot;if(!props.source)sourceHasSelection.value=false;void nextTick(()=>{if(props.source)syncSourceSelection();positionBubble()})})
 watch(()=>props.suspend,value=>{if(value&&canvas instanceof HTMLElement)canvas.style.paddingBottom='';else void nextTick(positionBubble)})
 function active(name:string) {
@@ -294,7 +295,7 @@ function block(value:string) {
 }
 onMounted(()=>{
  const ed=createDocumentEditor(props.md,{insert:insertAt,locate:id=>emit('locate',id)})
- editor.value=ed;ed.setEditable(!props.disabled)
+ editor.value=ed;ed.setEditable(!(props.disabled||props.readonly))
  remember(props.md)
  ed.on('update',changed)
  ed.on('selectionUpdate',()=>{
@@ -310,8 +311,17 @@ onBeforeUnmount(()=>{clearTimeout(sourceTimer);clearTimeout(decorationsTimer);if
 defineExpose({range,rangeDetail,locate,insertAt,anchor,undoChange,replaceMarkdown,flush:flushSource,discardPendingSource,hasPendingSource:()=>sourcePending.value})
 </script>
 <template>
- <div ref="container" class="co-editor" :aria-busy="disabled">
-  <div v-if="!source&&editor" class="co-block-tools" role="toolbar" aria-label="段落与结构">
+ <div ref="container" class="co-editor" :class="{'co-editor-readonly':!!readonly}" :aria-busy="disabled">
+  <div v-if="editor" class="co-wb-quick co-wb-mobile">
+   <template v-if="!source&&!readonly">
+    <button type="button" class="co-wb-ink" :disabled="disabled" :aria-expanded="showBlocks" @click="showBlocks=!showBlocks"><SourceIcon name="wb-pen"/><span>格式与结构</span></button>
+    <button type="button" class="co-wb-ink" :disabled="disabled" @click="insertAt()"><SourceIcon name="wb-insert"/><span>行间插入</span></button>
+   </template>
+   <span v-else-if="!source&&readonly" class="co-wb-quick-label" data-mobile-readonly-label>定稿只读</span>
+   <span v-else class="co-wb-quick-label">{{readonly?'定稿只读 · 源码':'Markdown 源码'}}</span>
+   <button type="button" class="co-wb-ink co-wb-changes" data-mobile-revisions-btn @click="emit('openRevisions')"><SourceIcon name="wb-revisions"/><span>修订 ({{mobileRevisionsCount??0}})</span></button>
+  </div>
+  <div v-if="!source&&editor&&!readonly" class="co-block-tools co-wb-desktop" role="toolbar" aria-label="段落与结构">
    <button type="button" class="co-button" :disabled="disabled" :aria-expanded="showBlocks" @click="showBlocks=!showBlocks"><SourceIcon name="docs-pen"/>格式与结构</button>
    <button type="button" class="co-button" :disabled="disabled" @click="insertAt()"><SourceIcon name="docs-insert"/>行间插入</button>
    <div v-if="showBlocks" class="co-block-options">
@@ -324,7 +334,16 @@ defineExpose({range,rangeDetail,locate,insertAt,anchor,undoChange,replaceMarkdow
    <div v-if="showLink" class="co-inline-form"><input v-model="link" class="co-input" aria-label="链接地址" placeholder="https://"><button type="button" class="co-button" @click="setLink">应用链接</button></div>
    </div>
   </div>
-  <div v-if="!source&&hasSelection&&!disabled&&!suspend&&!bubbleDismissed" ref="bubble" class="co-bubble" :style="bubbleStyle" role="toolbar" aria-label="选中文字的标记与批注" @mousedown.prevent>
+  <div v-if="!source&&editor&&!readonly&&showBlocks" class="co-block-options co-wb-mobile co-wb-mobile-blocks">
+   <select aria-label="段落格式" class="co-input" :disabled="disabled" @change="block(($event.target as HTMLSelectElement).value)"><option value="paragraph">正文</option><option v-for="n in 4" :key="n" :value="n">标题 {{n}}</option></select>
+   <button type="button" class="co-button" :disabled="disabled" @click="editor.chain().focus().toggleBulletList().run()">无序列表</button><button type="button" class="co-button" :disabled="disabled" @click="editor.chain().focus().toggleOrderedList().run()">有序列表</button><button type="button" class="co-button" :disabled="disabled" @click="editor.chain().focus().toggleTaskList().run()">任务列表</button>
+   <button type="button" class="co-button" :disabled="disabled" @click="editor.chain().focus().toggleBlockquote().run()">引用</button><button type="button" class="co-button" :disabled="disabled" @click="editor.chain().focus().toggleCodeBlock().run()"><SourceIcon name="docs-code"/>代码块</button>
+   <button type="button" class="co-button" :disabled="disabled" @click="editor.chain().focus().insertTable({rows:3,cols:3,withHeaderRow:true}).run()">表格</button><button type="button" class="co-button" :disabled="disabled" @click="editor.chain().focus().setHorizontalRule().run()">分隔线</button>
+   <button type="button" class="co-button" :disabled="disabled" @click="showLink=!showLink"><SourceIcon name="docs-linkDoc"/>链接</button>
+   <template v-if="editor.isActive('table')"><button type="button" class="co-button" @click="editor.chain().focus().addRowAfter().run()">加行</button><button type="button" class="co-button" @click="editor.chain().focus().addColumnAfter().run()">加列</button><button type="button" class="co-button co-danger" @click="editor.chain().focus().deleteRow().run()">删行</button><button type="button" class="co-button co-danger" @click="editor.chain().focus().deleteColumn().run()">删列</button><button type="button" class="co-button co-danger" @click="editor.chain().focus().deleteTable().run()">删除表格</button></template>
+   <div v-if="showLink" class="co-inline-form"><input v-model="link" class="co-input" aria-label="链接地址" placeholder="https://"><button type="button" class="co-button" @click="setLink">应用链接</button></div>
+  </div>
+  <div v-if="!source&&hasSelection&&!disabled&&!readonly&&!suspend&&!bubbleDismissed" ref="bubble" class="co-bubble" :style="bubbleStyle" role="toolbar" aria-label="选中文字的标记与批注" @mousedown.prevent>
    <div class="co-bubble-group co-mark-colors">
     <button v-for="tool in colorTools" :key="tool.name" type="button" class="co-icon co-bubble-btn" :class="{'co-current':active(tool.name)}" :data-mark-tool="tool.name" :aria-label="markToolHint(tool.name)" :title="markToolHint(tool.name)" :aria-pressed="!!active(tool.name)" @click="mark(tool.name)"><SourceIcon :name="'docs-'+tool.icon"/><span class="co-swatch-color" :style="{background:colors[tool.name as keyof typeof colors]}"></span></button>
    </div>
@@ -337,7 +356,7 @@ defineExpose({range,rangeDetail,locate,insertAt,anchor,undoChange,replaceMarkdow
     <button type="button" class="co-button co-primary co-bubble-annotate" aria-label="添加批注" @click="emit('annotate','')"><SourceIcon name="docs-comment"/><span>批注</span></button>
    </div>
   </div>
-  <div v-if="source" class="co-source-editor"><p class="co-muted">Markdown 源码 · 选中文字后可从修订栏添加批注，Alt+Enter 可在阅读视图插入。</p><textarea ref="sourceInput" v-model="sourceText" class="co-source-text co-input co-mono" aria-label="Markdown 源码" :disabled="disabled" spellcheck="false" @input="sourceChange" @select="syncSourceSelection" @keyup="syncSourceSelection" @mouseup="syncSourceSelection" @blur="flushSource();syncSourceSelection()"></textarea></div>
+  <div v-if="source" class="co-source-editor"><p class="co-muted co-wb-desktop">{{readonly?'定稿只读 · 可选中复制源码，点击「继续修订」后可编辑。':'Markdown 源码 · 选中文字后可从修订栏添加批注，Alt+Enter 可在阅读视图插入。'}}</p><textarea ref="sourceInput" v-model="sourceText" class="co-source-text co-input co-mono" aria-label="Markdown 源码" :readonly="readonly" :disabled="disabled" spellcheck="false" @input="sourceChange" @select="syncSourceSelection" @keyup="syncSourceSelection" @mouseup="syncSourceSelection" @blur="flushSource();syncSourceSelection()"></textarea></div>
   <EditorContent v-else-if="editor" :editor="editor" class="co-paper"/>
  </div>
 </template>

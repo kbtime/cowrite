@@ -1,10 +1,11 @@
 import { ApiError, request } from '../api'
-import { apiUrl } from '../runtimeConfig'
+import { apiUrl, docRoutePath, publicBaseUrl } from '../runtimeConfig'
 import type {
   AutoTagOut,
   Doc,
   DocMetaPatch,
   DocStatus,
+  DocStatusPatch,
   DocSync,
   Folder,
   FoldersListing,
@@ -13,6 +14,7 @@ import type {
   MarkKey,
   MarkSemanticsResponse,
   Model,
+  Summary,
 } from './types'
 
 export const docsPath = '/api/docs'
@@ -46,8 +48,9 @@ export function patchDocMeta(id: string, body: DocMetaPatch) {
   return request<Doc>(`${docPath(id)}/meta`, { method: 'PATCH', body })
 }
 
-export function patchDocStatus(id: string, status: DocStatus) {
-  return request<Doc>(`${docPath(id)}/status`, { method: 'PATCH', body: { status } })
+export function patchDocStatus(id: string, input: DocStatus | DocStatusPatch) {
+  const body = typeof input === 'string' ? { status: input } : input
+  return request<Doc>(`${docPath(id)}/status`, { method: 'PATCH', body })
 }
 
 export function autoTagDoc(id: string, mode: 'merge' | 'replace' = 'merge') {
@@ -72,6 +75,19 @@ export function deleteFolder(id: string) {
 
 export function downloadDocUrl(id: string, stripMarks = true): string {
   return apiUrl(`${docPath(id)}/download?strip_marks=${stripMarks ? '1' : '0'}`)
+}
+
+export function downloadLatestFinalUrl(id: string, stripMarks = true): string {
+  return apiUrl(`${docPath(id)}/finals/latest/download?strip_marks=${stripMarks ? '1' : '0'}`)
+}
+
+export function downloadFinalSnapshotUrl(id: string, snapshotId: string, stripMarks = true): string {
+  return apiUrl(`${docPath(id)}/finals/${encodeURIComponent(snapshotId)}/download?strip_marks=${stripMarks ? '1' : '0'}`)
+}
+
+export function docShareUrl(doc: Pick<Summary, 'id' | 'review_url'>): string {
+  if (/^https?:\/\//.test(doc.review_url || '')) return doc.review_url
+  return `${publicBaseUrl()}${docRoutePath(doc.id)}`
 }
 
 export function getMarkSemantics(signal?: AbortSignal) {

@@ -100,11 +100,13 @@ class Version(Input):
 class Patch(Input):
     revision: int | None = Field(default=None, ge=1)
     content_revision: int | None = Field(default=None, ge=1)
+    sync_version: int | None = Field(default=None, ge=1)
     title: str | None = Field(default=None, min_length=1, max_length=300)
     content_md: str | None = Field(default=None, max_length=MAX_BYTES)
     canonical_base_md: str | None = Field(default=None, max_length=MAX_BYTES)
     doc_json: dict[str, Any] | None = None
     status: Status | None = None
+    confirm_pending: bool = False
     commit_baseline: bool = False
     folder_id: str | None = Field(default=None, max_length=100)
     folder_path: str | None = Field(default=None, max_length=200)
@@ -246,6 +248,10 @@ class DocMetaPatch(Input):
 
 class DocStatusPatch(Input):
     status: Status
+    revision: int | None = Field(default=None, ge=1)
+    content_revision: int | None = Field(default=None, ge=1)
+    sync_version: int | None = Field(default=None, ge=1)
+    confirm_pending: bool = False
 
 
 class AutoTagRequest(Input):
@@ -372,6 +378,7 @@ class DocSummary(BaseModel):
     updated_at: str
     review_url: str
     pending_count: int
+    latest_final_version: int | None = None
     folder_id: str | None = None
     folder_path: str | None = None
     tags: list[str] = Field(default_factory=list)
@@ -404,6 +411,7 @@ class DocSync(BaseModel):
     tags: list[str] | None = None
     pending_count: int | None = None
     snapshot_count: int | None = None
+    latest_final_version: int | None = None
     annotations: list[AnnotationOut] | None = None
 
 

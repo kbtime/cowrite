@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: cowrite:1.2.1
+    image: cowrite:1.3.0
     container_name: cowrite
     restart: unless-stopped
     ports:

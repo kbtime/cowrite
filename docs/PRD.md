@@ -48,3 +48,11 @@
 - 多租户组织架构与复杂 RBAC。
 - 内置向量库/RAG 检索中台或外部文件网盘服务。
 - 宿主机私有同步目录落盘或历史内部表结构兼容迁移。
+
+## 5. 定稿版本留存与按需取回行为约定
+
+1. **统一写入与原子存档**：`PATCH /api/docs/{id}/status` 与 `PATCH /api/docs/{id}` 在 `status=finalized` 时走同一套版本校验、待处理项防护与事务存档逻辑。正文同时变更时，先保存请求中的新标题/正文/富文本结构，再在同一事务内写入 `doc_snapshots(trigger='finalized')`（复用单篇连续 `version_no`，`summary="确认定稿"`）；仅定稿或继续修订不增加 `content_revision`，不重置 `base_content_md`，仅递增 `sync_version`。
+2. **待处理项与版本冲突防护**：未处理批注或待验收提案沿用 `pending_count` 口径。存在待处理项且未带 `confirm_pending=true` 时返回 `409 pending_review_items`（不会自动采纳、驳回或丢弃批注）；显式 `confirm_pending=true` 须同时携带 `content_revision` 与 `sync_version`（缺失返 `422 version_required`），正文变化返 `409 revision_conflict`，纯同步版本变化返 `409 sync_conflict`。重复提交同一已定稿内容不重复写快照，过期 `sync_version` 重试被拒绝。无版本旧式纯状态请求在无待处理项时保持兼容。
+3. **继续修订与旧版定稿留存**：定稿后可显式切回 `revising`，或真实修改标题/正文/富文本结构、新增批注、提交提案时自动回到 `revising`；仅改标签或文件夹不改变定稿状态。草稿改动不会覆盖旧定稿快照；恢复历史版本先做 `before_restore` 备份且恢复结果为修订稿。既有库中仅有 `status='finalized'` 而无定稿快照的旧文档，仅通过幂等前向 SQL 迁移 `0002_finalize_snapshots.sql` 留存为 `trigger='finalized'`、`summary="旧版定稿留存"`，仅记录实际留存时间，不修改原正文也不编造过去签认时间。
+4. **显式取回与权限边界**：文档详情、列表与 `/api/docs/{id}/sync` 返回 `latest_final_version`（正整数或 `null`）。`GET /api/docs/{id}/finals/latest/download` 沿用文档只读权限（支持管理员网页端与 `docs:read` Token）；`GET /api/docs/{id}/finals/{snapshot_id}/download` 沿用历史记录管理员网页端权限（拒绝 Bot Token）。两条接口仅返回该文档 `trigger='finalized'` 的快照，缺失、普通历史或跨文档 ID 均返 `404 final_not_found`，不回退工作稿；沿用 `strip_marks`、文件名安全规则与子路径 `BASE_PATH`。原 `/download` 与 `cowrite pull` 默认仍取当前稿，新增 `cowrite pull --final` 显式取最近定稿且不静默回退。
+5. **精简工作台与只读定稿态**：桌面端收起平铺大号按钮与独立元信息行，手机端取消底栏并将修订计数移至正文工具行右端；状态菜单仅提供「待审阅 / 修订中」，「确认定稿」为唯一右端主按钮，先刷出并串行等待标题与源码最后输入保存成功后才提交定稿。复制链接（保持规范 `BASE_PATH/doc/<doc_id>`）、复制纯净 MD、下载当前稿（仍可选纯净/保留标记）、同步时间与手动刷新收归「更多」。定稿成功后显示「已定稿 vN」（复用真实 `latest_final_version`），主按钮原位切换为「继续修订」，编辑切为「正文」，标题/正文/源码进入界面只读可复制态（远端定稿且本地有未保存修改时保留可编辑并提醒）；历史抽屉区分定稿与普通快照，支持「全部 / 仅定稿」筛选、全文预览/对比及选中定稿单独下载，恢复前备份与二次确认不变。

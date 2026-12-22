@@ -352,6 +352,8 @@ describe('Bug 2: load latest confirm guard and persistent autosave-paused banner
         content_revision: serverDoc.content_revision + 1,
         sync_version: serverDoc.sync_version + 1,
       }
+      await wrapper.find('[data-more-menu-trigger]').trigger('click')
+      await flushPromises()
       await wrapper.find('[data-manual-refresh]').trigger('click')
       await flushPromises()
       await wrapper.find('[data-load-latest-btn]').trigger('click')
@@ -440,14 +442,17 @@ describe('Bug 3: status-only updates refresh silently without content conflict',
       await vi.advanceTimersByTimeAsync(300)
       await flushPromises()
 
-      expect((wrapper.find('[data-doc-status-select]').element as HTMLSelectElement).value).toBe('finalized')
+      expect(vm.controller.state.doc.status).toBe('finalized')
+      expect(wrapper.find('[data-remote-finalized-banner]').exists()).toBe(true)
       expect(vm.controller.state.doc.content_revision).toBe(1)
       expect(vm.controller.state.remoteContentChanged).toBe(false)
       expect(vm.controller.state.conflict).toBe(false)
       expect(wrapper.find('[data-remote-content-banner]').exists()).toBe(false)
 
       // Window A changes status via dedicated /status endpoint
-      await wrapper.find('[data-doc-status-select]').setValue('pending_review')
+      await wrapper.find('[data-doc-status-trigger]').trigger('click')
+      await flushPromises()
+      await wrapper.find('[data-doc-status-option="pending_review"]').trigger('click')
       await flushPromises()
       expect(statusUrls).toHaveLength(1)
       expect(statusUrls[0]).toContain('/api/docs/doc_1/status')

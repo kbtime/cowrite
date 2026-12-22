@@ -42,3 +42,30 @@
 - **合成样例截图**（均为合成数据；窄屏为桌面浏览器视口仿真，未做真机实测）：
   - 桌面端空态（`1440` 宽）：[`./assets/batch-accept-empty.png`](./assets/batch-accept-empty.png)
   - 窄屏抽屉空态（`320` 宽，浏览器模拟）：[`./assets/batch-accept-compact.png`](./assets/batch-accept-compact.png)
+
+## 6. 定稿版本留存与按需取回验收（后端与 CLI）
+
+- **双路径原子性与不变量**：覆盖 `PATCH /api/docs/{id}/status` 与 `PATCH /api/docs/{id}`（纯定稿及正文/标题/标记同步定稿），验证 `trigger='finalized'` 快照复用 `version_no`、`base_content_md` 与 `manual_diffs` 保留、`content_revision` 与 `sync_version` 语义正确，以及快照写入失败时的全事务回滚。
+- **防护与幂等重试**：覆盖 `open` 批注与 `proposed` 提案（含全文提案）未确认返 `409 pending_review_items`、`confirm_pending=true` 缺版本返 `422 version_required`、正文变更返 `409 revision_conflict`、同步变化返 `409 sync_conflict`、确认后批注原样保留、重复定稿不新增快照且不虚增 `sync_version`、过期重试被拒、无版本旧式请求在无待处理项时兼容。
+- **继续修订、二次定稿与下载防冒充**：覆盖修改标题/正文/富文本/批注/提案回到 `revising` 而改标签/目录保持 `finalized`、草稿不覆盖旧定稿、二次定稿保留旧版、恢复历史先备份且回到 `revising`；覆盖未定稿、普通历史（`initial`/`manual`/`before_*`）、跨文档定稿 ID 返回 `404 final_not_found`；覆盖密码模式与本机模式下管理员 Cookie、`docs:read`/`docs:write` Token 与未登录的权限矩阵、`strip_marks=1|0`、危险文件名清洗与 `BASE_PATH=/cowrite` 子路径。
+- **旧版留存迁移**：构造仅含 `0001_init.sql` 的合成旧库，验证幂等前向 SQL 迁移 `0002_finalize_snapshots.sql` 留存 `summary='旧版定稿留存'`、不改动旧正文、记录真实留存时间而非过去签认时间，且重复执行不重复插入。
+- **CLI 与资产校验**：覆盖 `cowrite pull --final`（含 `-o`、`--force`、`--keep-marks`、`--stdout`、`--json`、子路径），验证服务端 `404 final_not_found` 时直接报错退出且绝不静默回退 `/download` 或写入文件；覆盖 `cowrite read` 展示与透出 `latest_final_version`；校验 `cli/` 与 `backend/app/cli_assets/` 三对文件 SHA-256 逐字节一致。
+- **范围说明**：后端、迁移、CLI 已完成专项测试；前端已完成工作台精简工具栏、确认定稿闭环、只读定稿态与历史筛选下载的 Vitest 回归覆盖（`finalize-workbench.test.ts` 及受影响用例）。真实浏览器全链路及 `1440/1024/390/320` 视口视觉与触控热区实测由独立 QA 统一执行。
+
+## 7. 工作台确认定稿与精简工具栏前端回归（Vitest）
+
+- **定稿闭环与防错**：覆盖标题与源码 300ms 缓冲输入先 flush + 串行保存后定稿、连续点击防重、保存失败/冲突/远端新正文阻断定稿、待处理项弹窗展示服务器 `pending_count`/`open_count`/`proposed_count` 与取消/确认（固化 `content_revision` + `sync_version` + `confirm_pending: true`，不修改批注）、确认期间 `sync_conflict` 取消不自动补签。
+- **状态与只读保护**：覆盖状态菜单不含单独「已定稿」、展示真实 `latest_final_version`（含超三位 `v1234` 与不误用 `snapshot_count`）、定稿后「编辑」变「正文」且标题/源码/修订栏只读可查看复制、引导「继续修订」、`/sync` 同步最近定稿号以及远端定稿时保护本地未保存稿。
+- **工具栏、历史与子路径**：覆盖长标题/长自定义 Agent 来源/8 标签、「更多」桌面浮层与手机抽屉（复制链接规范 `BASE_PATH/doc/<id>`、复制纯净 MD、下载 `.md`、同步刷新）、`Esc` 仅键盘态还焦点与点外关闭、`CoTagInput` 中文组词保护、历史抽屉「全部/仅定稿」筛选、旧版定稿留存标注与仅定稿显示 `下载 vN`（含 `/cowrite` 子路径）。
+- **定稿后撤销与历史恢复防写保护**：覆盖直接定稿、确认待处理项定稿、远端元数据同步进入定稿后清除旧撤销条且不复活，定稿请求进行中与已定稿时禁用按钮并拦截 `undoLastAccept` 避免误发 `/restore`（取消或失败且仍在修订时保留合法撤销）；覆盖历史抽屉在当前文档已定稿或定稿中时提示先「继续修订」、禁用恢复并自动关闭或拦截已打开确认弹窗（预览/对比/筛选/下载不受影响），以及「继续修订」后允许恢复选中的历史定稿并走原有备份确认流程。
+
+## 8. 定稿工作台浏览器验收（v1.3.0）
+
+在本地子路径部署中使用合成数据。桌面视口为 1440 × 900 和 1024 × 768，手机采用 Chromium 390 × 844 和 320 × 568 视口模拟。未进行真机测试。
+
+- 定稿前保存最后输入。仍有待处理建议时可返回处理，明确确认后只保留当前正文。检查没有触发下载或自动采纳。
+- 让一个窗口延迟收到旧定稿状态。较新的修订状态和有效撤销应保留。真正收到定稿后，撤销和已打开的恢复确认框都应关闭。
+- 继续修订并恢复历史后，核对恢复前备份与定稿。先前下载的定稿和重新取回的同一定稿应逐字节一致。
+- 顶栏只显示一个状态和一个主操作。手机历史抽屉中的版本与预览均可滚动到底，下载和恢复按钮无遮挡。
+
+[桌面工具栏](assets/finalize-workbench.png) · [手机历史版本](assets/finalize-history-mobile.png)

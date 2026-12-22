@@ -22,7 +22,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Optional, Tuple
 
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 DEFAULT_BASE_URL = "http://127.0.0.1:8092"
 DEFAULT_TIMEOUT = 30
 MAX_BYTES = 2 * 1024 * 1024
@@ -483,9 +483,11 @@ def cmd_read(args: argparse.Namespace, base_url: str, token: Optional[str]) -> i
 
     marks = doc.get("semantic_marks") or []
     anns = doc.get("annotations") or []
+    latest_final = doc.get("latest_final_version")
+    final_part = f" | latest_final=v{latest_final}" if isinstance(latest_final, int) and latest_final >= 1 else ""
     lines = [
         f"文档：{doc.get('id')} — {doc.get('title')}",
-        f"状态：{STATUS_LABELS.get(doc.get('status', ''), doc.get('status', ''))} | rev={doc.get('content_revision')} | sync={doc.get('sync_version')}",
+        f"状态：{STATUS_LABELS.get(doc.get('status', ''), doc.get('status', ''))} | rev={doc.get('content_revision')} | sync={doc.get('sync_version')}{final_part}",
         f"文件夹：{doc.get('folder_path') or '未归档'} | 标签：{', '.join(doc.get('tags') or []) or '无'}",
     ]
     if marks:
@@ -572,10 +574,15 @@ def cmd_pull(args: argparse.Namespace, base_url: str, token: Optional[str]) -> i
         raise CowriteError("-o/--output 与 --stdout 不能同时指定", exit_code=2)
     doc_id = parse_doc_id(args.target)
     strip_marks = 0 if args.keep_marks else 1
+    download_path = (
+        f"/api/docs/{urllib.parse.quote(doc_id)}/finals/latest/download"
+        if args.final
+        else f"/api/docs/{urllib.parse.quote(doc_id)}/download"
+    )
     raw, disposition = _api_download(
         base_url,
         token,
-        f"/api/docs/{urllib.parse.quote(doc_id)}/download",
+        download_path,
         query={"strip_marks": strip_marks},
         timeout=args.timeout,
     )
@@ -651,12 +658,14 @@ def cmd_pull(args: argparse.Namespace, base_url: str, token: Optional[str]) -> i
         "output": str(target),
         "bytes": len(raw),
         "strip_marks": bool(strip_marks),
+        "final": bool(args.final),
     }
     mode_label = "纯净 Markdown" if strip_marks else "保留审阅标记"
+    scope_label = "最近定稿" if args.final else "当前稿"
     return _output(
         payload,
         args.json,
-        [f"已拉取（{mode_label}）：{target} ({len(raw)} 字节)"],
+        [f"已拉取{scope_label}（{mode_label}）：{target} ({len(raw)} 字节)"],
     )
 
 
@@ -724,6 +733,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_pull = sub.add_parser("pull", parents=[common], help="拉取纯净（或保留标记）的 Markdown 到本地")
     p_pull.add_argument("target")
+    p_pull.add_argument("--final", action="store_true", help="显式拉取最近一次定稿版本（无定稿时直接报错，不回退工作稿）")
     p_pull.add_argument("-o", "--output", default=None, help="目标文件路径或目录（默认保存为当前目录 <标题>.md）")
     p_pull.add_argument("-f", "--force", action="store_true", help="显式允许覆盖已存在的目标文件")
     p_pull.add_argument("--keep-marks", action="store_true", help="保留审阅 HTML 标记（默认剥离为纯净 Markdown）")

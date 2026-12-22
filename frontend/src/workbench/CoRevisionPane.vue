@@ -8,7 +8,7 @@ import type {Annotation,Doc,Model} from './types'
 import type {LocalDiff} from './diff'
 
 export type FullDocPlan={segments:DiffSegment[];hunks:DiffHunk[]}
-const props=defineProps<{doc:Doc;diffs:LocalDiff[];busy:boolean;streaming:boolean;conflict:boolean;active:string;compact?:boolean;hasSelection?:boolean;unreadIds?:ReadonlySet<string>;skippedHunksMap?:Record<string,Record<string,boolean>>;unselectedHunksMap?:Record<string,Record<string,boolean>>;fullDocPlansCache?:Map<string,FullDocPlan>}>()
+const props=defineProps<{doc:Doc;diffs:LocalDiff[];busy:boolean;streaming:boolean;conflict:boolean;readonly?:boolean;active:string;compact?:boolean;hasSelection?:boolean;unreadIds?:ReadonlySet<string>;skippedHunksMap?:Record<string,Record<string,boolean>>;unselectedHunksMap?:Record<string,Record<string,boolean>>;fullDocPlansCache?:Map<string,FullDocPlan>}>()
 const emit=defineEmits<{
  locate:[annotation:Annotation];
  locateRange:[start:number,end:number];
@@ -27,6 +27,7 @@ const emit=defineEmits<{
  handwrite:[annotation:Annotation];
  annotate:[];
  markRead:[annotationId:string];
+ resumeRevising:[];
 }>()
 
 const tab=ref<'all'|'mine'|'annotations'>('all'),model=ref<Model>('fast')
@@ -86,6 +87,7 @@ const proposedAny=computed(()=>props.doc.annotations.filter(item=>item.status===
 const annotations=computed(()=>props.doc.annotations)
 const totalCount=computed(()=>props.diffs.length+annotations.value.length)
 const locked=computed(()=>props.busy||props.streaming||props.conflict)
+const editLocked=computed(()=>locked.value||!!props.readonly)
 const visibleKeys=computed(()=>{
  const keys:string[]=[]
  if(tab.value!=='annotations')keys.push(...props.diffs.map(d=>diffKey(d.id)))
@@ -163,7 +165,7 @@ const batchStatusText=computed(()=>{
  return `待验收 ${proposed.value.length} 条`
 })
 const batchAcceptDisabled=computed(()=>{
- if(locked.value||!proposed.value.length||hasAnyUnmappedSelection.value)return true
+ if(editLocked.value||!proposed.value.length||hasAnyUnmappedSelection.value)return true
  if(!hasSkippedOrPartial.value)return false
  const only=singleFullDocProposed.value
  if(!only)return true
@@ -203,7 +205,7 @@ function unskipHunk(annId:string,hunkId:string){
  if(skippedHunks.value[annId])delete skippedHunks.value[annId]![hunkId]
 }
 function acceptSingleHunk(ann:Annotation,hunk:DiffHunk){
- if(locked.value||!ann.anchor_valid||hasUnmappedSelection(ann))return
+ if(editLocked.value||!ann.anchor_valid||hasUnmappedSelection(ann))return
  const plan=planFor(ann)
  const {partialText,remainingProposalText}=buildPartialAccept(
   ann.quote_text,
@@ -214,7 +216,7 @@ function acceptSingleHunk(ann:Annotation,hunk:DiffHunk){
  emit('partialAccept',ann,partialText,remainingProposalText,'已采纳此段改动')
 }
 function skipHunk(ann:Annotation,hunk:DiffHunk){
- if(locked.value||hasUnmappedSelection(ann))return
+ if(editLocked.value||hasUnmappedSelection(ann))return
  if(!skippedHunks.value[ann.id])skippedHunks.value[ann.id]={}
  skippedHunks.value[ann.id]![hunk.id]=true
  if(activeHunksFor(ann).length===0){
@@ -223,7 +225,7 @@ function skipHunk(ann:Annotation,hunk:DiffHunk){
  }
 }
 function applyCheckedHunks(ann:Annotation){
- if(locked.value||!ann.anchor_valid||hasUnmappedSelection(ann))return
+ if(editLocked.value||!ann.anchor_valid||hasUnmappedSelection(ann))return
  const plan=planFor(ann)
  const selectedIds=selectedActiveHunksFor(ann).map(x=>x.id)
  if(!selectedIds.length)return
@@ -236,7 +238,7 @@ function applyCheckedHunks(ann:Annotation){
  emit('partialAccept',ann,partialText,remainingProposalText,`已应用所选 ${selectedIds.length} 处改动`)
 }
 function acceptRemainingHunks(ann:Annotation){
- if(locked.value||!ann.anchor_valid||hasUnmappedSelection(ann))return
+ if(editLocked.value||!ann.anchor_valid||hasUnmappedSelection(ann))return
  const plan=planFor(ann)
  if(skippedCountFor(ann)>0){
   const activeIds=new Set(activeHunksFor(ann).map(x=>x.id))
@@ -322,17 +324,21 @@ defineExpose({scroll})
    <div class="co-tabs co-rev-tabs" role="tablist" aria-label="修订分类">
     <button v-for="item in [{key:'all',label:'全部',count:totalCount},{key:'mine',label:'手改',count:diffs.length},{key:'annotations',label:'批注',count:annotations.length}] as const" :key="item.key" type="button" role="tab" :aria-selected="tab===item.key" class="co-button co-rev-tab" :class="{'co-current':tab===item.key}" @click="tab=item.key">{{item.label}} ({{item.count}})</button>
    </div>
+   <div v-if="readonly" class="co-rev-readonly-hint" data-finalized-revision-hint role="status">
+    <span>当前已定稿，如需处理修订或修改正文请先继续修订</span>
+    <button type="button" class="co-text-button co-rev-readonly-btn" data-pane-resume-btn :disabled="locked" @click="emit('resumeRevising')">继续修订</button>
+   </div>
    <div v-if="diffs.length>0" class="co-rev-ctx-row co-rev-ctx-manual">
     <span class="co-muted">手改 {{diffs.length}} 处</span>
-    <button type="button" class="co-text-button co-rev-ctx-btn" :disabled="locked" @click="emit('baseline')"><SourceIcon name="docs-save"/>{{compact?'确认新基准':'确认并存为新基准版本'}}</button>
+    <button type="button" class="co-text-button co-rev-ctx-btn" :disabled="editLocked" @click="emit('baseline')"><SourceIcon name="docs-save"/>{{compact?'确认新基准':'确认并存为新基准版本'}}</button>
    </div>
-   <button v-if="open.length>0||streaming" type="button" class="co-button co-primary co-full co-rev-ai-btn" :disabled="locked||!open.length" @click="emit('revise',open.map(item=>item.id),model)"><SourceIcon name="docs-ai"/>{{streaming?'AI 正在逐条修订…':'AI 执行修订（'+open.length+'）'}}</button>
+   <button v-if="open.length>0||streaming" type="button" class="co-button co-primary co-full co-rev-ai-btn" :disabled="editLocked||!open.length" @click="emit('revise',open.map(item=>item.id),model)"><SourceIcon name="docs-ai"/>{{streaming?'AI 正在逐条修订…':'AI 执行修订（'+open.length+'）'}}</button>
    <div class="co-rev-ctx-row co-batch-actions">
     <span class="co-muted">{{batchStatusText}}</span>
     <button type="button" class="co-text-button co-rev-ctx-btn" data-batch-accept :disabled="batchAcceptDisabled" :title="batchAcceptTitle" @click="onBatchAccept">全部采纳</button>
-    <button v-if="proposedAny.length>0" type="button" class="co-text-button co-rev-ctx-btn" data-batch-reject :disabled="locked" @click="emit('batch','reject')">全部驳回</button>
+    <button v-if="proposedAny.length>0" type="button" class="co-text-button co-rev-ctx-btn" data-batch-reject :disabled="editLocked" @click="emit('batch','reject')">全部驳回</button>
    </div>
-   <button v-if="hasSelection" type="button" class="co-button co-source-comment co-rev-ctx-annotate" :disabled="locked" @mousedown.prevent @click="emit('annotate')"><SourceIcon name="docs-comment"/>为当前选区添加批注</button>
+   <button v-if="hasSelection&&!readonly" type="button" class="co-button co-source-comment co-rev-ctx-annotate" :disabled="editLocked" @mousedown.prevent @click="emit('annotate')"><SourceIcon name="docs-comment"/>为当前选区添加批注</button>
   </header>
   <div class="co-revision-cards">
    <template v-if="tab!=='annotations'">
@@ -345,7 +351,7 @@ defineExpose({scroll})
      </button>
      <div v-if="expanded[diffKey(diff.id)]" class="co-card-body">
       <button type="button" class="co-locate-button" @click="emit('locateDiff',diff)"><span class="co-location-label"><SourceIcon name="docs-locate"/>第 {{diff.paragraph}} 段</span><CoDiff readable :before="diff.before" :after="diff.after"/></button>
-      <div class="co-actions co-card-footer"><button type="button" class="co-text-button" :disabled="locked" @click="emit('undo',diff)"><SourceIcon name="docs-undo"/>撤销此改</button></div>
+      <div class="co-actions co-card-footer"><button type="button" class="co-text-button" :disabled="editLocked" @click="emit('undo',diff)"><SourceIcon name="docs-undo"/>撤销此改</button></div>
      </div>
     </article>
    </template>
@@ -366,7 +372,7 @@ defineExpose({scroll})
       <button v-if="annotation.quote_text&&annotation.kind!=='full_doc'" type="button" class="co-locate-button co-quote" :disabled="!annotation.anchor_valid" @click="emit('locate',annotation)"><SourceIcon name="docs-locate"/>{{annotation.quote_text}}</button>
       <button v-else-if="annotation.kind==='insert'&&annotation.anchor_valid" type="button" class="co-text-button" @click="emit('locate',annotation)"><SourceIcon name="docs-locate"/>定位插入点</button>
       <template v-if="annotation.status==='open'||annotation.status==='proposed'">
-       <label class="co-card-label">修改意见<textarea v-model="instructions[annotation.id]" class="co-input" rows="3" :disabled="locked" :aria-label="'修改意见 '+annotation.id"></textarea></label>
+       <label class="co-card-label">修改意见<textarea v-model="instructions[annotation.id]" class="co-input" rows="3" :readonly="readonly" :disabled="locked" :aria-label="'修改意见 '+annotation.id"></textarea></label>
        <div v-if="annotation.status==='proposed'" class="co-proposal">
         <template v-if="annotation.kind==='full_doc'">
          <p v-if="planFor(annotation).hunks.length>=2" class="co-hunk-summary">
@@ -385,13 +391,13 @@ defineExpose({scroll})
             <template v-if="isSkipped(annotation.id,seg.id)">
              <div class="co-hunk-skipped-row">
               <span class="co-muted">第 {{seg.paragraph}} 段已跳过</span>
-              <button type="button" class="co-text-button co-hunk-mini-btn" data-hunk-unskip :disabled="locked" @click="unskipHunk(annotation.id,seg.id)">恢复</button>
+              <button type="button" class="co-text-button co-hunk-mini-btn" data-hunk-unskip :disabled="editLocked" @click="unskipHunk(annotation.id,seg.id)">恢复</button>
              </div>
             </template>
             <template v-else>
              <div class="co-hunk-head">
               <label v-if="planFor(annotation).hunks.length>=2" class="co-hunk-check">
-               <input type="checkbox" data-hunk-select :checked="isSelected(annotation.id,seg.id)" :disabled="locked||!annotation.anchor_valid||hasUnmappedSelection(annotation)" :aria-label="'选中第 '+seg.paragraph+' 段改动'" @change="toggleHunkSelect(annotation.id,seg.id,($event.target as HTMLInputElement).checked)">
+               <input type="checkbox" data-hunk-select :checked="isSelected(annotation.id,seg.id)" :disabled="editLocked||!annotation.anchor_valid||hasUnmappedSelection(annotation)" :aria-label="'选中第 '+seg.paragraph+' 段改动'" @change="toggleHunkSelect(annotation.id,seg.id,($event.target as HTMLInputElement).checked)">
               </label>
               <button type="button" class="co-text-button co-hunk-locate" data-hunk-locate :disabled="!annotation.anchor_valid" @click="emit('locateRange',seg.cpStart,seg.cpEnd)">
                <SourceIcon name="docs-locate"/><span>第 {{seg.paragraph}} 段</span>
@@ -400,10 +406,10 @@ defineExpose({scroll})
              </div>
              <CoDiff :collapse="false" :before="seg.before" :after="seg.after"/>
              <div v-if="planFor(annotation).hunks.length>=2||annotation.version>1" class="co-actions co-hunk-actions">
-              <button type="button" class="co-button co-hunk-action-btn" data-hunk-accept :disabled="locked||!annotation.anchor_valid||hasUnmappedSelection(annotation)" @click="acceptSingleHunk(annotation,seg)">
+              <button type="button" class="co-button co-hunk-action-btn" data-hunk-accept :disabled="editLocked||!annotation.anchor_valid||hasUnmappedSelection(annotation)" @click="acceptSingleHunk(annotation,seg)">
                <SourceIcon name="docs-accept"/>采纳此段
               </button>
-              <button type="button" class="co-text-button co-hunk-action-btn" data-hunk-skip :disabled="locked||hasUnmappedSelection(annotation)" @click="skipHunk(annotation,seg)">
+              <button type="button" class="co-text-button co-hunk-action-btn" data-hunk-skip :disabled="editLocked||hasUnmappedSelection(annotation)" @click="skipHunk(annotation,seg)">
                跳过
               </button>
              </div>
@@ -415,16 +421,16 @@ defineExpose({scroll})
          <p v-if="annotation.proposal_note" class="co-muted">{{annotation.proposal_note}}</p>
          <p v-if="hasUnmappedSelection(annotation)" class="co-stale-label" data-hunk-unmapped-warning>
           <SourceIcon name="docs-warning"/>分段结果已变化，已跳过的段落无法匹配，请重置后重新审阅
-          <button type="button" class="co-text-button co-hunk-mini-btn" data-hunk-reset-selection :disabled="locked" @click="resetHunkSelection(annotation)">重置并重新确认</button>
+          <button type="button" class="co-text-button co-hunk-mini-btn" data-hunk-reset-selection :disabled="editLocked" @click="resetHunkSelection(annotation)">重置并重新确认</button>
          </p>
          <div class="co-actions">
-          <button v-if="planFor(annotation).hunks.length>=2&&hasPartialSelection(annotation)" type="button" class="co-button co-primary" data-hunk-apply-selected :disabled="locked||!annotation.anchor_valid||hasUnmappedSelection(annotation)||!selectedActiveHunksFor(annotation).length" @click="applyCheckedHunks(annotation)">
+          <button v-if="planFor(annotation).hunks.length>=2&&hasPartialSelection(annotation)" type="button" class="co-button co-primary" data-hunk-apply-selected :disabled="editLocked||!annotation.anchor_valid||hasUnmappedSelection(annotation)||!selectedActiveHunksFor(annotation).length" @click="applyCheckedHunks(annotation)">
            <SourceIcon name="docs-accept"/>应用所选改动（{{selectedActiveHunksFor(annotation).length}}）
           </button>
-          <button v-else type="button" class="co-button co-primary" :disabled="locked||!annotation.anchor_valid||hasUnmappedSelection(annotation)" @click="acceptRemainingHunks(annotation)">
+          <button v-else type="button" class="co-button co-primary" :disabled="editLocked||!annotation.anchor_valid||hasUnmappedSelection(annotation)" @click="acceptRemainingHunks(annotation)">
            <SourceIcon name="docs-accept"/>{{skippedCountFor(annotation)>0?'采纳保留的改动（'+activeHunksFor(annotation).length+'）':planFor(annotation).hunks.length>=2?'全部采纳':'采纳'}}
           </button>
-          <button type="button" class="co-button" :disabled="locked" @click="emit('reject',annotation)">
+          <button type="button" class="co-button" :disabled="editLocked" @click="emit('reject',annotation)">
            <SourceIcon name="docs-reject"/>{{annotation.version>1?'驳回剩余':'驳回'}}
           </button>
          </div>
@@ -433,11 +439,11 @@ defineExpose({scroll})
          <CoDiff :before="annotation.kind==='insert'?'':annotation.quote_text" :after="annotation.proposal_text||''"/>
          <details v-if="annotation.proposal_text" @toggle="previewOpen[annotation.id]=($event.target as HTMLDetailsElement).open"><summary>阅读建议的 Markdown 排版</summary><CoReadDoc v-if="previewOpen[annotation.id]" :md="annotation.proposal_text"/></details>
          <p v-if="annotation.proposal_note" class="co-muted">{{annotation.proposal_note}}</p>
-         <div class="co-actions"><button type="button" class="co-button co-primary" :disabled="locked||!annotation.anchor_valid" @click="emit('accept',annotation)"><SourceIcon name="docs-accept"/>采纳</button><button type="button" class="co-button" :disabled="locked" @click="emit('reject',annotation)"><SourceIcon name="docs-reject"/>驳回</button><button type="button" class="co-text-button" :disabled="locked||!annotation.anchor_valid" @click="followOpen[annotation.id]=!followOpen[annotation.id]">补充意见重改</button></div>
-         <div v-if="followOpen[annotation.id]" class="co-form"><label>补充意见<textarea v-model="followups[annotation.id]" rows="2" class="co-input"></textarea></label><button type="button" class="co-button" :disabled="locked||!followups[annotation.id]?.trim()" @click="run(annotation,followups[annotation.id])">只重改这一条</button></div>
+         <div class="co-actions"><button type="button" class="co-button co-primary" :disabled="editLocked||!annotation.anchor_valid" @click="emit('accept',annotation)"><SourceIcon name="docs-accept"/>采纳</button><button type="button" class="co-button" :disabled="editLocked" @click="emit('reject',annotation)"><SourceIcon name="docs-reject"/>驳回</button><button type="button" class="co-text-button" :disabled="editLocked||!annotation.anchor_valid" @click="followOpen[annotation.id]=!followOpen[annotation.id]">补充意见重改</button></div>
+         <div v-if="followOpen[annotation.id]&&!readonly" class="co-form"><label>补充意见<textarea v-model="followups[annotation.id]" rows="2" class="co-input"></textarea></label><button type="button" class="co-button" :disabled="editLocked||!followups[annotation.id]?.trim()" @click="run(annotation,followups[annotation.id])">只重改这一条</button></div>
         </template>
        </div>
-       <div class="co-actions co-card-footer"><button type="button" class="co-button" :disabled="locked" @click="emit('save',annotation,instructions[annotation.id]||'')">仅保存</button><button v-if="annotation.kind!=='full_doc'" type="button" class="co-button" :disabled="locked||!annotation.anchor_valid||!instructions[annotation.id]?.trim()" @click="run(annotation)">立即让 AI 改这条</button><button v-if="annotation.kind==='insert'" type="button" class="co-button" :disabled="locked||!annotation.anchor_valid" @click="emit('handwrite',annotation)">我直接手写</button><button v-if="!annotation.anchor_valid&&annotation.kind!=='full_doc'" type="button" class="co-button" :disabled="locked" @mousedown.prevent @click="emit('reanchor',annotation)">重新锚定到当前选区</button><button type="button" class="co-icon co-danger" :disabled="locked" aria-label="删除批注" @click="emit('remove',annotation)"><SourceIcon name="docs-trash"/></button></div>
+       <div class="co-actions co-card-footer"><button type="button" class="co-button" :disabled="editLocked" @click="emit('save',annotation,instructions[annotation.id]||'')">仅保存</button><button v-if="annotation.kind!=='full_doc'" type="button" class="co-button" :disabled="editLocked||!annotation.anchor_valid||!instructions[annotation.id]?.trim()" @click="run(annotation)">立即让 AI 改这条</button><button v-if="annotation.kind==='insert'" type="button" class="co-button" :disabled="editLocked||!annotation.anchor_valid" @click="emit('handwrite',annotation)">我直接手写</button><button v-if="!annotation.anchor_valid&&annotation.kind!=='full_doc'" type="button" class="co-button" :disabled="editLocked" @mousedown.prevent @click="emit('reanchor',annotation)">重新锚定到当前选区</button><button type="button" class="co-icon co-danger" :disabled="editLocked" aria-label="删除批注" @click="emit('remove',annotation)"><SourceIcon name="docs-trash"/></button></div>
       </template>
       <div v-if="annotation.proposal_text" class="co-actions"><button type="button" class="co-text-button" @click="emit('copy',annotation.proposal_text||'')"><SourceIcon name="docs-copy"/>复制建议</button></div>
      </div>
