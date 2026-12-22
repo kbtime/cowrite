@@ -746,3 +746,30 @@ html:not([data-outline-input='pointer']) .co-tag-picker-search.co-tag-picker-sea
 @media(prefers-reduced-motion:reduce){
  .co-wb-ink,.co-wb-act>span{transition:none!important}
 }
+
+.co-rev-run-row,.co-rev-filter-inputs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.co-rev-run-row .co-rev-model.co-input,.co-rev-filters .co-input{width:100%;min-width:0}
+.co-rev-run-row .co-rev-model.co-input,.co-rev-run-row .co-rev-ai-btn{min-height:36px;height:auto}
+.co-rev-run-row .co-rev-ai-btn{min-width:0;padding-inline:5px;white-space:normal}
+.co-rev-filter-toggle{margin-left:auto}
+.co-rev-filters,.co-rev-history-summary,.co-rev-legacy{padding:12px;background:#fff;border:1px solid var(--co-line);border-radius:12px}
+.co-rev-filters,.co-rev-events,.co-rev-history-day{display:flex;min-width:0;flex-direction:column;gap:8px}
+.co-rev-filter-types{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px}
+.co-rev-filter-types .co-button{min-width:0;padding:4px;white-space:normal}
+.co-rev-filter-types [aria-pressed="true"]{border-color:#b65c24;color:#813a15;background:#fff6e9}
+.co-rev-history-line{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px 8px}
+.co-rev-history-day h3,.co-rev-day-label{margin:8px 0 2px;font-size:13px;color:#57534e}
+.co-rev-events p,.co-rev-event-item p{margin:4px 0;overflow-wrap:anywhere}
+.co-rev-events time{margin-left:auto;color:#57534e;font-size:12px}
+.co-rev-event-item{padding-top:8px;border-top:1px solid var(--co-line);overflow-wrap:anywhere}
+.co-rev-event-diff{white-space:pre-wrap;overflow-wrap:anywhere}
+.co-rev-before,.co-rev-after{padding:4px 6px;border-radius:5px}
+.co-rev-before{background:#fff1ee;color:#7f2d24}
+.co-rev-after{background:#e8f5ec;color:#14583a}
+@media(max-width:767px){
+ .co-rev-run-row .co-rev-model.co-input,.co-rev-run-row .co-rev-ai-btn,
+ .co-rev-filters :is(button,input),.co-rev-history-line button,.co-rev-filter-toggle,
+ .co-revision-cards .co-text-button,.co-rev-legacy summary{min-height:44px}
+ .co-rev-run-row .co-rev-ai-btn svg{flex:none;width:14px}
+ .co-rev-history-day .co-card-head-row{flex-wrap:wrap}
+}

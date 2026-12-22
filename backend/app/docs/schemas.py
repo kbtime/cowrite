@@ -335,6 +335,13 @@ class AnnotationOut(BaseModel):
     version: int
     created_at: str
     updated_at: str
+    proposer_label: str | None = None
+    proposer_kind: str | None = None
+    proposed_at: str | None = None
+    recorded_model: str | None = None
+    recorded_model_source: str | None = None
+    commenter_label: str | None = None
+    has_revision_history: bool = False
 
 
 class ManualDiff(BaseModel):
@@ -393,6 +400,7 @@ class Doc(DocSummary):
     semantic_marks: list[SemanticMark]
     mark_semantics: dict[str, MarkSemanticBrief] = Field(default_factory=dict)
     snapshot_count: int
+    processed_count: int = 0
     undo_snapshot_id: str | None = None
 
 
@@ -410,6 +418,7 @@ class DocSync(BaseModel):
     folder_path: str | None = None
     tags: list[str] | None = None
     pending_count: int | None = None
+    processed_count: int | None = None
     snapshot_count: int | None = None
     latest_final_version: int | None = None
     annotations: list[AnnotationOut] | None = None

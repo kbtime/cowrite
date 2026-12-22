@@ -50,6 +50,7 @@ class ActorContext:
     token_id: int | None = None
     token_name: str = ""
     token_agent_name: str = ""
+    user: CurrentUser | None = None
 
 
 def get_settings(request: Request) -> Settings:
@@ -254,14 +255,14 @@ def dual_actor_context(required_scope: str):
             verify_cookie_csrf(request)
             if (request.headers.get(CLIENT_HEADER_NAME) or "").strip().lower() == "cli":
                 return ActorContext(role="bot")
-            return ActorContext(role="admin")
+            return ActorContext(role="admin", user=LOCAL_ADMIN_USER)
         user = session_user(request, db, clock)
         if user is None:
             raise ApiError(401, "unauthorized", "请先登录")
         if user.role != "admin":
             raise ApiError(403, "forbidden", "仅管理员可执行此操作")
         verify_cookie_csrf(request)
-        return ActorContext(role="admin")
+        return ActorContext(role="admin", user=user)
 
     return actor
 

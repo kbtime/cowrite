@@ -1061,12 +1061,9 @@ async function partialAccept(annotation:Annotation,partialText:string,remainingP
   }
  })
 }
-async function batch(action:'accept'|'reject') {
+async function batch(action:'accept'|'reject',reviewed:ReadonlyArray<{id:string;version:number}>) {
  const session=controller.value;if(!session||isFinalizedReadOnly.value)return
  await safely(async()=>{
-  const reviewed=session.state.doc.annotations
-   .filter(item=>item.status==='proposed'&&(action==='reject'||item.anchor_valid))
-   .map(item=>({id:item.id,version:item.version}))
   const eligibleIds=reviewed.map(item=>item.id)
   if(!eligibleIds.length)return
   const expectedVersions=Object.fromEntries(reviewed.map(item=>[item.id,item.version]))
@@ -1379,7 +1376,7 @@ function showHistory(){closePopover(false);flush();history.value=true}
      <CoEditor ref="editor" :md="state.md" :base-md="state.doc.base_content_md" :json="state.json" :source="source" :annotations="state.doc.annotations" :mark-semantics="effectiveMarkSemantics" :disabled="state.busy||state.conflict||state.reloading||navigating" :readonly="isFinalizedReadOnly" :mobile-revisions-count="cardCount" :suspend="suspended" @change="edit" @pending-change="controller.setPendingInput($event)" @annotate="annotate" @insert="insert" @locate="locateCard" @selection-change="hasSelection=$event" @message="showNotice($event,'warning')" @open-revisions="mobileRevisions=true"/>
     </main>
     <aside class="co-desktop-revisions">
-     <CoRevisionPane ref="pane" :doc="state.doc" :diffs="diffs" :busy="state.busy" :streaming="state.streaming" :conflict="state.conflict" :readonly="isFinalizedReadOnly" :active="active" :has-selection="hasSelection" :unread-ids="unreadProposalSet" :skipped-hunks-map="sharedSkippedHunks" :unselected-hunks-map="sharedUnselectedHunks" :full-doc-plans-cache="sharedFullDocPlans" @locate="locate" @locate-range="locateRange" @locate-diff="locateDiff" @undo="undo" @baseline="confirmBaseline=true" @save="annotationPatch" @revise="revise" @remove="deleteAnnotation=$event" @accept="decide($event,'accept')" @partial-accept="partialAccept" @reject="decide($event,'reject')" @batch="batch" @reanchor="reanchor" @copy="copy" @handwrite="handwrite" @annotate="annotate()" @mark-read="markProposalRead" @resume-revising="resumeRevising"/>
+     <CoRevisionPane ref="pane" :doc="state.doc" :diffs="diffs" :busy="state.busy" :streaming="state.streaming" :conflict="state.conflict" :readonly="isFinalizedReadOnly" :active="active" :has-selection="hasSelection" :locate-blocked="hasLocalUnsaved||syncState==='reconnecting'" :unread-ids="unreadProposalSet" :skipped-hunks-map="sharedSkippedHunks" :unselected-hunks-map="sharedUnselectedHunks" :full-doc-plans-cache="sharedFullDocPlans" @locate="locate" @locate-range="locateRange" @locate-diff="locateDiff" @undo="undo" @baseline="confirmBaseline=true" @save="annotationPatch" @revise="revise" @remove="deleteAnnotation=$event" @accept="decide($event,'accept')" @partial-accept="partialAccept" @reject="decide($event,'reject')" @batch="batch" @reanchor="reanchor" @copy="copy" @handwrite="handwrite" @annotate="annotate()" @mark-read="markProposalRead" @resume-revising="resumeRevising"/>
     </aside>
    </div>
    <CoModal v-if="mobileMoreOpen" title="更多操作" drawer dialog-class="co-wb-sheet-dialog" @close="mobileMoreOpen=false">
@@ -1422,7 +1419,7 @@ function showHistory(){closePopover(false);flush();history.value=true}
     </div>
    </CoModal>
    <CoModal v-if="mobileRevisions" title="修订记录" drawer revision @close="mobileRevisions=false">
-    <CoRevisionPane ref="mobilePane" compact :doc="state.doc" :diffs="diffs" :busy="state.busy" :streaming="state.streaming" :conflict="state.conflict" :readonly="isFinalizedReadOnly" :active="active" :has-selection="hasSelection" :unread-ids="unreadProposalSet" :skipped-hunks-map="sharedSkippedHunks" :unselected-hunks-map="sharedUnselectedHunks" :full-doc-plans-cache="sharedFullDocPlans" @locate="locate" @locate-range="locateRange" @locate-diff="locateDiff" @undo="undo" @baseline="confirmBaseline=true" @save="annotationPatch" @revise="revise" @remove="deleteAnnotation=$event" @accept="decide($event,'accept')" @partial-accept="partialAccept" @reject="decide($event,'reject')" @batch="batch" @reanchor="reanchor" @copy="copy" @handwrite="handwrite" @annotate="annotate()" @mark-read="markProposalRead" @resume-revising="resumeRevising"/>
+    <CoRevisionPane ref="mobilePane" compact :doc="state.doc" :diffs="diffs" :busy="state.busy" :streaming="state.streaming" :conflict="state.conflict" :readonly="isFinalizedReadOnly" :active="active" :has-selection="hasSelection" :locate-blocked="hasLocalUnsaved||syncState==='reconnecting'" :unread-ids="unreadProposalSet" :skipped-hunks-map="sharedSkippedHunks" :unselected-hunks-map="sharedUnselectedHunks" :full-doc-plans-cache="sharedFullDocPlans" @locate="locate" @locate-range="locateRange" @locate-diff="locateDiff" @undo="undo" @baseline="confirmBaseline=true" @save="annotationPatch" @revise="revise" @remove="deleteAnnotation=$event" @accept="decide($event,'accept')" @partial-accept="partialAccept" @reject="decide($event,'reject')" @batch="batch" @reanchor="reanchor" @copy="copy" @handwrite="handwrite" @annotate="annotate()" @mark-read="markProposalRead" @resume-revising="resumeRevising"/>
    </CoModal>
    <CoHistory v-if="history" :controller="controller" :finalize-busy="finalizeBusy" @close="history=false" @restored="lastUndo=null"/>
    <CoModal v-if="pendingFinalize" title="仍有未处理修订项" @close="closePendingFinalize">

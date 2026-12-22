@@ -18,6 +18,7 @@
 - 管理员设置与凭据（仅网页端，拒绝 Bearer Token）：`GET/PUT /api/settings/llm`、`POST /api/settings/llm/test`、`GET/POST /api/tokens`、`PATCH/DELETE /api/tokens/{id}`。
 - 文档双写（双鉴权；`local` 模式下回环免 Token）：`/api/sync`、`/api/folders`（增删改仅限管理员网页端）、`/api/docs`、`/api/docs/{id}/sync`、`/api/docs/{id}/download?strip_marks=1|0`、`/api/docs/{id}/meta`、`/api/docs/{id}/proposals`、`/api/cli/{cowrite.py,SKILL.md,README.md}`。
 - 文档生命周期固定 3 态：`pending_review`（待审阅）→ `revising`（修订中）→ `finalized`（已定稿）。
+- 修订记录由管理员网页端按文档游标读取。正文与修订事件同事务写入，来源、提交者、模型声明与采纳者分别记录，旧归属缺证据时显示「未记录」。
 
 ## 3. 唯一标准测试、构建与检查命令
 

@@ -236,6 +236,7 @@ export function documentSession(initial:Doc) {
   if(sync.folder_path!==undefined)state.doc.folder_path=sync.folder_path
   if(sync.tags!==null&&sync.tags!==undefined)state.doc.tags=sync.tags
   if(sync.pending_count!==null&&sync.pending_count!==undefined)state.doc.pending_count=sync.pending_count
+  if(sync.processed_count!==null&&sync.processed_count!==undefined)state.doc.processed_count=sync.processed_count
   if(sync.snapshot_count!==null&&sync.snapshot_count!==undefined)state.doc.snapshot_count=sync.snapshot_count
   if('latest_final_version' in sync&&sync.latest_final_version!==undefined)state.doc.latest_final_version=sync.latest_final_version
   if(sync.annotations!==null&&sync.annotations!==undefined)state.doc.annotations=sync.annotations

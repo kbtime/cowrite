@@ -499,10 +499,10 @@ describe('#06: frontend sends expected_version/expected_versions and handles 409
     const vm = wrapper.vm as unknown as {
       controller: ReturnType<typeof documentSession>
       decide: (a: Annotation, act: 'accept' | 'reject') => Promise<void>
-      batch: (act: 'accept' | 'reject') => Promise<void>
+      batch: (act: 'accept' | 'reject', reviewed: Annotation[]) => Promise<void>
     }
     await vm.decide(ann, 'accept')
-    await vm.batch('accept')
+    await vm.batch('accept', [ann])
     expect(sentBodies[0]?.expected_version).toBe(3)
     expect(sentBodies[1]?.expected_versions).toEqual({ ann_s: 3 })
     expect(vm.controller.state.conflict).toBe(false)
@@ -558,8 +558,12 @@ describe('#07: batch accept matches skipped hunks across desktop top, card, and 
 
     // Desktop top button, desktop card button, and mobile top button all emit identical partialText
     await desktop.find('[data-batch-accept]').trigger('click')
+    document.querySelector<HTMLButtonElement>('[data-batch-confirm]')?.click()
+    await flushPromises()
     await desktop.find('.co-proposal > .co-actions > .co-primary').trigger('click')
     await mobile.find('[data-batch-accept]').trigger('click')
+    document.querySelector<HTMLButtonElement>('[data-batch-confirm]')?.click()
+    await flushPromises()
 
     const topEmit = desktop.emitted('partialAccept')?.[0]
     const cardEmit = desktop.emitted('partialAccept')?.[1]
@@ -954,6 +958,8 @@ describe('PR #2 re-review regressions (5 P1 + 7 P2)', () => {
       },
     })
     await mobile.find('[data-batch-accept]').trigger('click')
+    document.querySelector<HTMLButtonElement>('[data-batch-confirm]')?.click()
+    await flushPromises()
     expect(mobile.emitted('batch')).toBeUndefined()
     expect(mobile.emitted('partialAccept')?.[0]?.[1]).toBe('A\n\nkeep\n\nD')
 
@@ -1217,11 +1223,14 @@ describe('batch accept empty state (cowrite-accept-261)', () => {
     const p1 = makeAnnotation({ id: 'ann_p1', status: 'proposed', anchor_valid: true })
     const p2 = makeAnnotation({ id: 'ann_p2', status: 'proposed', anchor_valid: true })
     await wrapper.setProps(mountProps([p1, p2]))
-    expect(wrapper.find('.co-batch-actions .co-muted').text()).toBe('待验收 2 条')
+    expect(wrapper.find('.co-batch-actions .co-muted').text()).toBe('本次可采纳 2 条')
     expect((wrapper.find('[data-batch-accept]').element as HTMLButtonElement).disabled).toBe(false)
     expect(wrapper.find('[data-batch-reject]').exists()).toBe(true)
     await wrapper.find('[data-batch-accept]').trigger('click')
-    expect(wrapper.emitted('batch')).toEqual([['accept']])
+    expect(wrapper.emitted('batch')).toBeUndefined()
+    document.querySelector<HTMLButtonElement>('[data-batch-confirm]')?.click()
+    await flushPromises()
+    expect(wrapper.emitted('batch')).toEqual([['accept', [p1, p2]]])
 
     // 5. After resolution -> returns to empty disabled state
     await wrapper.setProps(mountProps([
@@ -1250,7 +1259,9 @@ describe('batch accept empty state (cowrite-accept-261)', () => {
 
     // Reject still works when all anchors are invalid
     await staleRow.find('[data-batch-reject]').trigger('click')
-    expect(wrapper.emitted('batch')).toEqual([['accept'], ['reject']])
+    document.querySelector<HTMLButtonElement>('[data-batch-confirm]')?.click()
+    await flushPromises()
+    expect(wrapper.emitted('batch')?.map(call => call[0])).toEqual(['accept', 'reject'])
 
     wrapper.unmount()
   })

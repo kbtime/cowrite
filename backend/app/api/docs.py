@@ -28,7 +28,7 @@ from app.deps import (
     get_settings,
     require_admin_web,
 )
-from app.docs import document, llm_client, service, upload
+from app.docs import document, llm_client, revision_history, service, upload
 from app.docs import schemas as s
 from app.errors import ApiError
 
@@ -36,11 +36,28 @@ router = APIRouter(prefix="/api", tags=["docs"])
 log = logging.getLogger("cowrite.docs")
 
 read_actor = dual_actor("docs:read")
-write_actor = dual_actor("docs:write")
+read_actor_ctx = dual_actor_context("docs:read")
 write_actor_ctx = dual_actor_context("docs:write")
 
 VALID_DOC_PAGE_SIZES = frozenset({20, 50})
 CLI_ASSETS_DIR = Path(__file__).resolve().parent.parent / "cli_assets"
+
+
+def _annotation_privacy(doc: dict, actor: ActorContext) -> dict:
+    if actor.role == "bot":
+        for annotation in doc.get("annotations") or ():
+            for field in (
+                "proposer_label",
+                "proposer_kind",
+                "proposed_at",
+                "recorded_model",
+                "recorded_model_source",
+                "commenter_label",
+                "has_revision_history",
+            ):
+                annotation.pop(field, None)
+        doc.pop("processed_count", None)
+    return doc
 
 
 async def _background_auto_tag(settings: Settings, clock: Clock, doc_id: str, title: str, content_md: str) -> None:
@@ -199,16 +216,17 @@ def create_doc(
         settings,
         clock,
         token_name=actor.token_name,
+        actor=revision_history.Actor.from_context(actor),
     )
     _schedule_auto_tag(background_tasks, db, settings, clock, doc)
-    return doc
+    return _annotation_privacy(doc, actor)
 
 
 @router.post("/docs/upload", status_code=201, response_model=s.Doc)
 async def upload_doc(
     request: Request,
     background_tasks: BackgroundTasks,
-    _: CurrentUser = Depends(require_admin_web),
+    user: CurrentUser = Depends(require_admin_web),
     db: sqlite3.Connection = Depends(get_db),
     settings: Settings = Depends(get_settings),
     clock: Clock = Depends(get_clock),
@@ -226,7 +244,9 @@ async def upload_doc(
         )
     except ValidationError as exc:
         raise ApiError(422, "invalid_metadata", exc.errors()[0]["msg"]) from exc
-    doc = await asyncio.to_thread(service.create, db, body, "upload", settings, clock)
+    doc = await asyncio.to_thread(
+        service.create, db, body, "upload", settings, clock, actor=revision_history.Actor.from_user(user)
+    )
     _schedule_auto_tag(background_tasks, db, settings, clock, doc)
     return doc
 
@@ -235,7 +255,7 @@ async def upload_doc(
 async def draft_doc(
     body: s.Draft,
     background_tasks: BackgroundTasks,
-    _: CurrentUser = Depends(require_admin_web),
+    user: CurrentUser = Depends(require_admin_web),
     db: sqlite3.Connection = Depends(get_db),
     settings: Settings = Depends(get_settings),
     clock: Clock = Depends(get_clock),
@@ -265,7 +285,9 @@ async def draft_doc(
                 folder_path=body.folder_path,
                 tags=body.tags,
             )
-            return service.create(conn, create_body, "ai_draft", settings, clock)
+            return service.create(
+                conn, create_body, "ai_draft", settings, clock, actor=revision_history.Actor.from_user(user)
+            )
         finally:
             conn.close()
 
@@ -279,20 +301,21 @@ def sync_doc(
     doc_id: str,
     since_content_rev: int = Query(default=0, ge=0),
     since_sync_ver: int = Query(default=0, ge=0),
-    _: str = Depends(read_actor),
+    actor: ActorContext = Depends(read_actor_ctx),
     db: sqlite3.Connection = Depends(get_db),
 ):
-    return service.doc_sync(db, doc_id, since_content_rev=since_content_rev, since_sync_ver=since_sync_ver)
+    result = service.doc_sync(db, doc_id, since_content_rev=since_content_rev, since_sync_ver=since_sync_ver)
+    return _annotation_privacy(result, actor)
 
 
 @router.get("/docs/{doc_id}", response_model=s.Doc)
 def get_doc(
     doc_id: str,
-    _: str = Depends(read_actor),
+    actor: ActorContext = Depends(read_actor_ctx),
     db: sqlite3.Connection = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ):
-    return service.detail(db, doc_id, settings)
+    return _annotation_privacy(service.detail(db, doc_id, settings), actor)
 
 
 def _markdown_download_response(
@@ -388,36 +411,36 @@ def download_final_snapshot(
 def patch_doc(
     doc_id: str,
     body: s.Patch,
-    _: CurrentUser = Depends(require_admin_web),
+    user: CurrentUser = Depends(require_admin_web),
     db: sqlite3.Connection = Depends(get_db),
     settings: Settings = Depends(get_settings),
     clock: Clock = Depends(get_clock),
 ):
-    return service.save(db, doc_id, body, settings, clock)
+    return service.save(db, doc_id, body, settings, clock, actor=revision_history.Actor.from_user(user))
 
 
 @router.patch("/docs/{doc_id}/meta", response_model=s.Doc)
 def patch_doc_meta(
     doc_id: str,
     body: s.DocMetaPatch,
-    _: str = Depends(write_actor),
+    actor: ActorContext = Depends(write_actor_ctx),
     db: sqlite3.Connection = Depends(get_db),
     settings: Settings = Depends(get_settings),
     clock: Clock = Depends(get_clock),
 ):
-    return service.update_meta(db, doc_id, body, settings, clock)
+    return _annotation_privacy(service.update_meta(db, doc_id, body, settings, clock), actor)
 
 
 @router.patch("/docs/{doc_id}/status", response_model=s.Doc)
 def patch_doc_status(
     doc_id: str,
     body: s.DocStatusPatch,
-    _: CurrentUser = Depends(require_admin_web),
+    user: CurrentUser = Depends(require_admin_web),
     db: sqlite3.Connection = Depends(get_db),
     settings: Settings = Depends(get_settings),
     clock: Clock = Depends(get_clock),
 ):
-    return service.update_status(db, doc_id, body, settings, clock)
+    return service.update_status(db, doc_id, body, settings, clock, actor=revision_history.Actor.from_user(user))
 
 
 @router.post("/docs/{doc_id}/auto-tag", response_model=s.AutoTagOut)
@@ -487,11 +510,11 @@ def delete_doc(
 def add_annotation(
     doc_id: str,
     body: s.Annotation,
-    _: CurrentUser = Depends(require_admin_web),
+    user: CurrentUser = Depends(require_admin_web),
     db: sqlite3.Connection = Depends(get_db),
     clock: Clock = Depends(get_clock),
 ):
-    return service.add_annotation(db, doc_id, body, clock)
+    return service.add_annotation(db, doc_id, body, clock, actor=revision_history.Actor.from_user(user))
 
 
 @router.patch("/docs/{doc_id}/annotations/{ann_id}", response_model=s.Doc)
@@ -499,25 +522,33 @@ def patch_annotation(
     doc_id: str,
     ann_id: str,
     body: s.AnnotationPatch,
-    _: CurrentUser = Depends(require_admin_web),
+    user: CurrentUser = Depends(require_admin_web),
     db: sqlite3.Connection = Depends(get_db),
     settings: Settings = Depends(get_settings),
     clock: Clock = Depends(get_clock),
 ):
-    return service.change_annotation(db, doc_id, ann_id, body, settings, clock)
+    return service.change_annotation(
+        db, doc_id, ann_id, body, settings, clock, actor=revision_history.Actor.from_user(user)
+    )
 
 
 @router.delete("/docs/{doc_id}/annotations/{ann_id}", response_model=s.Doc)
 def delete_annotation(
     doc_id: str,
     ann_id: str,
-    _: CurrentUser = Depends(require_admin_web),
+    user: CurrentUser = Depends(require_admin_web),
     db: sqlite3.Connection = Depends(get_db),
     settings: Settings = Depends(get_settings),
     clock: Clock = Depends(get_clock),
 ):
-    with service.edit(db, doc_id, None, clock, bumps_content=False):
-        service.get_annotation(db, doc_id, ann_id)
+    event = revision_history.Action("comment_delete", revision_history.Actor.from_user(user))
+    with service.edit(db, doc_id, None, clock, bumps_content=False, history_action=event):
+        ann = service.get_annotation(db, doc_id, ann_id)
+        event.items.append(
+            revision_history.Item(
+                "comment_delete", revision_history.proposal_range(ann), ann_id, ann["proposal_event_item_id"]
+            )
+        )
         db.execute("DELETE FROM doc_annotations WHERE doc_id=? AND id=?", (doc_id, ann_id))
     return service.detail(db, doc_id, settings)
 
@@ -526,12 +557,12 @@ def delete_annotation(
 def batch_annotations(
     doc_id: str,
     body: s.Batch,
-    _: CurrentUser = Depends(require_admin_web),
+    user: CurrentUser = Depends(require_admin_web),
     db: sqlite3.Connection = Depends(get_db),
     settings: Settings = Depends(get_settings),
     clock: Clock = Depends(get_clock),
 ):
-    return service.batch_annotations(db, doc_id, body, settings, clock)
+    return service.batch_annotations(db, doc_id, body, settings, clock, actor=revision_history.Actor.from_user(user))
 
 
 @router.post("/docs/{doc_id}/proposals", status_code=201, response_model=s.Doc)
@@ -549,7 +580,7 @@ def proposals(
         proposal_model = clean_token_name
     else:
         proposal_model = raw_model or "agent"
-    return service.store_proposals(
+    result = service.store_proposals(
         db,
         doc_id,
         body.revision,
@@ -558,7 +589,12 @@ def proposals(
         settings,
         clock,
         content_revision=body.content_revision,
+        actor=revision_history.Actor.from_context(actor),
+        history_model=service.normalize_source_name(raw_model)
+        if raw_model.lower() not in {"agent", "agent-cli"}
+        else None,
     )
+    return _annotation_privacy(result, actor)
 
 
 def _sse_event(name: str, data: dict) -> str:
@@ -635,7 +671,7 @@ def _parse_revision_line(
 def revise(
     doc_id: str,
     body: s.Revise,
-    _: CurrentUser = Depends(require_admin_web),
+    user: CurrentUser = Depends(require_admin_web),
     db: sqlite3.Connection = Depends(get_db),
     settings: Settings = Depends(get_settings),
     clock: Clock = Depends(get_clock),
@@ -700,6 +736,10 @@ def revise(
                         clock,
                         content_revision=doc["content_revision"],
                         created_ids_out=persisted_ids,
+                        actor=revision_history.Actor.from_user(user),
+                        model_source="server",
+                        history_model=model_name,
+                        expected_versions={a["id"]: a["version"] for a in annotations},
                     )
                     saved += len(items)
                     ann_by_id = {ann["id"]: ann for ann in updated_doc["annotations"]}
@@ -811,19 +851,59 @@ def snapshots(
     return {"items": items}
 
 
+@router.get("/docs/{doc_id}/revision-events")
+def revision_events(
+    doc_id: str,
+    before: int | None = Query(None, ge=1),
+    limit: int = Query(30, ge=1, le=100),
+    action: str = Query("", max_length=100),
+    actor: str = Query("", max_length=120),
+    since: str | None = Query(None, max_length=32),
+    until: str | None = Query(None, max_length=32),
+    q: str = Query("", max_length=200),
+    annotation_id: str = Query("", max_length=100),
+    processed: bool = False,
+    _: CurrentUser = Depends(require_admin_web),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    service.get(db, doc_id)
+    return revision_history.list_events(
+        db, doc_id, before, limit, action, actor, since, until, q, annotation_id, processed
+    )
+
+
+@router.get("/docs/{doc_id}/revision-events/{event_id}")
+def revision_event(
+    doc_id: str,
+    event_id: int,
+    after: int = Query(0, ge=0),
+    limit: int = Query(10, ge=1, le=50),
+    _: CurrentUser = Depends(require_admin_web),
+    db: sqlite3.Connection = Depends(get_db),
+):
+    return revision_history.get_event(db, doc_id, event_id, after, limit)
+
+
 @router.post("/docs/{doc_id}/snapshots", status_code=201, response_model=s.Doc)
 def save_snapshot(
     doc_id: str,
     body: s.Version,
-    _: CurrentUser = Depends(require_admin_web),
+    user: CurrentUser = Depends(require_admin_web),
     db: sqlite3.Connection = Depends(get_db),
     settings: Settings = Depends(get_settings),
     clock: Clock = Depends(get_clock),
 ):
+    event = revision_history.Action("snapshot", revision_history.Actor.from_user(user))
     with service.edit(
-        db, doc_id, body.revision, clock, content_revision=body.content_revision, bumps_content=False
+        db,
+        doc_id,
+        body.revision,
+        clock,
+        content_revision=body.content_revision,
+        bumps_content=False,
+        history_action=event,
     ) as r:
-        service.snapshot(db, r, "manual", clock, meta={"summary": "手动保存快照"})
+        event.snapshot_id = service.snapshot(db, r, "manual", clock, meta={"summary": "手动保存快照"})
     return service.detail(db, doc_id, settings)
 
 
@@ -832,9 +912,11 @@ def restore_snapshot(
     doc_id: str,
     snap_id: str,
     body: s.RestoreSnapshot,
-    _: CurrentUser = Depends(require_admin_web),
+    user: CurrentUser = Depends(require_admin_web),
     db: sqlite3.Connection = Depends(get_db),
     settings: Settings = Depends(get_settings),
     clock: Clock = Depends(get_clock),
 ):
-    return service.restore_snapshot(db, doc_id, snap_id, body, settings, clock)
+    return service.restore_snapshot(
+        db, doc_id, snap_id, body, settings, clock, actor=revision_history.Actor.from_user(user)
+    )
