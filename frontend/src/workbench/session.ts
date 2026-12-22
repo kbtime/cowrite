@@ -267,6 +267,7 @@ export function documentSession(initial:Doc) {
   state.doc.folder_path=updated.folder_path
   state.doc.tags=updated.tags
   state.doc.pending_count=updated.pending_count
+  if(updated.processed_count!==undefined)state.doc.processed_count=updated.processed_count
   state.doc.snapshot_count=updated.snapshot_count
   if(updated.latest_final_version!==undefined)state.doc.latest_final_version=updated.latest_final_version
   state.doc.annotations=updated.annotations

@@ -787,6 +787,7 @@ def _snapshot_accept_meta(db, doc_id: str, ann_ids: list[str], summary_text: str
                 "proposal_model": row["proposal_model"],
                 "proposal_revision": row["proposal_revision"],
                 "proposal_event_item_id": row["proposal_event_item_id"],
+                "proposal_origin_verified": row["proposal_origin_verified"],
             }
         )
     active_anchors = [
@@ -1105,13 +1106,15 @@ def save(db, doc_id, body: Patch, settings, clock, *, actor=None) -> dict:
         if body.commit_baseline:
             event.snapshot_id = snapshot(db, get(db, doc_id), "manual", clock)
             db.execute("UPDATE docs SET base_content_md=? WHERE id=?", (content, doc_id))
-            event.items.append(history.Item("baseline", {}))
+            event.items.append(history.Item("baseline", {"snapshot_id": event.snapshot_id}))
         wrote_final = False
         if body.status == "finalized":
             final_id, wrote_final = _archive_final_snapshot_if_needed(
                 db, get(db, doc_id), clock, pending_count=pending_count
             )
             if status_changed or wrote_final:
+                event.action = "finalize"
+                event.snapshot_id = final_id
                 event.items.append(history.Item("finalize", {"snapshot_id": final_id, "pending_count": pending_count}))
         elif status_changed and body.status:
             event.items.append(history.Item("status", {"before": row["status"], "after": status}))
@@ -1382,7 +1385,12 @@ def add_annotation(db, doc_id, body: Annotation, clock, *, actor=None) -> dict:
         event.items.append(
             history.Item(
                 "comment",
-                {"range": [body.start, body.end], "kind": body.kind, "instruction": body.instruction},
+                {
+                    "range": [body.start, body.end],
+                    "kind": body.kind,
+                    "instruction": body.instruction,
+                    "anchor_valid": True,
+                },
                 ann_id,
             )
         )
@@ -1396,8 +1404,8 @@ def get_annotation(db, doc_id, ann_id):
     return row
 
 
-def apply_annotation(db, doc_id, ann_id, action, clock):
-    ann = get_annotation(db, doc_id, ann_id)
+def apply_annotation(db, doc_id, ann, action, clock):
+    ann_id = ann["id"]
     if action == "reject":
         if ann["status"] != "proposed":
             raise ApiError(409, "proposal_not_pending", "只可驳回待验收提案")
@@ -1407,7 +1415,7 @@ def apply_annotation(db, doc_id, ann_id, action, clock):
             "version=version+1,updated_at=? WHERE id=?",
             ("rejected" if ann["kind"] == "full_doc" else "open", clock.now_iso(), ann_id),
         )
-        return
+        return _decision_item(ann, action, "", "")
     if ann["status"] != "proposed" or ann["proposal_text"] is None or not ann["anchor_valid"]:
         raise ApiError(409, "anchor_changed", "锚点已变动·仅供参考，请复制建议或重新定位")
     doc = get(db, doc_id)
@@ -1444,6 +1452,7 @@ def apply_annotation(db, doc_id, ann_id, action, clock):
         "UPDATE docs SET content_md=?,base_content_md=?,doc_json=?,status='revising' WHERE id=?",
         (new, baseline, json.dumps(tree, ensure_ascii=False) if tree else None, doc_id),
     )
+    return _decision_item(ann, action, doc["content_md"], new, verified=bool(ann["proposal_origin_verified"]))
 
 
 def apply_partial_full_doc(
@@ -1496,21 +1505,25 @@ def apply_partial_full_doc(
 
 
 def _decision_item(ann, action, before, after, *, partial=False, verified=True):
-    changes = history.changes(before, after) if action == "accept" else []
-    if changes and not partial and ann["kind"] != "full_doc":
+    changes = []
+    if action == "accept" and ann["kind"] != "full_doc":
         start, end = ann["start_pos"], ann["end_pos"]
         text = ann["proposal_text"]
-        changes = [
-            {
-                "before_range": [start, end],
-                "after_range": [start, start + len(text)],
-                "before": before[start:end],
-                "after": text,
-            }
-        ]
+        old = before[start:end]
+        if old != text:
+            changes.append(
+                {
+                    "before_range": [start, end],
+                    "after_range": [start, start + len(text)],
+                    "before": old,
+                    "after": text,
+                }
+            )
+    elif action == "accept":
+        changes = history.changes(before, after)
     detail = history.proposal_range(ann)
     detail.update(changes=changes, status_before=ann["status"])
-    if partial:
+    if partial or not verified:
         detail["proposal_match_verified"] = verified
     return history.Item(
         "partial_accept" if partial else action,
@@ -1521,11 +1534,13 @@ def _decision_item(ann, action, before, after, *, partial=False, verified=True):
     )
 
 
-def _verified_subset(before, proposal, candidate):
-    if candidate == before or candidate == proposal:
-        return True
-    offered = history.changes(before, proposal)
-    return all(change in offered for change in history.changes(before, candidate))
+def _edits_in_original(before, after):
+    """Compare edit coordinates in the common original, where omission cannot shift offsets."""
+    return {
+        (left, right, after[start:end])
+        for tag, left, right, start, end in document.opcodes(before, after)
+        if tag != "equal"
+    }
 
 
 def change_annotation(db, doc_id, ann_id, body: AnnotationPatch, settings, clock, *, actor=None):
@@ -1567,23 +1582,27 @@ def change_annotation(db, doc_id, ann_id, body: AnnotationPatch, settings, clock
             undo_box["id"] = apply_partial_full_doc(
                 db, doc_id, ann_id, body.partial_text, body.remaining_proposal_text, clock
             )
-            verified = _verified_subset(row["content_md"], ann["proposal_text"], body.partial_text)
+            baseline = row["content_md"]
+            offered = _edits_in_original(baseline, ann["proposal_text"])
+            chosen = _edits_in_original(baseline, body.partial_text)
+            verified = bool(ann["proposal_origin_verified"]) and chosen <= offered
             event.items.append(
                 _decision_item(ann, "accept", row["content_md"], body.partial_text, partial=True, verified=verified)
             )
             event.items[-1].detail["remaining"] = get_annotation(db, doc_id, ann_id)["status"] == "proposed"
-            if body.remaining_proposal_text is not None and not _verified_subset(
-                row["content_md"], ann["proposal_text"], body.remaining_proposal_text
-            ):
-                db.execute("UPDATE doc_annotations SET proposal_event_item_id=NULL WHERE id=?", (ann_id,))
+            if body.remaining_proposal_text is not None and event.items[-1].detail["remaining"]:
+                remaining = _edits_in_original(baseline, body.remaining_proposal_text)
+                db.execute(
+                    "UPDATE doc_annotations SET proposal_origin_verified=? WHERE id=?",
+                    (verified and chosen <= remaining <= offered, ann_id),
+                )
         elif body.action:
             if body.action == "accept":
                 summary_text = "采纳全文提案" if ann["kind"] == "full_doc" else "采纳局部提案"
                 undo_box["id"] = snapshot(
                     db, row, "before_accept", clock, meta=_snapshot_accept_meta(db, doc_id, [ann_id], summary_text)
                 )
-            apply_annotation(db, doc_id, ann_id, body.action, clock)
-            event.items.append(_decision_item(ann, body.action, row["content_md"], get(db, doc_id)["content_md"]))
+            event.items.append(apply_annotation(db, doc_id, ann, body.action, clock))
         else:
             if body.start is not None or body.end is not None or body.quote_text is not None:
                 if ann["kind"] == "full_doc":
@@ -1691,10 +1710,7 @@ def batch_annotations(db, doc_id: str, body: Batch, settings, clock, *, actor=No
             fresh = get_annotation(db, doc_id, ann["id"])
             if fresh["status"] != "proposed" or (body.action == "accept" and not fresh["anchor_valid"]):
                 continue
-            before = get(db, doc_id)["content_md"] if body.action == "accept" else ""
-            apply_annotation(db, doc_id, ann["id"], body.action, clock)
-            after = get(db, doc_id)["content_md"] if body.action == "accept" else ""
-            event.items.append(_decision_item(fresh, body.action, before, after))
+            event.items.append(apply_annotation(db, doc_id, fresh, body.action, clock))
         control["bumps_sync"] = bool(event.items)
     return snapshot_out["doc"]
 
@@ -1786,7 +1802,7 @@ def restore_snapshot(db, doc_id: str, snap_id: str, body: RestoreSnapshot, setti
                     db.execute(
                         "UPDATE doc_annotations SET status='proposed',quote_text=?,start_pos=?,end_pos=?,"
                         "context_before=?,context_after=?,anchor_valid=?,proposal_text=?,proposal_note=?,"
-                        "proposal_model=?,proposal_revision=?,proposal_event_item_id=?,"
+                        "proposal_model=?,proposal_revision=?,proposal_event_item_id=?,proposal_origin_verified=?,"
                         "version=version+1,updated_at=? WHERE id=?",
                         (
                             rec["quote_text"],
@@ -1800,6 +1816,7 @@ def restore_snapshot(db, doc_id: str, snap_id: str, body: RestoreSnapshot, setti
                             rec["proposal_model"],
                             rec["proposal_revision"],
                             rec.get("proposal_event_item_id"),
+                            rec.get("proposal_origin_verified", 1),
                             now,
                             ann_id,
                         ),

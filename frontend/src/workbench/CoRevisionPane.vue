@@ -61,6 +61,10 @@ const foldKey=(annId:string,segId:string)=>annId+':'+segId
 const isUnread=(id:string)=>!!props.unreadIds?.has(id)
 
 watch(()=>props.active,id=>{if(id)expanded[annKey(id)]=true},{immediate:true})
+watch(()=>props.doc.id,()=>{
+ section.value=null
+ batchConfirm.value=null
+},{flush:'sync'})
 watch(()=>props.doc.annotations,items=>{
  const nextState:Record<string,{status:string;proposal:string|null}>={}
  for(const item of items){
@@ -404,7 +408,8 @@ defineExpose({scroll})
      <button type="button" class="co-text-button" @click="Object.assign(filters,{type:'',person:'',date:'',query:''})">清除筛选</button>
     </div>
    </div>
-   <CoRevisionEvents v-show="section||tab==='processed'" :doc="doc" :active="!!section||tab==='processed'" :annotation="section" :filters="filters" :safe-locate="!locateBlocked" @back="closeSection" @paragraph="showSection" @locate="emit('locate',$event)" @locate-range="(start,end)=>emit('locateRange',start,end)"/>
+   <CoRevisionEvents v-show="!section&&tab==='processed'" :doc="doc" :active="!section&&tab==='processed'" :annotation="null" :filters="filters" :safe-locate="!locateBlocked" @paragraph="showSection" @locate="emit('locate',$event)" @locate-range="(start,end)=>emit('locateRange',start,end)"/>
+   <CoRevisionEvents v-if="section" :doc="doc" active :annotation="section" :filters="filters" :safe-locate="!locateBlocked" @back="closeSection" @locate="emit('locate',$event)" @locate-range="(start,end)=>emit('locateRange',start,end)"/>
    <template v-if="tab==='processed'&&!section">
     <details v-if="historicalAnnotations.some(a=>!a.has_revision_history)&&!filtersActive" class="co-review-card co-rev-legacy">
      <summary>旧版记录 · 改写人未记录</summary>
@@ -442,9 +447,10 @@ defineExpose({scroll})
      <div v-if="expanded[annKey(annotation.id)]" class="co-card-body">
       <p v-if="!annotation.anchor_valid" class="co-stale-label"><SourceIcon name="docs-warning"/>锚点已变动 · 仅供参考</p>
       <button v-if="annotation.quote_text&&annotation.kind!=='full_doc'" type="button" class="co-locate-button co-quote" :disabled="locateBlocked||!annotation.anchor_valid" @click="emit('locate',annotation)"><SourceIcon name="docs-locate"/>{{annotation.quote_text}}</button>
-      <button v-else-if="annotation.kind==='insert'&&annotation.anchor_valid" type="button" class="co-text-button" @click="emit('locate',annotation)"><SourceIcon name="docs-locate"/>定位插入点</button>
+      <button v-else-if="annotation.kind==='insert'" type="button" class="co-text-button" :disabled="locateBlocked||!annotation.anchor_valid" @click="emit('locate',annotation)"><SourceIcon name="docs-locate"/>定位插入点</button>
        <button type="button" class="co-text-button" @click="showSection(annotation)"><SourceIcon name="wb-history"/>这段的全部记录</button>
-      <p v-if="annotation.recorded_model" class="co-muted">{{annotation.recorded_model_source==='server'?'实际模型':'声明模型'}} · {{annotation.recorded_model}}</p>
+      <p v-if="annotation.proposal_origin_verified===false" class="co-muted">余项与原提案的对应关系未确认</p>
+      <p v-else-if="annotation.recorded_model" class="co-muted">{{annotation.recorded_model_source==='server'?'实际模型':'声明模型'}} · {{annotation.recorded_model}}</p>
       <template v-if="annotation.status==='open'||annotation.status==='proposed'">
        <label class="co-card-label">修改意见<textarea v-model="instructions[annotation.id]" class="co-input" rows="3" :readonly="readonly" :disabled="locked" :aria-label="'修改意见 '+annotation.id"></textarea></label>
        <div v-if="annotation.status==='proposed'" class="co-proposal">

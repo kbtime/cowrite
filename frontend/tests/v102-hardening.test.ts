@@ -12,6 +12,7 @@ import { applySelectedHunks, diffParagraphHunks, type DiffHunk } from '../src/wo
 import { createLivePoller } from '../src/workbench/liveSync'
 import { stripReviewMarks } from '../src/workbench/markdownClean'
 import { documentSession } from '../src/workbench/session'
+import CoRevisionEvents from '../src/workbench/CoRevisionEvents.vue'
 import type { Annotation, Doc } from '../src/workbench/types'
 
 function makeDoc(overrides: Partial<Doc> = {}): Doc {
@@ -623,6 +624,67 @@ describe('#13: liveSync recovers polling after manual refresh skipped by shouldP
 })
 
 describe('#14: partial metadata updates never skip intermediate Bot proposals', () => {
+  it('keeps pages on refresh and discards late details after switching documents', async () => {
+    vi.useFakeTimers()
+    const oldDetail = deferred<Response>()
+    const row = (id:number, actor_label:string) => ({
+      id, actor_label, action:'save', actor_kind:'user', created_at:'2026-01-01T00:00:00Z',
+      content_before:1, content_after:2, item_count:1,
+    })
+    const fetcher = vi.fn(async (input:RequestInfo|URL) => {
+      const url=String(input)
+      if(url.includes('/doc_a/revision-events/2'))return oldDetail.promise
+      if(url.includes('/doc_b/'))return jsonResponse({items:[row(4,'New document')],next_before:null})
+      if(url.includes('newer=2'))return jsonResponse({items:[row(3,'Newer event')],next_before:null})
+      if(url.includes('before=2'))return jsonResponse({items:[row(1,'Older event')],next_before:null})
+      return jsonResponse({items:[row(2,'Original event')],next_before:2})
+    })
+    vi.stubGlobal('fetch',fetcher)
+    const wrapper=mount(CoRevisionEvents,{props:{
+      doc:makeDoc({id:'doc_a',sync_version:1}),active:true,annotation:null,
+      filters:{type:'',person:'',date:'',query:''},safeLocate:false,
+    }})
+    try{
+      await vi.advanceTimersByTimeAsync(130)
+      await flushPromises()
+      await wrapper.find('button.co-card-toggle').trigger('click')
+      await wrapper.findAll('button').find(button=>button.text()==='加载更早记录')!.trigger('click')
+      await flushPromises()
+      await wrapper.setProps({doc:makeDoc({id:'doc_a',sync_version:2})})
+      await vi.advanceTimersByTimeAsync(130)
+      await flushPromises()
+      expect(wrapper.text()).toContain('Older event')
+      expect(wrapper.text()).toContain('Newer event')
+      expect(wrapper.findAll('[aria-expanded=true]')).toHaveLength(1)
+      await wrapper.setProps({doc:makeDoc({id:'doc_b',sync_version:1})})
+      expect(wrapper.text()).not.toContain('Original event')
+      oldDetail.resolve(jsonResponse({items:[{id:1,action:'comment',detail:{instruction:'Old private detail'}}]}))
+      await vi.advanceTimersByTimeAsync(130)
+      await flushPromises()
+      expect(wrapper.text()).toContain('New document')
+      expect(wrapper.text()).not.toContain('Old private detail')
+    }finally{
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('merges current processed counts, including zero, without accepting older metadata', () => {
+    const session = documentSession(makeDoc({ sync_version: 5, processed_count: 1 }))
+    session.mergeDocMeta(makeDoc({ sync_version: 6, processed_count: 2, status: 'finalized' }))
+    expect(session.state.doc.processed_count).toBe(2)
+    session.mergeDocMeta(makeDoc({ sync_version: 5, processed_count: 8, status: 'revising' }))
+    expect(session.state.doc.status).toBe('finalized')
+    expect(session.state.doc.processed_count).toBe(2)
+    session.mergeDocMeta(makeDoc({ sync_version: 7, processed_count: 0, status: 'revising' }))
+    expect(session.state.doc.processed_count).toBe(0)
+    session.applyMetaSync({changed:true,content_changed:false,meta_changed:true,revision:1,content_revision:1,
+      sync_version:8,updated_at:'',processed_count:3,title:null,status:null,folder_id:null,folder_path:null,
+      tags:null,pending_count:null,snapshot_count:null,annotations:null})
+    expect(session.state.doc.processed_count).toBe(3)
+    session.dispose()
+  })
+
   it('merges annotations on status/folder/tags updates and triggers sync on auto-tag', async () => {
     sessionState.loaded = true
     sessionState.auth_mode = 'password'

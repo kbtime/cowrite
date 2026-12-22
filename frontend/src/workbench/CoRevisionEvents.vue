@@ -48,6 +48,7 @@ interface EventPage {
   item_count: number
   record_count: number
   next_before: number | null
+  next_newer?: number | null
   complete_trace?: boolean | null
 }
 interface ItemPage {
@@ -77,6 +78,8 @@ const expanded = ref<Record<number, boolean>>({})
 const detail = ref<Record<number, ItemPage>>({})
 const itemBusy = ref<Record<number, boolean>>({})
 let generation = 0
+let reloadAfterRequest = false
+let lastSync = -1
 const labels: Record<string, string> = {
   create: '初稿', propose: '提议', comment: '批注', comment_edit: '更新批注', comment_delete: '删除批注',
   accept: '已采纳', batch_accept: '批量采纳', partial_accept: '部分采纳', reject: '未采纳', batch_reject: '批量驳回',
@@ -104,8 +107,14 @@ const grouped = computed(() => {
   }
   return groups
 })
-async function load(reset: boolean) {
-  const turn = reset ? ++generation : generation
+async function load(direction: 'initial' | 'older' | 'newer') {
+  if (loading.value) {
+    if (direction === 'newer') reloadAfterRequest = true
+    return
+  }
+  const turn = generation
+  const documentId = props.doc.id
+  const syncVersion = props.doc.sync_version
   const params = new URLSearchParams()
   if (props.annotation) params.set('annotation_id', props.annotation.id)
   else {
@@ -122,29 +131,54 @@ async function load(reset: boolean) {
       params.set('until', end.toISOString().replace('.000Z', '+00:00'))
     }
   }
-  if (!reset && next.value !== null) params.set('before', String(next.value))
+  if (direction === 'older' && next.value !== null) params.set('before', String(next.value))
+  if (direction === 'newer' && rows.value[0]) params.set('newer', String(rows.value[0].id))
   loading.value = true
   error.value = ''
   try {
-    const page = await request<EventPage>(historyPath() + '?' + params)
-    if (turn !== generation) return
-    if (!Array.isArray(page.items)) throw new Error('无法读取修订记录，请刷新后重试')
-    rows.value = reset ? page.items : [...rows.value, ...page.items]
-    next.value = page.next_before
-    counts.value = page
-    completeTrace.value = page.complete_trace ?? null
+    do {
+      const page = await request<EventPage>(docPath(documentId) + '/revision-events?' + params)
+      if (turn !== generation) return
+      if (!Array.isArray(page.items)) throw new Error('无法读取修订记录，请刷新后重试')
+      if (direction === 'newer' && params.has('newer')) {
+        rows.value = [...page.items.slice().reverse(), ...rows.value]
+      } else {
+        rows.value = direction === 'older' ? [...rows.value, ...page.items] : page.items
+        next.value = page.next_before
+      }
+      counts.value = page
+      completeTrace.value = page.complete_trace ?? null
+      if (!page.next_newer) break
+      params.set('newer', String(page.next_newer))
+    } while (props.active)
+    if (direction !== 'older') lastSync = syncVersion
   } catch (cause) {
     if (turn === generation) error.value = errorMessage(cause)
   } finally {
-    if (turn === generation) loading.value = false
+    if (turn === generation) {
+      loading.value = false
+      if (reloadAfterRequest && props.active) {
+        reloadAfterRequest = false
+        void load('newer')
+      }
+    }
   }
 }
+const scope = computed(() => JSON.stringify([
+  props.doc.id, props.annotation?.id, ...(!props.annotation ? Object.values(props.filters) : []),
+]))
+watch(scope, () => {
+  generation++
+  rows.value = []; next.value = null; expanded.value = {}; detail.value = {}; itemBusy.value = {}
+  counts.value = { item_count: 0, record_count: 0 }; completeTrace.value = null
+  loading.value = false; error.value = ''; reloadAfterRequest = false; lastSync = -1
+}, { flush: 'sync' })
 watch(
-  () => [props.doc.id, props.doc.sync_version, props.active, props.annotation?.id, ...Object.values(props.filters)],
+  () => [scope.value, props.doc.sync_version, props.active],
   (_value, _prior, cleanup) => {
-    if (!props.active) return
-    const timer = setTimeout(() => { void load(true) }, 120)
-    cleanup(() => { clearTimeout(timer); generation++ })
+    if (!props.active || props.doc.sync_version === lastSync) return
+    const timer = setTimeout(() => { void load(lastSync < 0 ? 'initial' : 'newer') }, 120)
+    cleanup(() => { clearTimeout(timer) })
   },
   { immediate: true },
 )
@@ -154,17 +188,20 @@ async function open(row: EventRow, more = false) {
     if (!expanded.value[row.id] || detail.value[row.id]) return
   }
   itemBusy.value[row.id] = true
+  const turn = generation
   error.value = ''
   try {
     const prior = detail.value[row.id]
     const page = await request<ItemPage>(historyPath() + '/' + row.id + (more ? '?after=' + prior?.next_after : ''))
+    if (turn !== generation) return
     if (!Array.isArray(page.items)) throw new Error('无法读取这条修订记录，请重试')
     detail.value[row.id] = { ...page, items: more && prior ? [...prior.items, ...page.items] : page.items }
   } catch (cause) {
+    if (turn !== generation) return
     error.value = errorMessage(cause)
     expanded.value[row.id] = false
   } finally {
-    itemBusy.value[row.id] = false
+    if (turn === generation) itemBusy.value[row.id] = false
   }
 }
 function original(annotation: Annotation) {
@@ -252,6 +289,6 @@ function canLocate(row: EventRow, item: EventItem, change: Change) {
       </div>
     </article>
   </section>
-  <button v-if="next!==null" type="button" class="co-button" :disabled="loading" @click="load(false)">加载更早记录</button>
+  <button v-if="next!==null" type="button" class="co-button" :disabled="loading" @click="load('older')">加载更早记录</button>
  </div>
 </template>

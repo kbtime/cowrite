@@ -356,6 +356,7 @@ class AnnotationOut(BaseModel):
     recorded_model_source: str | None = None
     commenter_label: str | None = None
     has_revision_history: bool = False
+    proposal_origin_verified: bool = True
 
 
 class ManualDiff(BaseModel):

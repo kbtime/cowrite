@@ -51,6 +51,18 @@ def proposal_range(ann: sqlite3.Row) -> dict:
     }
 
 
+def searchable_text(evidence: dict, instruction: str) -> str:
+    values = [
+        instruction,
+        *(evidence.get(key) for key in ("instruction", "instruction_before", "instruction_after", "note")),
+    ]
+    title = evidence.get("title")
+    values.extend(title.values() if isinstance(title, dict) else [title])
+    for change in evidence.get("changes", ()):
+        values.extend((change["before"], change["after"]))
+    return "\n".join(value for value in values if isinstance(value, str) and value)
+
+
 @dataclass
 class Item:
     action: str
@@ -76,6 +88,8 @@ class Action:
     def append(self, db, before, after, now) -> None:
         if self.actor is None or (not self.items and self.snapshot_id is None):
             return
+        if not self.items and self.snapshot_id:
+            self.items.append(Item(self.action, {"snapshot_id": self.snapshot_id}))
         event_id = db.execute(
             "INSERT INTO doc_revision_events(doc_id,action,actor_kind,actor_id,actor_label,model,model_source,"
             "created_at,content_before,content_after,sync_before,sync_after,snapshot_id,request_fingerprint,llm_call_id)"
@@ -109,12 +123,13 @@ class Action:
                     item.action,
                     item.contributes,
                     json.dumps(item.detail, ensure_ascii=False),
-                    item.search_text,
+                    searchable_text(item.detail, item.search_text),
                 ),
             ).lastrowid
             if item.becomes_proposal:
                 db.execute(
-                    "UPDATE doc_annotations SET proposal_event_item_id=? WHERE doc_id=? AND id=?",
+                    "UPDATE doc_annotations SET proposal_event_item_id=?,proposal_origin_verified=1"
+                    " WHERE doc_id=? AND id=?",
                     (item_id, after["id"], item.annotation_id),
                 )
 
@@ -154,21 +169,36 @@ def paragraph_events(db, doc_id, annotation_id):
     if not text[left:right] or text.find(text[left:right]) != text.rfind(text[left:right]):
         return [], False
     rows = db.execute(
-        "SELECT e.id,i.detail_json,i.contributes"
+        "SELECT e.id, CASE WHEN length(CAST(i.detail_json AS BLOB))<=262144 THEN i.detail_json END AS detail_json,"
+        " i.contributes"
         " FROM doc_revision_events e JOIN doc_revision_items i ON e.id=i.event_id"
         " WHERE e.doc_id=? ORDER BY e.id DESC,i.id DESC LIMIT 501",
         (doc_id,),
-    ).fetchall()
+    )
     matches = set()
-    for item in rows[:500]:
+    bytes_read = 0
+    for index, item in enumerate(rows):
+        if index == 500 or item["detail_json"] is None:
+            return sorted(matches), False
+        bytes_read += len(item["detail_json"].encode())
+        if bytes_read > 1_048_576:
+            return sorted(matches), False
         data = json.loads(item["detail_json"])
         if not item["contributes"]:
             bounds = data.get("range")
-            if bounds and data.get("kind") != "full_doc" and left <= bounds[0] <= bounds[1] <= right:
+            if (
+                data.get("anchor_valid") is True
+                and bounds
+                and data.get("kind") != "full_doc"
+                and left <= bounds[0] <= bounds[1] <= right
+            ):
                 matches.add(item["id"])
             continue
         edits = data.get("changes", [])
         selected = text[left:right]
+        latest = text
+        latest_left, latest_right = left, right
+        touched = False
         for edit in reversed(edits):
             start, end = edit["after_range"]
             old = edit["before"]
@@ -181,20 +211,31 @@ def paragraph_events(db, doc_id, annotation_id):
             elif start < right:
                 if start < left or end > right:
                     return sorted(matches), False
-                matches.add(item["id"])
+                touched = True
                 right += len(old) - (end - start)
             text = text[:start] + old + text[end:]
         paragraph = text[left:right]
         if (
             not paragraph
             or text.find(paragraph) != text.rfind(paragraph)
-            or (paragraph != selected and paragraph_break.search(paragraph))
+            or (
+                paragraph != selected
+                and (
+                    paragraph_break.search(paragraph)
+                    or text.find(selected, 0, left) >= 0
+                    or text.find(selected, right) >= 0
+                    or latest.find(paragraph, 0, latest_left) >= 0
+                    or latest.find(paragraph, latest_right) >= 0
+                )
+            )
         ):
             return sorted(matches), False
-    return sorted(matches), len(rows) <= 500
+        if touched:
+            matches.add(item["id"])
+    return sorted(matches), True
 
 
-def list_events(db, doc_id, before, limit, action, actor, since, until, query, annotation_id, processed) -> dict:
+def list_events(db, doc_id, before, limit, action, actor, since, until, query, annotation_id, processed, newer) -> dict:
     clauses = ["e.doc_id=?"]
     params = [doc_id]
     for clause, value in (
@@ -213,14 +254,19 @@ def list_events(db, doc_id, before, limit, action, actor, since, until, query, a
         )
         params.extend(actions * 2)
     if actor:
-        clauses.append("instr(lower(coalesce(e.actor_label,'')), lower(?))>0")
-        params.append(actor)
+        clauses.append(
+            "(instr(lower(coalesce(e.actor_label,'')), lower(?))>0 OR EXISTS"
+            " (SELECT 1 FROM doc_revision_items i JOIN doc_revision_items p ON p.id=i.proposal_item_id"
+            " JOIN doc_revision_events origin ON origin.id=p.event_id AND origin.doc_id=e.doc_id"
+            " WHERE i.event_id=e.id AND instr(lower(coalesce(origin.actor_label,'')), lower(?))>0))"
+        )
+        params.extend([actor, actor])
     if query:
         clauses.append(
             "EXISTS (SELECT 1 FROM doc_revision_items i WHERE i.event_id=e.id"
-            " AND (instr(lower(i.search_text),lower(?))>0 OR instr(lower(i.detail_json),lower(?))>0))"
+            " AND instr(lower(i.search_text),lower(?))>0)"
         )
-        params.extend([query, query])
+        params.append(query)
     if annotation_id:
         linked, complete_trace = paragraph_events(db, doc_id, annotation_id)
         direct = "EXISTS (SELECT 1 FROM doc_revision_items i WHERE i.event_id=e.id AND i.annotation_id=?)"
@@ -244,16 +290,21 @@ def list_events(db, doc_id, before, limit, action, actor, since, until, query, a
     if before is not None:
         where += " AND e.id<?"
         params.append(before)
+    if newer is not None:
+        where += " AND e.id>?"
+        params.append(newer)
+    order = " ORDER BY e.id ASC LIMIT ?" if newer is not None else " ORDER BY e.id DESC LIMIT ?"
     rows = db.execute(
         "SELECT e.*, (SELECT count(*) FROM doc_revision_items i WHERE i.event_id=e.id) AS item_count"
-        " FROM doc_revision_events e" + where + " ORDER BY e.id DESC LIMIT ?",
+        " FROM doc_revision_events e" + where + order,
         (*params, limit + 1),
     ).fetchall()
     return {
         **dict(counts),
         "complete_trace": complete_trace,
         "items": [_public_event(row) for row in rows[:limit]],
-        "next_before": rows[limit - 1]["id"] if len(rows) > limit else None,
+        "next_before": rows[limit - 1]["id"] if newer is None and len(rows) > limit else None,
+        "next_newer": rows[limit - 1]["id"] if newer is not None and len(rows) > limit else None,
     }
 
 

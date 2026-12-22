@@ -55,6 +55,7 @@ def _annotation_privacy(doc: dict, actor: ActorContext) -> dict:
                 "recorded_model_source",
                 "commenter_label",
                 "has_revision_history",
+                "proposal_origin_verified",
             ):
                 annotation.pop(field, None)
         doc.pop("processed_count", None)
@@ -942,6 +943,7 @@ def snapshots(
 def revision_events(
     doc_id: str,
     before: int | None = Query(None, ge=1),
+    newer: int | None = Query(None, ge=1),
     limit: int = Query(30, ge=1, le=100),
     action: str = Query("", max_length=100),
     actor: str = Query("", max_length=120),
@@ -955,7 +957,7 @@ def revision_events(
 ):
     service.get(db, doc_id)
     return revision_history.list_events(
-        db, doc_id, before, limit, action, actor, since, until, q, annotation_id, processed
+        db, doc_id, before, limit, action, actor, since, until, q, annotation_id, processed, newer
     )
 
 

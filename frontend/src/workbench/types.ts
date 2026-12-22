@@ -27,6 +27,7 @@ export interface Annotation {
   recorded_model_source?: string | null
   commenter_label?: string | null
   has_revision_history?: boolean
+  proposal_origin_verified?: boolean
   version: number
   created_at: string
   updated_at: string

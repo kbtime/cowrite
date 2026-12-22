@@ -1139,11 +1139,16 @@ function undo(diff:LocalDiff) {
  catch(e){showNotice(errorMessage(e),'warning')}
 }
 async function locate(annotation:Annotation) {
+ if(!annotation.anchor_valid||hasLocalUnsaved.value||syncState.value==='reconnecting'||locked.value)return
  active.value=annotation.id;mobileRevisions.value=false;await nextTick()
- if(annotation.anchor_valid)editor.value?.locate(annotation.start,annotation.end)
+ const current=state.value?.doc.annotations.find(item=>item.id===annotation.id)
+ if(current?.anchor_valid&&current.version===annotation.version&&!hasLocalUnsaved.value)editor.value?.locate(current.start,current.end)
 }
 async function locateRange(start:number,end:number) {
- mobileRevisions.value=false;await nextTick();editor.value?.locate(start,end)
+ if(hasLocalUnsaved.value||syncState.value==='reconnecting'||locked.value)return
+ const revision=state.value?.doc.content_revision
+ mobileRevisions.value=false;await nextTick()
+ if(revision===state.value?.doc.content_revision&&!hasLocalUnsaved.value)editor.value?.locate(start,end)
 }
 async function locateDiff(diff:LocalDiff){mobileRevisions.value=false;await nextTick();editor.value?.locate(diff.start,diff.end)}
 async function locateCard(annotationId:string) {
