@@ -442,7 +442,7 @@ html[data-outline-input=pointer] .co-focus :is(button,a,input,select,textarea,su
 .co-mobile-org-control{display:none}
 .co-tag-section-head-row{display:flex;align-items:center;gap:6px;min-width:0}
 .co-tag-section-head-row .co-rail-section-head{flex:1;min-width:0}
-.co-tag-section-compact .co-tag-section-head-row .co-rail-section-head{flex:0 1 auto;padding-left:6px;padding-right:6px}
+.co-tag-section-compact .co-tag-section-head-row .co-rail-section-head{flex:0 0 auto;width:auto;padding-left:6px;padding-right:6px}
 .co-tag-section-compact .co-rail-chevron{margin-left:2px}
 .co-tag-picker-trigger{display:flex;align-items:center;gap:6px;width:100%;min-height:36px;padding:6px 10px;border:1px solid #d6d3d1;border-radius:10px;background:#fff;color:#1c1917;font:inherit;font-size:13px;line-height:20px;font-weight:500;cursor:pointer;text-align:left;min-width:0}
 .co-tag-picker-trigger:hover{background:#fffbeb;border-color:#d9b88c;color:#92400e}
