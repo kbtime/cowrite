@@ -157,6 +157,11 @@ function hasPartialSelection(ann:Annotation){
 const hasAnyUnmappedSelection=computed(()=>proposed.value.some(ann=>ann.kind==='full_doc'&&hasUnmappedSelection(ann)))
 const hasSkippedOrPartial=computed(()=>proposed.value.some(ann=>ann.kind==='full_doc'&&(hasUnmappedSelection(ann)||skippedCountFor(ann)>0||hasPartialSelection(ann))))
 const singleFullDocProposed=computed(()=>proposed.value.length===1&&proposed.value[0]?.kind==='full_doc'?proposed.value[0]:null)
+const batchStatusText=computed(()=>{
+ if(!proposedAny.value.length)return '暂无待验收建议'
+ if(!proposed.value.length)return '原文已变，无法采纳'
+ return `待验收 ${proposed.value.length} 条`
+})
 const batchAcceptDisabled=computed(()=>{
  if(locked.value||!proposed.value.length||hasAnyUnmappedSelection.value)return true
  if(!hasSkippedOrPartial.value)return false
@@ -322,10 +327,10 @@ defineExpose({scroll})
     <button type="button" class="co-text-button co-rev-ctx-btn" :disabled="locked" @click="emit('baseline')"><SourceIcon name="docs-save"/>{{compact?'确认新基准':'确认并存为新基准版本'}}</button>
    </div>
    <button v-if="open.length>0||streaming" type="button" class="co-button co-primary co-full co-rev-ai-btn" :disabled="locked||!open.length" @click="emit('revise',open.map(item=>item.id),model)"><SourceIcon name="docs-ai"/>{{streaming?'AI 正在逐条修订…':'AI 执行修订（'+open.length+'）'}}</button>
-   <div v-if="proposedAny.length>0" class="co-rev-ctx-row co-batch-actions">
-    <span class="co-muted">待验收 {{proposed.length}} 条</span>
+   <div class="co-rev-ctx-row co-batch-actions">
+    <span class="co-muted">{{batchStatusText}}</span>
     <button type="button" class="co-text-button co-rev-ctx-btn" data-batch-accept :disabled="batchAcceptDisabled" :title="batchAcceptTitle" @click="onBatchAccept">全部采纳</button>
-    <button type="button" class="co-text-button co-rev-ctx-btn" data-batch-reject :disabled="locked" @click="emit('batch','reject')">全部驳回</button>
+    <button v-if="proposedAny.length>0" type="button" class="co-text-button co-rev-ctx-btn" data-batch-reject :disabled="locked" @click="emit('batch','reject')">全部驳回</button>
    </div>
    <button v-if="hasSelection" type="button" class="co-button co-source-comment co-rev-ctx-annotate" :disabled="locked" @mousedown.prevent @click="emit('annotate')"><SourceIcon name="docs-comment"/>为当前选区添加批注</button>
   </header>

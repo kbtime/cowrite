@@ -104,6 +104,7 @@
 .co-rev-tab.co-current{background:#fff!important;border-color:#e5e7eb!important;color:#92400e!important}
 .co-rev-ctx-row{display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0;padding-top:4px;border-top:1px solid #f0f1f3;flex-wrap:wrap}
 .co-batch-actions>.co-muted{margin-right:auto}
+.co-batch-actions>[data-batch-accept]:disabled{color:#6b7280;background:transparent;border-color:transparent;opacity:1;cursor:not-allowed}
 .co-rev-ctx-btn.co-text-button{min-height:26px;height:26px;min-width:auto;padding:2px 6px;font-size:12px;line-height:20px}
 .co-rev-ai-btn.co-button{min-height:32px;height:32px;padding:4px 10px;font-size:13px}
 .co-rev-ctx-annotate.co-button{min-height:30px;height:30px;padding:3px 10px;font-size:12px}

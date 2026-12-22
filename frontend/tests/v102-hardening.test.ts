@@ -1158,3 +1158,95 @@ describe('PR #2 re-review regressions (5 P1 + 7 P2)', () => {
     wrapper.unmount()
   })
 })
+
+describe('batch accept empty state (cowrite-accept-261)', () => {
+  it.each([
+    { label: 'desktop', compact: false },
+    { label: 'compact', compact: true },
+  ])('$label keeps disabled 全部采纳 visible across empty/open/resolved, recovers on valid proposed, and guards stale proposed', async ({ compact }) => {
+    const mountProps = (annotations: Annotation[]) => ({
+      doc: makeDoc({ content_md: '正文内容', annotations }),
+      diffs: [],
+      busy: false,
+      streaming: false,
+      conflict: false,
+      active: '',
+      compact,
+    })
+
+    const wrapper = mount(CoRevisionPane, { props: mountProps([]) })
+
+    // 1. Empty doc
+    const assertEmptyState = () => {
+      const row = wrapper.find('.co-batch-actions')
+      expect(row.exists()).toBe(true)
+      const acceptButtons = row.findAll('[data-batch-accept]')
+      expect(acceptButtons).toHaveLength(1)
+      const acceptBtn = acceptButtons[0]!
+      expect(acceptBtn.text()).toBe('全部采纳')
+      expect((acceptBtn.element as HTMLButtonElement).disabled).toBe(true)
+      expect(row.find('.co-muted').text()).toBe('暂无待验收建议')
+      expect(row.find('[data-batch-reject]').exists()).toBe(false)
+    }
+
+    assertEmptyState()
+    await wrapper.find('[data-batch-accept]').trigger('click')
+    expect(wrapper.emitted('batch')).toBeUndefined()
+    expect(wrapper.emitted('partialAccept')).toBeUndefined()
+    expect(wrapper.emitted('accept')).toBeUndefined()
+
+    // 2. Only open annotations
+    await wrapper.setProps(mountProps([
+      makeAnnotation({ id: 'ann_open', status: 'open', proposal_text: null, proposal_model: null }),
+    ]))
+    assertEmptyState()
+
+    // 3. Only accepted/rejected annotations
+    await wrapper.setProps(mountProps([
+      makeAnnotation({ id: 'ann_acc', status: 'accepted' }),
+      makeAnnotation({ id: 'ann_rej', status: 'rejected' }),
+    ]))
+    assertEmptyState()
+
+    // 4. Valid proposed arrives -> recovers and emits batch accept
+    const p1 = makeAnnotation({ id: 'ann_p1', status: 'proposed', anchor_valid: true })
+    const p2 = makeAnnotation({ id: 'ann_p2', status: 'proposed', anchor_valid: true })
+    await wrapper.setProps(mountProps([p1, p2]))
+    expect(wrapper.find('.co-batch-actions .co-muted').text()).toBe('待验收 2 条')
+    expect((wrapper.find('[data-batch-accept]').element as HTMLButtonElement).disabled).toBe(false)
+    expect(wrapper.find('[data-batch-reject]').exists()).toBe(true)
+    await wrapper.find('[data-batch-accept]').trigger('click')
+    expect(wrapper.emitted('batch')).toEqual([['accept']])
+
+    // 5. After resolution -> returns to empty disabled state
+    await wrapper.setProps(mountProps([
+      makeAnnotation({ id: 'ann_p1', status: 'accepted' }),
+      makeAnnotation({ id: 'ann_p2', status: 'rejected' }),
+    ]))
+    assertEmptyState()
+    await wrapper.find('[data-batch-accept]').trigger('click')
+    expect(wrapper.emitted('batch')).toHaveLength(1)
+
+    // 6. All proposed anchors invalid -> keep reject visible, show reason, guard accept
+    await wrapper.setProps(mountProps([
+      makeAnnotation({ id: 'ann_stale', status: 'proposed', anchor_valid: false }),
+    ]))
+    const staleRow = wrapper.find('.co-batch-actions')
+    expect(staleRow.find('.co-muted').text()).toBe('原文已变，无法采纳')
+    const staleAccept = staleRow.find('[data-batch-accept]').element as HTMLButtonElement
+    expect(staleAccept.disabled).toBe(true)
+    expect(staleRow.find('[data-batch-reject]').exists()).toBe(true)
+    expect((staleRow.find('[data-batch-reject]').element as HTMLButtonElement).disabled).toBe(false)
+
+    // Force-enable in DOM and click -> handler guard must still block
+    staleAccept.disabled = false
+    await staleRow.find('[data-batch-accept]').trigger('click')
+    expect(wrapper.emitted('batch')).toHaveLength(1)
+
+    // Reject still works when all anchors are invalid
+    await staleRow.find('[data-batch-reject]').trigger('click')
+    expect(wrapper.emitted('batch')).toEqual([['accept'], ['reject']])
+
+    wrapper.unmount()
+  })
+})
