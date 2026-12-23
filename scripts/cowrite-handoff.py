@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Restricted manual handoff bridge. Run with an owner-only state directory."""
+"""CoWrite handoff bridge for a trusted local operator. No subprocesses are launched."""
 
 import argparse
+import fcntl
 import getpass
 import hashlib
 import json
@@ -16,6 +17,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import warnings
+from contextlib import contextmanager
 from pathlib import Path
 
 ID = re.compile(r"handoff_[a-f0-9]{32}")
@@ -27,6 +29,10 @@ class BridgeError(Exception):
 
 
 class Offline(BridgeError):
+    pass
+
+
+class LockBusy(BridgeError):
     pass
 
 
@@ -193,6 +199,172 @@ def submit(root, site, handoff_id):
     print(receipt["state"])
 
 
+@contextmanager
+def lock(path):
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        require_private(path)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise LockBusy("连接程序已在运行或状态正忙") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+class Listener:
+    """Durable local notices; hand out an explicitly accepted packet once."""
+
+    active = {"waiting", "accepted", "processing", "queued"}
+
+    def __init__(self, root, *, initialize=False):
+        config = read_json(root / "connection.json")
+        self.site = site_url(config["site"])
+        self.credential = config["credential"]
+        self.queue = root / "queue"
+        binding = root / "listener.json"
+        target = hashlib.sha256(json.dumps([self.site, self.credential]).encode()).hexdigest()
+        if initialize and not binding.exists():
+            self.queue.mkdir(mode=0o700, exist_ok=True)
+            require_private(self.queue, directory=True)
+            save_json(binding, {"target": target, "generation": uuid.uuid4().hex})
+        config = read_json(binding)
+        require_private(self.queue, directory=True)
+        if config["target"] != target:
+            raise BridgeError("配对目标已变更，此队列停止传递")
+        self.generation = config["generation"]
+
+    def path(self, task):
+        return self.queue / (valid_id(task) + ".json")
+
+    def records(self):
+        for path in sorted(self.queue.glob("handoff_*.json")):
+            yield valid_id(path.stem), read_json(path)
+
+    def pending(self):
+        return {"generation": self.generation, "tasks": {task: row["phase"] for task, row in self.records()}}
+
+    def stop(self, task, phase):
+        save_json(self.path(task), {"phase": phase})
+
+    def tick(self):
+        try:
+            tasks = request(self.site, "inbox", self.credential)["ids"]
+        except Rejected as exc:
+            if exc.status in {401, 403}:
+                for task, row in self.records():
+                    if row["phase"] in self.active:
+                        self.stop(task, "blocked")
+            raise
+        for task in tasks:
+            path = self.path(task)
+            if not path.exists():
+                save_json(path, {"phase": "waiting", "ack": False, "deadline": time.time() + 86400})
+                print(task, flush=True)
+        for task, row in self.records():
+            phase = row["phase"]
+            if phase not in self.active:
+                continue
+            if row["deadline"] <= time.time():
+                self.stop(task, "unconfirmed" if phase in {"processing", "queued"} else "expired")
+                continue
+            try:
+                if phase == "waiting" and not row["ack"]:
+                    request(self.site, f"{task}/delivered", self.credential, {})
+                    save_json(self.path(task), row | {"ack": True})
+                elif phase == "queued":
+                    receipt = request(self.site, f"{task}/result", row["lease"], row["payload"])
+                    self.stop(task, receipt["state"])
+                    print(task, receipt["state"], flush=True)
+            except Rejected as exc:
+                if exc.status not in {401, 403, 404, 409, 410, 422}:
+                    raise
+                self.stop(task, "unconfirmed" if phase == "queued" else "blocked")
+                print(task, "需核对", file=sys.stderr, flush=True)
+
+    def task(self, task, generation, phase):
+        if generation != self.generation:
+            raise BridgeError("本地收件代际已变更，请核对后再操作")
+        row = read_json(self.path(task))
+        if row["phase"] != phase:
+            raise BridgeError("任务状态不允许此操作，请核对收件记录")
+        if row["deadline"] <= time.time():
+            self.stop(task, "unconfirmed" if phase == "processing" else "expired")
+            raise BridgeError("任务处理期限已到，请核对收件记录")
+        return row
+
+    def accept(self, task, generation):
+        row = self.task(task, generation, "waiting")
+        if not row["ack"]:
+            raise BridgeError("站点尚未确认送达")
+        save_json(self.path(task), row | {"phase": "accepted", "claim_id": uuid.uuid4().hex})
+
+    def packet(self, task, generation):
+        row = self.task(task, generation, "accepted")
+        if "claim_started" not in row:
+            row["claim_started"] = time.time()
+            save_json(self.path(task), row)
+        try:
+            claim = request(self.site, f"{task}/claim", self.credential, {"claim_id": row["claim_id"]})
+        except Rejected as exc:
+            if exc.status in {401, 403, 404, 409, 410}:
+                self.stop(task, "blocked")
+            raise
+        if claim["id"] != task:
+            raise BridgeError("站点返回了错误的任务编号")
+        deadline = min(row["deadline"], row["claim_started"] + 1800)
+        if deadline <= time.time():
+            self.stop(task, "expired")
+            raise BridgeError("领取期限已到，请重新交接")
+        packet = claim["packet"]
+        save_json(
+            self.path(task),
+            {
+                "phase": "processing",
+                "deadline": deadline,
+                "lease": claim["credential"],
+                "doc_id": packet["doc_id"],
+                "annotations": [item["annotation_id"] for item in packet["items"]],
+            },
+        )
+        return {"id": task, "packet": packet}
+
+    def result(self, task, generation, result):
+        row = self.task(task, generation, "processing")
+        if not isinstance(result, dict) or not result.keys() <= {"id", "items", "model"} or result.get("id") != task:
+            raise BridgeError("回稿须带本轮任务编号与结果")
+        items = result.get("items")
+        if not isinstance(items, list) or not all(
+            isinstance(item, dict) and item.keys() == {"annotation_id", "kind", "text"} for item in items
+        ):
+            raise BridgeError("回稿结果格式无效")
+        ids = [item["annotation_id"] for item in items]
+        if sorted(ids) != sorted(row["annotations"]):
+            raise BridgeError("回稿范围与本轮批注不一致")
+        payload = {key: result[key] for key in ("items", "model") if key in result}
+        payload.update(doc_id=row["doc_id"], submission_id=uuid.uuid4().hex)
+        queued = {"phase": "queued", "deadline": row["deadline"], "lease": row["lease"], "payload": payload}
+        if len(json.dumps(queued, ensure_ascii=False).encode()) > MAX_IO:
+            raise BridgeError("回稿过大")
+        save_json(self.path(task), queued)
+
+
+def listening(root, once):
+    with lock(root / "notifications.lock"):
+        while True:
+            try:
+                with lock(root / "queue.lock"):
+                    Listener(root, initialize=True).tick()
+            except (Offline, LockBusy) as exc:
+                if once:
+                    raise
+                print(str(exc), file=sys.stderr)
+            if once:
+                return
+            time.sleep(5)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state", type=Path, required=True)
@@ -200,6 +372,12 @@ def main():
     commands.add_parser("pair").add_argument("site")
     commands.add_parser("inbox")
     commands.add_parser("watch")
+    commands.add_parser("listen", help="显式持续收件，退出终端即停止").add_argument("--once", action="store_true")
+    commands.add_parser("pending", help="列出本地收件状态与当前代际")
+    for command in ("accept", "packet", "return"):
+        ctl = commands.add_parser(command)
+        ctl.add_argument("handoff_id")
+        ctl.add_argument("--generation", required=True)
     for command in ("claim", "submit"):
         commands.add_parser(command).add_argument("handoff_id")
     args = parser.parse_args()
@@ -210,19 +388,42 @@ def main():
         if args.command == "pair":
             pair(args.state, site_url(args.site))
             return 0
+        if args.command == "listen":
+            listening(args.state, args.once)
+            return 0
+        if args.command in {"pending", "accept", "packet", "return"}:
+            result = None
+            if args.command == "return":
+                raw = sys.stdin.buffer.read(MAX_IO + 1)
+                if len(raw) > MAX_IO:
+                    raise BridgeError("回稿过大")
+                result = json.loads(raw)
+            with lock(args.state / "queue.lock"):
+                listener = Listener(args.state)
+                if args.command == "pending":
+                    print(json.dumps(listener.pending()))
+                elif args.command == "accept":
+                    listener.accept(args.handoff_id, args.generation)
+                elif args.command == "packet":
+                    print(json.dumps(listener.packet(args.handoff_id, args.generation), ensure_ascii=False), flush=True)
+                else:
+                    listener.result(args.handoff_id, args.generation, result)
+                    print("queued")
+            return 0
         config = read_json(args.state / "connection.json")
         site, credential = site_url(config["site"]), config["credential"]
         if args.command in {"inbox", "watch"}:
-            while True:
-                try:
-                    notify(site, credential)
-                except Offline as exc:
+            with lock(args.state / "notifications.lock"):
+                while True:
+                    try:
+                        notify(site, credential)
+                    except Offline as exc:
+                        if args.command == "inbox":
+                            raise
+                        print(str(exc), file=sys.stderr)
                     if args.command == "inbox":
-                        raise
-                    print(str(exc), file=sys.stderr)
-                if args.command == "inbox":
-                    break
-                time.sleep(5)
+                        break
+                    time.sleep(5)
         elif args.command == "claim":
             take(args.state, site, credential, valid_id(args.handoff_id))
         else:
