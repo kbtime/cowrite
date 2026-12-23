@@ -9,7 +9,7 @@ import {buildPartialAccept,diffParagraphHunks,type DiffHunk,type DiffSegment} fr
 import type {Annotation,Doc,Model} from './types'
 import type {LocalDiff} from './diff'
 import {findModel,routeFields,type ModelCatalog,type ModelChoice} from './models'
-import {handoffEligible,handoffStatus,type HandoffRound} from './handoffs'
+import {archivedEmptyHandoff,handoffEligible,handoffStatus,type HandoffRound} from './handoffs'
 
 export type FullDocPlan={segments:DiffSegment[];hunks:DiffHunk[]}
 const props=defineProps<{doc:Doc;modelCatalog?:ModelCatalog|null;diffs:LocalDiff[];busy:boolean;streaming:boolean;conflict:boolean;readonly?:boolean;locateBlocked?:boolean;active:string;compact?:boolean;hasSelection?:boolean;unreadIds?:ReadonlySet<string>;skippedHunksMap?:Record<string,Record<string,boolean>>;unselectedHunksMap?:Record<string,Record<string,boolean>>;fullDocPlansCache?:Map<string,FullDocPlan>;handoffs?:HandoffRound[];handoffBlocked?:boolean}>()
@@ -121,13 +121,14 @@ const locked=computed(()=>props.busy||props.streaming||props.conflict)
 const editLocked=computed(()=>locked.value||!!props.readonly)
 const locateBlocked=computed(()=>locked.value||!!props.locateBlocked)
 const filtersActive=computed(()=>Object.values(filters).some(Boolean))
+const archivedHandoffCount=computed(()=>(props.handoffs||[]).filter(archivedEmptyHandoff).length)
 const shownHandoffs=computed(()=>{
  const visible=new Set(annotations.value.map(item=>item.id))
  return (props.handoffs||[]).filter(round=>
   (!filtersActive.value||round.packet.items.some(item=>visible.has(item.annotation_id)))&&
   (tab.value==='pending'
-   ? round.state!=='cancelled'&&(!round.items.length||round.items.some(item=>!item.decision))
-   : round.state==='cancelled'||round.items.some(item=>!!item.decision))
+   ? !archivedEmptyHandoff(round)&&(!round.items.length||round.items.some(item=>!item.decision))
+   : archivedEmptyHandoff(round)||round.items.some(item=>!!item.decision))
  )
 })
 function handoffFor(id:string){
@@ -382,7 +383,7 @@ defineExpose({scroll})
    </div>
    <div class="co-tabs co-rev-tabs" role="tablist" aria-label="修订记录状态">
     <button type="button" role="tab" :aria-selected="tab==='pending'" class="co-button co-rev-tab" :class="{'co-current':tab==='pending'}" @click="tab='pending'">待处理 {{pending.length}}</button>
-    <button type="button" role="tab" :aria-selected="tab==='processed'" class="co-button co-rev-tab" :class="{'co-current':tab==='processed'}" @click="tab='processed'">已处理 {{doc.processed_count??0}}</button>
+    <button type="button" role="tab" :aria-selected="tab==='processed'" class="co-button co-rev-tab" :class="{'co-current':tab==='processed'}" @click="tab='processed'">已处理 {{(doc.processed_count??0)+archivedHandoffCount}}</button>
    </div>
    <div class="co-rev-run-row">
      <label class="co-model-label"><span class="co-sr-only">修订模型</span>

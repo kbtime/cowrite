@@ -100,3 +100,7 @@ export function roundSuggestions(round: HandoffRound): HandoffResult[] {
   if (round.stale || round.state !== 'returned') return []
   return round.items.filter(item => item.kind === 'suggestion' && !item.decision)
 }
+
+export function archivedEmptyHandoff(round: HandoffRound): boolean {
+  return !round.items.length && (round.stale || ['cancelled', 'expired', 'stale'].includes(round.state))
+}

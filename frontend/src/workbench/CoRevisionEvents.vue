@@ -42,6 +42,7 @@ interface EventItem {
     remaining?: boolean
     proposal_match_verified?: boolean
     handoff_assistant?: string
+    handoff_submitted_at?: string | null
     handoff_declared_model?: string | null
   }
 }
@@ -243,8 +244,8 @@ function canLocate(row: EventRow, item: EventItem, change: Change) {
       <button type="button" class="co-card-toggle co-card-toggle-stacked" :aria-expanded="!!expanded[row.id]" @click="open(row)">
         <span class="co-card-head-row">
           <span class="co-status-pill" :class="{'co-status-accepted':row.action.includes('accept')}">{{labels[row.action] || row.action}}</span>
-          <strong>{{actor(row.actor_label,row.actor_kind)}}</strong>
-          <time :datetime="row.created_at">{{time(row.created_at)}}</time>
+          <strong><template v-if="row.action==='handoff_decide'">验收人 · </template>{{actor(row.actor_label,row.actor_kind)}}</strong>
+          <time :datetime="row.created_at" :aria-label="row.action==='handoff_decide'?'验收时间 '+day(row.created_at)+' '+time(row.created_at):undefined">{{time(row.created_at)}}</time>
           <SourceIcon :name="expanded[row.id]?'docs-down':'docs-right'" class="co-card-chevron"/>
         </span>
         <span class="co-card-summary">
@@ -264,8 +265,11 @@ function canLocate(row: EventRow, item: EventItem, change: Change) {
             {{day(item.proposed_at)}} {{time(item.proposed_at)}} · {{actor(item.proposer_label,item.proposer_kind)}}
             {{item.proposer_kind==='agent_token'?'代交':'提交提案'}}
           </p>
-          <p v-else-if="item.detail.handoff_assistant" class="co-muted">
-            {{item.detail.handoff_assistant}} · 交接回稿<span v-if="item.detail.handoff_declared_model"> · 声明模型 {{item.detail.handoff_declared_model}}</span>
+          <p v-else-if="row.action==='handoff_decide'" class="co-muted">
+            回稿人 · {{item.detail.handoff_assistant||'未记录'}} ·
+            <time v-if="item.detail.handoff_submitted_at" :datetime="item.detail.handoff_submitted_at">{{day(item.detail.handoff_submitted_at)}} {{time(item.detail.handoff_submitted_at)}}</time>
+            <span v-else>回稿时间未记录</span>
+            <span v-if="item.detail.handoff_declared_model"> · 声明模型 {{item.detail.handoff_declared_model}}</span>
           </p>
           <p v-else-if="['accept','reject','partial_accept'].includes(item.action)" class="co-muted">提案提交人未记录</p>
           <p v-if="item.proposal_model && item.detail.proposal_match_verified!==false" class="co-muted">

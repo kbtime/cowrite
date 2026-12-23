@@ -101,6 +101,27 @@ describe('Docs.vue inline list refresh button states', () => {
     expect(router.currentRoute.value).toMatchObject({ path: '/doc/doc_1', query: { handoff: 'handoff_1' } })
   })
 
+  it('does not restore old handoff badges when a poll completes after a newer route load', async () => {
+    let oldSummary: ((response: Response) => void) | undefined
+    let calls = 0
+    const { wrapper, router } = await mountDocs((url) => {
+      if (url.endsWith('/api/handoffs/summary')) {
+        calls++
+        if (calls === 2) return new Promise<Response>(resolve => { oldSummary = resolve })
+        return json({items:{}})
+      }
+      if (url.endsWith('/api/sync')) return json(makeSync())
+      return json(makeListing(['同名文档']))
+    })
+    await clickRefresh(wrapper)
+    expect(oldSummary).toBeDefined()
+    await router.replace('/?q=同名')
+    await flushPromises()
+    oldSummary!(json({items:{doc_1:{id:'handoff_old',state:'returned',delivered_at:null}}}))
+    await flushPromises()
+    expect(wrapper.find('.co-handoff-list-link').exists()).toBe(false)
+  })
+
   const advance = async (ms: number) => {
     await vi.advanceTimersByTimeAsync(ms)
     await flushPromises()

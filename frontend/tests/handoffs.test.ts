@@ -2,6 +2,7 @@ import {flushPromises,mount} from '@vue/test-utils'
 import {afterEach,describe,expect,it,vi} from 'vitest'
 import CoHandoff from '../src/workbench/CoHandoff.vue'
 import CoRevisionPane from '../src/workbench/CoRevisionPane.vue'
+import CoRevisionEvents from '../src/workbench/CoRevisionEvents.vue'
 import type {HandoffRound,HandoffTarget} from '../src/workbench/handoffs'
 import type {Annotation,Doc} from '../src/workbench/types'
 
@@ -43,6 +44,44 @@ afterEach(()=>{
 })
 
 describe('handoff workbench',()=>{
+ it('archives empty stale rounds while preserving original pending annotations',async()=>{
+  vi.spyOn(globalThis,'fetch').mockImplementation(async()=>json({items:[],record_count:0,item_count:0}))
+  const handoffs:HandoffRound[]=[
+   {...round,id:'ended',state:'stale',stale:true,confirmed_at:now},
+   {...round,id:'expired',state:'expired',confirmed_at:now},
+   {...round,id:'waiting',state:'waiting',confirmed_at:now},
+  ]
+  const wrapper=mount(CoRevisionPane,{props:{doc,diffs:[],busy:false,streaming:false,conflict:false,active:'',handoffs}})
+  try{
+   expect(wrapper.findAll('article.co-handoff-selection')).toHaveLength(1)
+   expect(wrapper.findAll('[data-annotation-card]')).toHaveLength(5)
+   expect(wrapper.get('[role="tablist"]').text()).toContain('待处理 5')
+   await wrapper.findAll('[role="tab"]')[1]!.trigger('click')
+   expect(wrapper.findAll('article.co-handoff-selection')).toHaveLength(2)
+   expect(wrapper.findAll('[role="tab"]')[1]!.text()).toBe('已处理 2')
+  }finally{wrapper.unmount()}
+ })
+
+ it('renders return and decision provenance with distinct local timestamps',async()=>{
+  vi.useFakeTimers()
+  const decided='2026-12-23T03:12:00Z'
+  const item={id:2,action:'accept',contributes:true,detail:{handoff_assistant:'合成助手',handoff_submitted_at:now}}
+  const event={id:1,action:'handoff_decide',actor_kind:'user',actor_label:'人工验收人',created_at:decided,item_count:1}
+  vi.spyOn(globalThis,'fetch').mockImplementation(async input=>String(input).includes('/revision-events/1')
+   ?json({items:[item],next_after:null}):json({items:[event],item_count:1,record_count:1,next_before:null}))
+  const wrapper=mount(CoRevisionEvents,{props:{doc,active:true,annotation:null,safeLocate:false,filters:{type:'',person:'',date:'',query:''}}})
+  try{
+   await vi.advanceTimersByTimeAsync(120)
+   await flushPromises()
+   await wrapper.get('.co-card-toggle').trigger('click')
+   await flushPromises()
+   expect(wrapper.text()).toContain('人工验收人')
+   expect(wrapper.text()).toContain('合成助手')
+   expect(wrapper.get(`time[datetime="${decided}"]`).text()).toBe(new Date(decided).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}))
+   expect(wrapper.get(`time[datetime="${now}"]`).text()).toContain(new Date(now).toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}))
+  }finally{wrapper.unmount();vi.useRealTimers()}
+ })
+
  it('keeps checked scope across filters and leaves the built-in revision set separate',async()=>{
   const wrapper=mount(CoRevisionPane,{props:{doc,diffs:[],busy:false,streaming:false,conflict:false,active:''}})
   try{

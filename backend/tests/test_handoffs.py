@@ -305,6 +305,157 @@ def test_snapshot_restore_cannot_reopen_handoff_as_ordinary_proposal(make_client
     assert annotation["proposal_text"] is None
 
 
+@pytest.mark.parametrize(
+    ("stage", "change", "expected"),
+    [
+        ("waiting", "annotation", "stale"),
+        ("claimed", "timeout", "expired"),
+        ("returned", "content", "stale"),
+        ("returned", "annotation", "stale"),
+        ("returned", "finalized", "stale"),
+        ("returned", "tags", "returned"),
+        ("returned", "timeout", "returned"),
+    ],
+)
+def test_summary_matches_detail_and_only_lists_actionable_rounds(make_client, stage, change, expected):
+    client = make_client(cowrite_auth_mode="local")
+    docs, path, ids = samples(client)
+    recipient, bridge = pair(client)
+    draft = preview_round(client, path, ids[:1], recipient)
+    task = API + "/" + draft["id"]
+    post(client, task + "/confirm", {})
+    if stage != "waiting":
+        lease = claim_round(client, task, bridge)
+    if stage == "returned":
+        post(
+            client,
+            task + "/result",
+            {
+                "doc_id": docs[0]["id"],
+                "submission_id": "answer",
+                "items": [{"annotation_id": ids[0], "kind": "suggestion", "text": "ONE"}],
+            },
+            lease,
+        )
+    doc = client.get(path).json()
+    revision = doc["content_revision"]
+    if change == "timeout":
+        clock = client.app.state.clock
+        clock.now = lambda previous=clock.now(): previous + timedelta(days=2)
+    else:
+        url, values = {
+            "content": (path, {"content_md": doc["content_md"] + "\nUpdated"}),
+            "annotation": (path + "/annotations/" + ids[0], {"instruction": "Changed"}),
+            "finalized": (
+                path + "/status",
+                {"status": "finalized", "confirm_pending": True, "sync_version": doc["sync_version"]},
+            ),
+            "tags": (path + "/meta", {"tags": ["one"]}),
+        }[change]
+        if change != "tags":
+            values.update(revision=revision, content_revision=revision)
+        response = client.patch(url, json=values, headers=WEB)
+        assert response.status_code == 200, response.text
+    detail = client.get(path + "/handoffs").json()["items"][0]
+    assert detail["state"] == expected
+    summary = client.get(API + "/summary").json()["items"]
+    if stage == "returned":
+        assert summary[doc["id"]]["state"] == expected
+    else:
+        assert doc["id"] not in summary
+    if change == "finalized":
+        reopened = client.patch(path + "/status", json={"status": "revising"}, headers=WEB)
+        assert reopened.status_code == 200
+        assert client.get(path + "/handoffs").json()["items"][0]["state"] == "stale"
+
+
+def test_handoff_history_filters_by_assistant_and_preserves_distinct_times(make_client):
+    client = make_client(cowrite_auth_mode="local")
+    docs, path, ids = samples(client)
+    recipient, bridge = pair(client)
+    task = API + "/" + preview_round(client, path, ids[:1], recipient)["id"]
+    post(client, task + "/confirm", {})
+    lease = claim_round(client, task, bridge)
+    post(
+        client,
+        task + "/result",
+        {
+            "doc_id": docs[0]["id"],
+            "submission_id": "answer",
+            "items": [{"annotation_id": ids[0], "kind": "suggestion", "text": "ONE"}],
+        },
+        lease,
+    )
+    received = client.get(path + "/handoffs").json()["items"][0]
+    clock = client.app.state.clock
+    clock.now = lambda previous=clock.now(): previous + timedelta(minutes=2)
+    post(client, task + "/decide", {"items": [{"id": received["items"][0]["id"], "action": "accept"}]})
+    assert docs[0]["id"] not in client.get(API + "/summary").json()["items"]
+    events = client.get(path + "/revision-events", params={"actor": "assistant-one", "processed": True}).json()["items"]
+    assert len(events) == 1
+    event = events[0]
+    assert event["action"] == "handoff_decide"
+    detail = client.get(path + "/revision-events/" + str(event["id"])).json()["items"][0]["detail"]
+    assert detail["handoff_assistant"] == "assistant-one"
+    assert detail["handoff_submitted_at"] == received["submitted_at"] < event["created_at"]
+    assert event["actor_label"] != detail["handoff_assistant"]
+    assert not client.get(
+        path + "/revision-events", params={"actor": "assistant", "processed": True, "q": "invalid"}
+    ).json()["items"]
+
+
+def test_blank_modify_rejects_entire_submission_but_delete_still_accepts_empty(make_client):
+    client = make_client(cowrite_auth_mode="local")
+    doc = post(client, "/api/docs", {"title": "synthetic", "content_md": "modify\n\ndelete\n"}, status=201)
+    path = "/api/docs/" + doc["id"]
+    ids = []
+    for kind, start, end in (("modify", 0, 6), ("delete", 8, 14)):
+        ids.append(
+            post(
+                client,
+                path + "/annotations",
+                {
+                    "revision": doc["revision"],
+                    "kind": kind,
+                    "start": start,
+                    "end": end,
+                    "quote_text": doc["content_md"][start:end],
+                    "instruction": kind,
+                },
+                status=201,
+            )["id"]
+        )
+    target, bridge = pair(client)
+    task = API + "/" + preview_round(client, path, ids, target)["id"]
+    post(client, task + "/confirm", {})
+    lease = claim_round(client, task, bridge)
+    items = [
+        {"annotation_id": ids[0], "kind": "suggestion", "text": " \t\n"},
+        {"annotation_id": ids[1], "kind": "suggestion", "text": ""},
+    ]
+    payload = {"doc_id": doc["id"], "submission_id": "answer", "items": items}
+    post(client, task + "/result", payload, lease, status=422)
+    restored = client.get(path + "/handoffs").json()["items"][0]
+    assert not restored["items"] and restored["state"] == "claimed"
+    items[0]["text"] = "MODIFY"
+    assert post(client, task + "/result", payload, lease)["state"] == "returned"
+    round_items = client.get(path + "/handoffs").json()["items"][0]["items"]
+    db = sqlite.connect(client.app.state.settings.resolved_db_path)
+    try:
+        with db:
+            db.execute("UPDATE handoff_results SET text=? WHERE id=?", (" \t", round_items[0]["id"]))
+    finally:
+        db.close()
+    post(
+        client,
+        task + "/decide",
+        {"items": [{"id": item["id"], "action": "accept"} for item in reversed(round_items)]},
+        status=422,
+    )
+    assert client.get(path).json()["content_md"] == doc["content_md"]
+    assert all(item["decision"] is None for item in client.get(path + "/handoffs").json()["items"][0]["items"])
+
+
 @pytest.mark.parametrize("changed", ["content", "annotation"])
 @pytest.mark.parametrize("when", ["before_confirm", "before_submit", "before_accept"])
 def test_stale_cannot_be_accepted(make_client, changed, when):

@@ -24,9 +24,11 @@ const route=useRoute(),router=useRouter()
 const state=computed(()=>listState(route.query)),query=ref(state.value.q)
 const data=ref<Listing|null>(null),loading=ref(false),busy=ref(false),error=ref(''),notice=ref(''),manualLink=ref('')
 const handoffSummary=ref<Awaited<ReturnType<typeof getHandoffSummary>>['items']>({})
+let handoffSummaryVersion=0
 async function loadHandoffSummary(signal:AbortSignal){
+ const version=++handoffSummaryVersion
  const summary=await getHandoffSummary(signal)
- if(!signal.aborted)handoffSummary.value=summary.items
+ if(!signal.aborted&&version===handoffSummaryVersion)handoffSummary.value=summary.items
 }
 const create=ref<'manual'|'ai'|null>(null),remove=ref<Summary|null>(null),fileInput=ref<HTMLInputElement|null>(null),modalFileInput=ref<HTMLInputElement|null>(null),results=ref<HTMLElement|null>(null)
 const pagination=ref<HTMLElement|null>(null)
@@ -359,7 +361,7 @@ async function manualRefreshList() {
  }
 }
 onMounted(()=>{poller.start()})
-onBeforeUnmount(()=>{unmounted=true;clearRefreshFeedback();poller.stop();controller?.abort();clearTimeout(searchTimer)})
+onBeforeUnmount(()=>{unmounted=true;handoffSummaryVersion++;clearRefreshFeedback();poller.stop();controller?.abort();clearTimeout(searchTimer)})
 </script>
 <template>
  <Shell>

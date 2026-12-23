@@ -15,6 +15,21 @@ from app.errors import ApiError, not_found
 
 ACTIVE = {"waiting", "claimed"}
 TARGET_COLUMNS = "id,device,assistant,session,paired_at"
+# The pinned revision covers the body. Check anchor metadata without loading
+# Markdown for every row in the document list.
+ROUND_CURRENT = """
+    d.status <> 'finalized' AND d.content_revision = h.guard_revision
+    AND NOT EXISTS (
+        SELECT 1 FROM json_each(h.anchors_json) anchor
+        LEFT JOIN doc_annotations a ON a.doc_id=h.doc_id AND a.id=json_extract(anchor.value,'$.annotation_id')
+        LEFT JOIN handoff_results r
+          ON r.handoff_id=h.id AND r.annotation_id=json_extract(anchor.value,'$.annotation_id')
+        WHERE r.decision IS NULL AND (
+            a.id IS NULL OR a.version <> json_extract(anchor.value,'$.version') OR a.anchor_valid <> 1
+            OR a.status <> 'open' OR a.quote_text <> json_extract(anchor.value,'$.quote')
+        )
+    )
+"""
 
 
 @contextmanager
@@ -149,21 +164,26 @@ def current_anchor(db, doc, old):
     return ann
 
 
-def is_current(db, row, doc=None):
-    doc = doc if doc is not None else service.get(db, row["doc_id"])
-    if doc["status"] == "finalized" or doc["content_revision"] != row["guard_revision"]:
-        return False
-    decided = {
-        item[0]
-        for item in db.execute(
-            "SELECT annotation_id FROM handoff_results WHERE handoff_id=? AND decision IS NOT NULL", (row["id"],)
-        )
-    }
-    return all(
-        current_anchor(db, doc, anchor) is not None
-        for anchor in json.loads(row["anchors_json"])
-        if anchor["annotation_id"] not in decided
-    )
+def is_current(db, row):
+    result = db.execute(
+        f"SELECT ({ROUND_CURRENT}) FROM handoffs h JOIN docs d ON d.id=h.doc_id WHERE h.id=?", (row["id"],)
+    ).fetchone()
+    return bool(result and result[0])
+
+
+def round_state(row, now, current):
+    state = row["state"]
+    if state in ACTIVE | {"preview"} and row["expires_at"] <= now:
+        return "expired"
+    if state in ACTIVE | {"returned"} and not current:
+        return "stale"
+    return state
+
+
+def validate_suggestion(anchor, text):
+    valid = text == "" if anchor["kind"] == "delete" else bool(text.strip()) and text != anchor["quote"]
+    if not valid:
+        raise ApiError(422, "handoff_result_text", "请按批注类型提交建议")
 
 
 def snapshot_packet(db, doc, annotation_ids, instruction):
@@ -395,9 +415,7 @@ def submit(db, clock, handoff_id, credential, body, auth_mode):
         anchors_by_id = {item["annotation_id"]: item for item in anchors}
         for item in body.items:
             if item.kind == "suggestion":
-                anchor = anchors_by_id[item.annotation_id]
-                if (anchor["kind"] == "delete") != (item.text == "") or item.text == anchor["quote"]:
-                    raise ApiError(422, "handoff_result_text", "请按批注类型提交建议")
+                validate_suggestion(anchors_by_id[item.annotation_id], item.text)
             elif not item.text.strip():
                 raise ApiError(422, "handoff_result_text", "请补充理由或问题")
         by_id = {item.annotation_id: item for item in body.items}
@@ -416,10 +434,8 @@ def submit(db, clock, handoff_id, credential, body, auth_mode):
 
 
 def public(db, clock, row):
-    state = row["state"]
-    stale = state == "stale" or (state in ACTIVE | {"returned"} and not is_current(db, row))
-    if state in ACTIVE | {"preview"} and row["expires_at"] <= clock.now_iso():
-        state = "expired"
+    current = row["state"] not in ACTIVE | {"returned"} or is_current(db, row)
+    state = round_state(row, clock.now_iso(), current)
     recipient = db.execute("SELECT * FROM handoff_targets WHERE id=?", (row["target_id"],)).fetchone()
     items = [
         {
@@ -448,7 +464,7 @@ def public(db, clock, row):
         )
     } | {
         "state": state,
-        "stale": stale,
+        "stale": state == "stale",
         "target": target_public(recipient),
         "packet": json.loads(row["packet_json"]),
         "anchors": json.loads(row["anchors_json"]),
@@ -538,7 +554,7 @@ def decide(db, clock, user, handoff_id, body):
             pending.append((item, action))
         accepts = any(action == "accept" for _, action in pending)
         if accepts:
-            if row["state"] != "returned" or not is_current(db, row, doc):
+            if row["state"] != "returned" or not is_current(db, row):
                 raise conflict("handoff_stale")
             event.snapshot_id = service.snapshot(db, doc, "before_batch_accept", clock)
         anchors = {item["annotation_id"]: item for item in json.loads(row["anchors_json"])}
@@ -554,6 +570,7 @@ def decide(db, clock, user, handoff_id, body):
                 "handoff_declared_model": row["model"],
             }
             if action == "accept":
+                validate_suggestion(anchors[ann_id], item["text"])
                 fresh = service.get(db, row["doc_id"])
                 if current_anchor(db, fresh, anchors[ann_id]) is None:
                     raise conflict("handoff_stale")
@@ -599,15 +616,19 @@ def decide(db, clock, user, handoff_id, body):
 
 def summary(db, clock, user):
     items = {}
+    now = clock.now_iso()
     for row in db.execute(
-        "SELECT h.id,h.doc_id,h.state,h.expires_at,h.delivered_at FROM handoffs h"
-        " WHERE author_id=? AND confirmed_at IS NOT NULL AND state<>'cancelled'"
-        " AND (state IN ('waiting','claimed') OR EXISTS"
-        " (SELECT 1 FROM handoff_results r WHERE r.handoff_id=h.id AND r.decision IS NULL))"
-        " ORDER BY rowid DESC",
+        "SELECT h.id,h.doc_id,h.state,h.expires_at,h.delivered_at,"
+        f" ({ROUND_CURRENT}) AS is_current,"
+        " EXISTS (SELECT 1 FROM handoff_results r WHERE r.handoff_id=h.id AND r.decision IS NULL) AS has_pending"
+        " FROM handoffs h JOIN docs d ON d.id=h.doc_id"
+        " WHERE h.author_id=? AND h.confirmed_at IS NOT NULL AND h.state<>'cancelled'"
+        " AND (h.state IN ('waiting','claimed') OR has_pending)"
+        " ORDER BY h.rowid DESC",
         (user.id,),
     ):
-        if row["state"] in ACTIVE and row["expires_at"] <= clock.now_iso():
+        state = round_state(row, now, row["is_current"])
+        if state not in ACTIVE and not row["has_pending"]:
             continue
-        items.setdefault(row["doc_id"], {key: row[key] for key in ("id", "state", "delivered_at")})
+        items.setdefault(row["doc_id"], {"id": row["id"], "state": state, "delivered_at": row["delivered_at"]})
     return {"items": items}
