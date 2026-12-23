@@ -618,7 +618,7 @@ def test_stale_cannot_be_accepted(make_client, changed, when):
 def test_migration_from_6_preserves_data(tmp_data_dir, monkeypatch):
     path = tmp_data_dir / "cowrite.db"
     original = sqlite.list_migrations
-    monkeypatch.setattr(sqlite, "list_migrations", lambda: original()[:-1])
+    monkeypatch.setattr(sqlite, "list_migrations", lambda: original()[:-2])
     assert sqlite.init(path)[-1] == 6
     db = sqlite.connect(path)
     try:
@@ -630,7 +630,7 @@ def test_migration_from_6_preserves_data(tmp_data_dir, monkeypatch):
             )
         before = db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
         monkeypatch.setattr(sqlite, "list_migrations", original)
-        assert sqlite.init(path) == [7]
+        assert sqlite.init(path) == [7, 8]
         assert sqlite.init(path) == []
         assert db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0] == before + 3
         assert tuple(

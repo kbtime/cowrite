@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CoWrite handoff bridge for a trusted local operator. No subprocesses are launched."""
+"""CoWrite handoff bridge with a manual channel and opt-in synthetic Orca testing."""
 
 import argparse
 import fcntl
@@ -135,7 +135,7 @@ def claim_key(path):
     return read_json(path)
 
 
-def pair(root, site):
+def pairing_credential(root, prefix):
     if not sys.stdin.isatty():
         raise BridgeError("请在本机终端交互输入配对凭据")
     if (root / "connection.json").exists():
@@ -146,8 +146,13 @@ def pair(root, site):
             credential = getpass.getpass("交接配对凭据：")
         except getpass.GetPassWarning:
             raise BridgeError("终端无法隐藏凭据输入") from None
-    if not re.fullmatch(r"hbt_[A-Za-z0-9_-]{43}", credential):
+    if not re.fullmatch(prefix + r"[A-Za-z0-9_-]{43}", credential):
         raise BridgeError("配对凭据格式无效")
+    return credential
+
+
+def pair(root, site):
+    credential = pairing_credential(root, "hbt_")
     request(site, "inbox", credential)
     save_json(root / "connection.json", {"site": site, "credential": credential})
 
@@ -218,10 +223,12 @@ class Listener:
 
     active = {"waiting", "accepted", "processing", "queued"}
 
-    def __init__(self, root, *, initialize=False):
+    def __init__(self, root, *, initialize=False, channel="manual"):
         config = read_json(root / "connection.json")
         self.site = site_url(config["site"])
         self.credential = config["credential"]
+        if not self.credential.startswith("hbo_" if channel == "orca" else "hbt_"):
+            raise BridgeError("此配对仅限其原通道")
         self.queue = root / "queue"
         binding = root / "listener.json"
         target = hashlib.sha256(json.dumps([self.site, self.credential]).encode()).hexdigest()
@@ -248,15 +255,18 @@ class Listener:
     def stop(self, task, phase):
         save_json(self.path(task), {"phase": phase})
 
-    def tick(self):
+    def tick(self, *, recipient=None):
         try:
-            tasks = request(self.site, "inbox", self.credential)["ids"]
+            inbox = request(self.site, "inbox", self.credential)
         except Rejected as exc:
             if exc.status in {401, 403}:
                 for task, row in self.records():
                     if row["phase"] in self.active:
                         self.stop(task, "blocked")
             raise
+        if recipient is not None and inbox.get("recipient") != recipient:
+            raise BridgeError("站点配对目标已变更")
+        tasks = inbox["ids"]
         for task in tasks:
             path = self.path(task)
             if not path.exists():
@@ -270,9 +280,8 @@ class Listener:
                 self.stop(task, "unconfirmed" if phase in {"processing", "queued"} else "expired")
                 continue
             try:
-                if phase == "waiting" and not row["ack"]:
-                    request(self.site, f"{task}/delivered", self.credential, {})
-                    save_json(self.path(task), row | {"ack": True})
+                if phase == "waiting" and not row["ack"] and recipient is None:
+                    self.delivered(task, row)
                 elif phase == "queued":
                     receipt = request(self.site, f"{task}/result", row["lease"], row["payload"])
                     self.stop(task, receipt["state"])
@@ -281,7 +290,16 @@ class Listener:
                 if exc.status not in {401, 403, 404, 409, 410, 422}:
                     raise
                 self.stop(task, "unconfirmed" if phase == "queued" else "blocked")
+                if recipient is not None and phase == "queued":
+                    try:
+                        request(self.site, f"{task}/issue", self.credential, {"issue": "return_unknown"})
+                    except BridgeError:
+                        pass
                 print(task, "需核对", file=sys.stderr, flush=True)
+
+    def delivered(self, task, row):
+        request(self.site, f"{task}/delivered", self.credential, {})
+        save_json(self.path(task), row | {"ack": True})
 
     def task(self, task, generation, phase):
         if generation != self.generation:
@@ -370,6 +388,13 @@ def main():
     parser.add_argument("--state", type=Path, required=True)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("pair").add_argument("site")
+    orca_pair = commands.add_parser("orca-pair", help="为隔离合成站配对 Orca 本机测试目标")
+    orca_pair.add_argument("site")
+    orca_pair.add_argument("--worktree", required=True)
+    orca_pair.add_argument("--workspace", type=Path, required=True)
+    orca_pair.add_argument("--device", required=True)
+    orca_pair.add_argument("--assistant", required=True)
+    commands.add_parser("orca-listen", help="前台运行 Orca 合成测试通道").add_argument("--once", action="store_true")
     commands.add_parser("inbox")
     commands.add_parser("watch")
     commands.add_parser("listen", help="显式持续收件，退出终端即停止").add_argument("--once", action="store_true")
@@ -382,9 +407,17 @@ def main():
         commands.add_parser(command).add_argument("handoff_id")
     args = parser.parse_args()
     try:
-        if args.command == "pair":
+        if args.command in {"pair", "orca-pair"}:
             args.state.mkdir(mode=0o700, exist_ok=True)
         require_private(args.state, directory=True)
+        if args.command in {"orca-pair", "orca-listen"}:
+            import cowrite_handoff_orca
+
+            try:
+                cowrite_handoff_orca.run(sys.modules[__name__], args)
+            except cowrite_handoff_orca.OrcaError as exc:
+                raise BridgeError(str(exc)) from None
+            return 0
         if args.command == "pair":
             pair(args.state, site_url(args.site))
             return 0
@@ -412,6 +445,8 @@ def main():
             return 0
         config = read_json(args.state / "connection.json")
         site, credential = site_url(config["site"]), config["credential"]
+        if not credential.startswith("hbt_"):
+            raise BridgeError("此配对仅限 Orca 测试通道")
         if args.command in {"inbox", "watch"}:
             with lock(args.state / "notifications.lock"):
                 while True:
@@ -433,7 +468,7 @@ def main():
     except BridgeError as exc:
         print(str(exc), file=sys.stderr)
         return 1
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         print("交接状态或输入无效", file=sys.stderr)
         return 1
     return 0

@@ -14,7 +14,7 @@ from app.docs import revision_history as history
 from app.errors import ApiError, not_found
 
 ACTIVE = {"waiting", "claimed"}
-TARGET_COLUMNS = "id,device,assistant,session,paired_at"
+TARGET_COLUMNS = "id,device,assistant,session,paired_at,channel"
 # The pinned revision covers the body. Check anchor metadata without loading
 # Markdown for every row in the document list.
 ROUND_CURRENT = """
@@ -48,32 +48,44 @@ def encoded(value):
 
 
 def target_public(row):
-    return {key: row[key] for key in TARGET_COLUMNS.split(",")} | {"channel": "manual"}
+    fields = {key: row[key] for key in TARGET_COLUMNS.split(",")}
+    if row["channel"] == "orca":
+        fields.update(session=None, consent=True)
+    return fields
 
 
-def targets(db, user):
+def targets(db, user, *, orca_allowed=False):
     return [
         target_public(row)
         for row in db.execute(
-            f"SELECT {TARGET_COLUMNS} FROM handoff_targets WHERE owner_id=? AND revoked_at IS NULL ORDER BY id",
-            (user.id,),
+            f"SELECT {TARGET_COLUMNS} FROM handoff_targets WHERE owner_id=? AND revoked_at IS NULL"
+            " AND (channel='manual' OR ?) ORDER BY id",
+            (user.id, orca_allowed),
         )
     ]
 
 
-def pair(db, user, body):
+def require_channel(channel, orca_allowed):
+    if channel == "orca" and not orca_allowed:
+        raise ApiError(403, "orca_test_disabled", "Orca 仅供显式启用的本机合成测试")
+
+
+def pair(db, user, body, *, orca_allowed=False):
+    require_channel(body.channel, orca_allowed)
     target_id = service.uid("target_")
-    credential = "hbt_" + secrets.token_urlsafe(32)
+    credential = ("hbo_" if body.channel == "orca" else "hbt_") + secrets.token_urlsafe(32)
+    session = body.session or ""
     with write(db):
         if db.execute(
             "SELECT 1 FROM handoff_targets WHERE owner_id=? AND device=? AND assistant=? AND session=?"
-            " AND revoked_at IS NULL",
-            (user.id, body.device, body.assistant, body.session),
+            " AND channel=? AND revoked_at IS NULL",
+            (user.id, body.device, body.assistant, session, body.channel),
         ).fetchone():
             raise conflict("handoff_target_already_exists")
         db.execute(
-            "INSERT INTO handoff_targets(id,owner_id,device,assistant,session,credential_hash) VALUES(?,?,?,?,?,?)",
-            (target_id, user.id, body.device, body.assistant, body.session, sha256_hex(credential)),
+            "INSERT INTO handoff_targets(id,owner_id,device,assistant,session,credential_hash,channel)"
+            " VALUES(?,?,?,?,?,?,?)",
+            (target_id, user.id, body.device, body.assistant, session, sha256_hex(credential), body.channel),
         )
     return {"id": target_id, "credential": credential}
 
@@ -127,7 +139,10 @@ def bridge_target(db, credential, auth_mode):
     row = db.execute(
         "SELECT * FROM handoff_targets WHERE credential_hash=? AND revoked_at IS NULL", (sha256_hex(credential),)
     ).fetchone()
-    return require_target_account(db, row, auth_mode)
+    recipient = require_target_account(db, row, auth_mode)
+    if (recipient["channel"] == "orca") != credential.startswith("hbo_"):
+        raise ApiError(401, "invalid_handoff_credential", "交接凭据无效")
+    return recipient
 
 
 def bridge_round(db, handoff_id, credential, auth_mode):
@@ -144,7 +159,9 @@ def lease_round(db, handoff_id, credential, auth_mode):
     ).fetchone()
     if row is None:
         raise ApiError(401, "invalid_handoff_credential", "交接凭据无效")
-    require_target_account(db, target(db, row["target_id"], row["author_id"]), auth_mode)
+    recipient = require_target_account(db, target(db, row["target_id"], row["author_id"]), auth_mode)
+    if (recipient["channel"] == "orca") != credential.startswith("hlo_"):
+        raise ApiError(401, "invalid_handoff_credential", "交接凭据无效")
     return row
 
 
@@ -244,6 +261,8 @@ def snapshot_packet(db, doc, annotation_ids, instruction):
 def create_round(db, clock, user, doc, recipient, anchors, packet, *, parent_id=None, reply_to=None):
     handoff_id = service.uid("handoff_")
     now = clock.now_iso()
+    if recipient["channel"] == "orca":
+        packet = packet | {"recipient": {key: recipient[key] for key in ("id", "channel", "device", "assistant")}}
     db.execute(
         "INSERT INTO handoffs(id,doc_id,target_id,author_id,author_label,content_revision,guard_revision,"
         "anchors_json,packet_json,state,parent_id,reply_to,created_at,expires_at,confirmed_at)"
@@ -276,19 +295,22 @@ def expire_active(db, clock, doc_id):
     )
 
 
-def preview(db, clock, user, doc_id, body):
+def preview(db, clock, user, doc_id, body, *, orca_allowed=False):
     with write(db):
         doc = service.get(db, doc_id)
         recipient = target(db, body.target_id, user.id)
+        require_channel(recipient["channel"], orca_allowed)
         if doc["status"] == "finalized" or not recipient["paired_at"]:
             raise conflict("handoff_unavailable")
         anchors, packet = snapshot_packet(db, doc, body.annotation_ids, body.instruction)
         return create_round(db, clock, user, doc, recipient, anchors, packet)
 
 
-def confirm(db, clock, user, handoff_id, replaces=None):
+def confirm(db, clock, user, handoff_id, replaces=None, *, orca_allowed=False):
     with write(db):
         row = owner_round(db, handoff_id, user)
+        if "recipient" in json.loads(row["packet_json"]):
+            require_channel("orca", orca_allowed)
         if row["confirmed_at"] is not None:
             return public(db, clock, row)
         target(db, row["target_id"], user.id)
@@ -356,7 +378,10 @@ def inbox(db, clock, credential, auth_mode):
                 ids.append(row["id"])
             else:
                 db.execute("UPDATE handoffs SET state='stale' WHERE id=?", (row["id"],))
-        return {"ids": ids}
+        response = {"ids": ids}
+        if recipient["channel"] == "orca":
+            response["recipient"] = {key: recipient[key] for key in ("id", "channel", "device", "assistant")}
+        return response
 
 
 def ensure_active(clock, row):
@@ -374,6 +399,18 @@ def delivered(db, clock, handoff_id, credential, auth_mode):
         return {"id": handoff_id}
 
 
+def bridge_issue(db, clock, handoff_id, credential, auth_mode, issue):
+    if not credential.startswith("hbo_"):
+        raise ApiError(403, "orca_credential_required", "仅限 Orca 测试连接报告状态")
+    with write(db):
+        row = bridge_round(db, handoff_id, credential, auth_mode)
+        ensure_active(clock, row)
+        if issue == "return_unknown" and row["state"] != "claimed":
+            raise conflict()
+        db.execute("UPDATE handoffs SET bridge_issue=? WHERE id=?", (issue, handoff_id))
+        return {"id": handoff_id}
+
+
 def claim(db, clock, handoff_id, credential, claim_id, auth_mode):
     with write(db):
         row = bridge_round(db, handoff_id, credential, auth_mode)
@@ -382,7 +419,8 @@ def claim(db, clock, handoff_id, credential, claim_id, auth_mode):
             raise conflict("handoff_preview_stale")
         if row["state"] == "claimed" and row["claim_id"] != claim_id:
             raise conflict("handoff_already_claimed")
-        lease = "hls_" + hmac.digest(credential.encode(), encoded([handoff_id, claim_id]).encode(), "sha256").hex()
+        prefix = "hlo_" if credential.startswith("hbo_") else "hls_"
+        lease = prefix + hmac.digest(credential.encode(), encoded([handoff_id, claim_id]).encode(), "sha256").hex()
         if row["state"] == "waiting":
             db.execute(
                 "UPDATE handoffs SET state='claimed',claimed_at=?,claim_id=?,lease_hash=?,expires_at=?,"
@@ -427,7 +465,8 @@ def submit(db, clock, handoff_id, credential, body, auth_mode):
             )
         state = "returned" if is_current(db, row) else "stale"
         db.execute(
-            "UPDATE handoffs SET state=?,submitted_at=?,submission_id=?,submission_hash=?,model=? WHERE id=?",
+            "UPDATE handoffs SET state=?,submitted_at=?,submission_id=?,submission_hash=?,model=?,bridge_issue=NULL"
+            " WHERE id=?",
             (state, clock.now_iso(), body.submission_id, fingerprint, body.model, handoff_id),
         )
         return {"id": handoff_id, "state": state}
@@ -444,35 +483,39 @@ def public(db, clock, row):
         }
         for item in db.execute("SELECT * FROM handoff_results WHERE handoff_id=? ORDER BY rowid", (row["id"],))
     ]
-    return {
-        key: row[key]
-        for key in (
-            "id",
-            "doc_id",
-            "parent_id",
-            "reply_to",
-            "created_at",
-            "confirmed_at",
-            "delivered_at",
-            "claimed_at",
-            "submitted_at",
-            "cancelled_at",
-            "cancelled_by",
-            "content_revision",
-            "author_id",
-            "author_label",
-        )
-    } | {
-        "state": state,
-        "stale": state == "stale",
-        "target": target_public(recipient),
-        "packet": json.loads(row["packet_json"]),
-        "anchors": json.loads(row["anchors_json"]),
-        "items": items,
-        "model": row["model"],
-        "model_source": "declared" if row["model"] else None,
-        "cost": None,
-    }
+    return (
+        {
+            key: row[key]
+            for key in (
+                "id",
+                "doc_id",
+                "parent_id",
+                "reply_to",
+                "created_at",
+                "confirmed_at",
+                "delivered_at",
+                "claimed_at",
+                "submitted_at",
+                "cancelled_at",
+                "cancelled_by",
+                "content_revision",
+                "author_id",
+                "author_label",
+            )
+        }
+        | {
+            "state": state,
+            "stale": state == "stale",
+            "target": target_public(recipient),
+            "packet": json.loads(row["packet_json"]),
+            "anchors": json.loads(row["anchors_json"]),
+            "items": items,
+            "model": row["model"],
+            "model_source": "declared" if row["model"] else None,
+            "cost": None,
+        }
+        | ({"bridge_issue": row["bridge_issue"]} if recipient["channel"] == "orca" else {})
+    )
 
 
 def list_rounds(db, clock, user, doc_id):
@@ -489,7 +532,7 @@ def list_rounds(db, clock, user, doc_id):
     }
 
 
-def reply(db, clock, user, handoff_id, body):
+def reply(db, clock, user, handoff_id, body, *, orca_allowed=False):
     with write(db):
         row = owner_round(db, handoff_id, user)
         question = db.execute(
@@ -507,6 +550,7 @@ def reply(db, clock, user, handoff_id, body):
         ).fetchone():
             raise conflict("handoff_reply_exists")
         recipient = target(db, row["target_id"], user.id)
+        require_channel(recipient["channel"], orca_allowed)
         anchor = next(a for a in json.loads(row["anchors_json"]) if a["annotation_id"] == body.annotation_id)
         ann = current_anchor(db, doc, anchor)
         packet = {
@@ -618,7 +662,7 @@ def summary(db, clock, user):
     items = {}
     now = clock.now_iso()
     for row in db.execute(
-        "SELECT h.id,h.doc_id,h.state,h.expires_at,h.delivered_at,"
+        "SELECT h.id,h.doc_id,h.state,h.expires_at,h.delivered_at,h.bridge_issue,"
         f" ({ROUND_CURRENT}) AS is_current,"
         " EXISTS (SELECT 1 FROM handoff_results r WHERE r.handoff_id=h.id AND r.decision IS NULL) AS has_pending"
         " FROM handoffs h JOIN docs d ON d.id=h.doc_id"
@@ -630,5 +674,8 @@ def summary(db, clock, user):
         state = round_state(row, now, row["is_current"])
         if state not in ACTIVE and not row["has_pending"]:
             continue
-        items.setdefault(row["doc_id"], {"id": row["id"], "state": state, "delivered_at": row["delivered_at"]})
+        entry = {"id": row["id"], "state": state, "delivered_at": row["delivered_at"]}
+        if state in ACTIVE and row["bridge_issue"]:
+            entry["bridge_issue"] = row["bridge_issue"]
+        items.setdefault(row["doc_id"], entry)
     return {"items": items}

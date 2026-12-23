@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import Field, StringConstraints
+from pydantic import Field, StringConstraints, model_validator
 
 from app.docs.schemas import Input
 
@@ -13,8 +13,17 @@ Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, ma
 class Target(Input):
     device: Label
     assistant: Label
-    session: Identifier
-    channel: Literal["manual"] = "manual"
+    session: Identifier | None = None
+    channel: Literal["manual", "orca"] = "manual"
+    consent: Literal[True] | None = None
+
+    @model_validator(mode="after")
+    def validate_channel(self):
+        if self.channel == "orca" and (self.session is not None or self.consent is not True):
+            raise ValueError("Orca 本机测试要求同意每单新建对话并将所选材料交由模型处理")
+        if self.channel == "manual" and (self.session is None or self.consent is not None):
+            raise ValueError("手动通道要求指定会话")
+        return self
 
 
 class Preview(Input):
@@ -25,6 +34,10 @@ class Preview(Input):
 
 class Claim(Input):
     claim_id: Identifier
+
+
+class BridgeIssue(Input):
+    issue: Literal["connection", "return_unknown"]
 
 
 class Confirm(Input):
