@@ -18,6 +18,15 @@ _LOOPBACK_HOST_HEADER_RE = re.compile(
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
+IsolatedRunner = Literal["orca", "codex", "agy", "dsh"]
+ISOLATED_MODELS: dict[IsolatedRunner, str] = {
+    "orca": "gpt-6.2-sol",
+    "codex": "gpt-6.2-sol",
+    "agy": "gemini-helium",
+    "dsh": "deepseek-v4-flash",
+}
+
+
 def normalize_base_path(raw: str | None) -> str:
     value = (raw or "").strip()
     if not value or value == "/":
@@ -60,6 +69,8 @@ class Settings(BaseSettings):
     host: str = Field(default="127.0.0.1")
     port: int = Field(default=8092, ge=1, le=65535)
     cowrite_auth_mode: Literal["local", "password"] = Field(default="password")
+    cowrite_orca_test_enabled: bool = False
+    cowrite_isolated_runners: str = ""
 
     data_dir: Path = Field(default=Path("./data"))
     db_path: Path | None = Field(default=None)
@@ -113,6 +124,15 @@ class Settings(BaseSettings):
     def _clean_public_url(cls, value: str | None) -> str:
         return (value or "").strip().rstrip("/")
 
+    @property
+    def isolated_runners(self) -> frozenset[str]:
+        if not self.cowrite_isolated_runners.strip():
+            return frozenset()
+        runners = frozenset(part.strip() for part in self.cowrite_isolated_runners.split(","))
+        if not runners.issubset({"orca", "codex", "dsh"}):
+            raise ValueError("COWRITE_ISOLATED_RUNNERS 只接受逗号分隔的 orca,codex,dsh")
+        return runners
+
     @model_validator(mode="after")
     def _validate_security(self) -> Settings:
         self.validate_runtime_security()
@@ -120,6 +140,14 @@ class Settings(BaseSettings):
 
     def validate_runtime_security(self, bind_host: str | None = None) -> None:
         target_host = bind_host if bind_host is not None else self.host
+        if self.cowrite_orca_test_enabled and (
+            self.cowrite_auth_mode != "password" or not is_loopback_host(target_host) or self.public_base_url
+        ):
+            raise ValueError("Orca 合成测试要求密码模式、回环监听且不设置公开站点地址")
+        if self.isolated_runners and (
+            self.cowrite_auth_mode != "password" or not is_loopback_host(target_host) or self.public_base_url
+        ):
+            raise ValueError("本机隔离要求密码模式、回环监听且不设置公开站点地址")
         if self.cowrite_auth_mode == "local" and not is_loopback_host(target_host):
             raise ValueError(
                 f"安全拒绝启动：COWRITE_AUTH_MODE=local 仅允许绑定本机回环地址（127.0.0.1 / localhost / ::1），"

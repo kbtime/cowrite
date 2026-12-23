@@ -553,7 +553,7 @@ def test_migration_0002_legacy_finalized_retention_and_idempotency(tmp_data_dir:
         conn.close()
 
     before = datetime.now(UTC) - timedelta(seconds=2)
-    assert sqlite.init(db_path, Clock()) == [2, 3, 4, 5, 6]
+    assert sqlite.init(db_path, Clock()) == [2, 3, 4, 5, 6, 7, 8, 9]
     after = datetime.now(UTC) + timedelta(seconds=2)
 
     conn = sqlite.connect(db_path)

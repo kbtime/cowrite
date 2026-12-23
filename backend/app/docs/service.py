@@ -487,6 +487,15 @@ def _archive_final_snapshot_if_needed(
     *,
     pending_count: int,
 ) -> tuple[str | None, bool]:
+    # Reopening a finalized document must not revive earlier handoff permissions.
+    # Keep its original revision for evidence and allow already claimed returns
+    # to be stored for comparison.
+    db.execute(
+        "UPDATE handoffs SET guard_revision=0 WHERE doc_id=? AND guard_revision<>0"
+        " AND (state IN ('preview','waiting','claimed') OR (state='returned' AND EXISTS"
+        " (SELECT 1 FROM handoff_results r WHERE r.handoff_id=handoffs.id AND r.decision IS NULL)))",
+        (fresh_row["id"],),
+    )
     latest = _latest_final_snapshot(db, fresh_row["id"])
     if _snapshot_matches_doc(latest, fresh_row["title"], fresh_row["content_md"], fresh_row["doc_json"]):
         return str(latest["id"]) if latest is not None else None, False

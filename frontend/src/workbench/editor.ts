@@ -591,17 +591,25 @@ export function toggleReviewMark(editor:Editor,name:string) {
  }else editor.chain().focus().toggleMark(name).run()
 }
 /** Reparse source edits and retain marks only on uniquely unchanged blocks. */
-export function reparseMarkdown(editor:Editor,source:string) {
+export function reparseMarkdown(editor:Editor,source:string,{passive=false}={}) {
  const old=editor.getJSON(),parsed=editor.markdown!.parse(source)
  const keyed=(nodes:JSONContent[]|undefined)=>nodes?.map(node=>({node,key:markdown(editor,{type:'doc',content:[node]})}))||[]
  const before=keyed(old.content),after=keyed(parsed.content)
  const oldCounts=new Map<string,number>(),newCounts=new Map<string,number>(),oldNodes=new Map<string,JSONContent>()
  for(const {key,node} of before){oldCounts.set(key,(oldCounts.get(key)||0)+1);oldNodes.set(key,node)}
  for(const {key} of after)newCounts.set(key,(newCounts.get(key)||0)+1)
- parsed.content=after.map(({node,key})=>{
-  if(oldCounts.get(key)===1&&newCounts.get(key)===1)return oldNodes.get(key)!
-  return node
- })
- editor.commands.setContent(parsed)
+ const isSpacer=(node:JSONContent)=>node.type==='paragraph'&&!node.content?.length
+ const oldBlocks=passive?before.filter(({node})=>!isSpacer(node)):[]
+ const newBlocks=passive?after.filter(({node})=>!isSpacer(node)):[]
+ if(passive&&oldBlocks.length===newBlocks.length&&oldBlocks.every(({key},i)=>key===newBlocks[i]?.key)){
+  // A passive load may only need a different arrangement of empty paragraphs.
+  // Matching the full nonempty block sequence also preserves marks on repeated text.
+  let index=0
+  parsed.content=after.map(({node})=>isSpacer(node)?node:oldBlocks[index++]!.node)
+ }else{
+  parsed.content=after.map(({node,key})=>oldCounts.get(key)===1&&newCounts.get(key)===1?oldNodes.get(key)!:node)
+ }
+ if(passive)editor.chain().setMeta('addToHistory',false).setContent(parsed,{emitUpdate:false}).run()
+ else editor.commands.setContent(parsed)
  return {md:markdown(editor),json:editor.getJSON()}
 }

@@ -38,6 +38,7 @@ let dockedSelection='',lastSelectionKey=''
 const link=ref(''),showLink=ref(false),showBlocks=ref(false),sourcePending=ref(false)
 let receiving=false,sourceTimer:ReturnType<typeof setTimeout>|undefined,decorationsTimer:ReturnType<typeof setTimeout>|undefined
 let rawSnapshot=props.md,canonicalSnapshot:string|null=null,coordinates=markdownCoordinates('','')
+let received:{md:string;json:Record<string,unknown>|null}|null=null
 function remember(raw:string,knownCanonical?:string) {
  const ed=editor.value!,canonical=knownCanonical??markdown(ed)
  if(raw!==rawSnapshot||canonical!==canonicalSnapshot)coordinates=markdownCoordinates(raw,canonical,text=>canonicalMarkdown(ed,text))
@@ -45,6 +46,7 @@ function remember(raw:string,knownCanonical?:string) {
  if(!sourcePending.value)sourceText.value=raw
 }
 function publish(raw:string,canonicalBase?:string,knownCanonical?:string) {
+ received=null
  remember(raw,knownCanonical)
  emit('change',{md:raw,json:editor.value!.getJSON(),...(canonicalBase===undefined?{}:{canonicalBase})})
  version.value++;queueDecorations()
@@ -123,7 +125,7 @@ function queueDecorations() {
     if(!node.isText)return
     for(const mark of node.marks)if(mark.type.name==='reviewAnchor'&&!valid.has(String(mark.attrs.annotationId)))tr.removeMark(pos,pos+node.nodeSize,mark)
    })
-   if(tr.docChanged)ed.view.dispatch(tr)
+   if(tr.docChanged)ed.view.dispatch(tr.setMeta('preventUpdate',true).setMeta('addToHistory',false))
    setAnchorDecorations(ed,props.annotations,insertAt,coordinates.toCanonical)
   }
  },300)
@@ -131,20 +133,30 @@ function queueDecorations() {
 function receive() {
  if(!editor.value||receiving||sourcePending.value)return
  const ed=editor.value
- if(rawSnapshot===props.md&&(props.json===null||sameJson(ed.getJSON(),props.json)))return
+ if(rawSnapshot===props.md&&(props.json===null||sameJson(ed.getJSON(),props.json)||
+  (received?.md===props.md&&sameJson(received.json,props.json))))return
  const preserveSelection=rawSnapshot===props.md&&!ed.state.selection.empty?{from:ed.state.selection.from,to:ed.state.selection.to}:null
  receiving=true
  try{
   if(props.json){
    const old=ed.getJSON()
-   try{ed.commands.setContent(props.json as JSONContent,{emitUpdate:false});if(markdown(ed)!==canonicalMarkdown(ed,props.md)){reparseMarkdown(ed,props.md);emit('change',{md:props.md,json:ed.getJSON()})}}
-   catch{ed.commands.setContent(old,{emitUpdate:false});reparseMarkdown(ed,props.md);emit('change',{md:props.md,json:ed.getJSON()})}
-  }else reparseMarkdown(ed,props.md)
+   const load=(json:JSONContent)=>ed.chain().setMeta('addToHistory',false).setContent(json,{emitUpdate:false}).run()
+   try{
+    load(props.json as JSONContent)
+    if(markdown(ed)!==canonicalMarkdown(ed,props.md))reparseMarkdown(ed,props.md,{passive:true})
+   }catch{
+    load(old)
+    reparseMarkdown(ed,props.md,{passive:true})
+   }
+  }else reparseMarkdown(ed,props.md,{passive:true})
   if(preserveSelection){
    const max=ed.state.doc.content.size
    const from=Math.max(0,Math.min(preserveSelection.from,max)),to=Math.max(0,Math.min(preserveSelection.to,max))
    if(from<to){try{ed.commands.setTextSelection({from,to})}catch{/* Selection cannot be restored across replaced blocks. */}}
   }
+  // The editor may need layout nodes absent from server JSON. This is a view
+  // of the received revision; only local edits may publish it for saving.
+  received={md:props.md,json:props.json}
   remember(props.md);version.value++;queueDecorations()
  }finally{receiving=false}
 }

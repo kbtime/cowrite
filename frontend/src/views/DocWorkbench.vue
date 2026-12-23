@@ -13,6 +13,8 @@ import CoModal from '../workbench/CoModal.vue'
 import CoTagInput from '../workbench/CoTagInput.vue'
 import CoRevisionPane,{type FullDocPlan} from '../workbench/CoRevisionPane.vue'
 import CoHistory from '../workbench/CoHistory.vue'
+import CoHandoff from '../workbench/CoHandoff.vue'
+import {decideHandoff,getHandoffRounds,type HandoffAction,type HandoffRound} from '../workbench/handoffs'
 import {autoTagDoc,docPath,docShareUrl,downloadDocUrl,getDoc,getDocs,getDocSync,getFolders,getMarkSemantics,patchDocMeta,patchDocStatus} from '../workbench/api'
 import {cpSlice,manualDiffs,type LocalDiff} from '../workbench/diff'
 import {listQuery,listState} from '../workbench/list'
@@ -88,6 +90,44 @@ let cleanCopyTimer:ReturnType<typeof setTimeout>|undefined
 const isMobileViewport=()=>typeof window!=='undefined'&&window.innerWidth<800
 
 const hasLocalUnsaved=computed(()=>!!state.value&&(state.value.dirty||state.value.pendingInput||state.value.conflict||state.value.remoteContentChanged||!!state.value.error))
+const handoffRounds=ref<HandoffRound[]>([])
+const handoffModal=ref<{ids:string[];round?:string}|null>(null)
+let handoffQueryVersion=0
+const handoffBlocked=computed(()=>hasLocalUnsaved.value||!!state.value?.saving||!!state.value?.busy||
+ !!state.value?.streaming||!!state.value?.reloading||state.value?.doc.status==='finalized')
+async function refreshHandoffs(signal?:AbortSignal){
+ const version=++handoffQueryVersion
+ const value=await getHandoffRounds(id,signal)
+ if(!signal?.aborted&&version===handoffQueryVersion)handoffRounds.value=value.items
+}
+function updateHandoff(round:HandoffRound){
+ handoffQueryVersion++
+ handoffRounds.value=[round,...handoffRounds.value.filter(item=>item.id!==round.id)]
+ void refreshHandoffs().catch(()=>{})
+}
+async function reviewHandoff(roundId:string,items:Array<{id:string;action:HandoffAction}>){
+ const session=controller.value
+ if(!session||handoffBlocked.value)throw new Error('请先保存当前修改，再处理回稿')
+ let result:HandoffRound|undefined
+ await session.mutation(async doc=>{
+  result=await decideHandoff(roundId,items)
+  return getDoc(doc.id)
+ },{localErrors:true})
+ if(!result)throw new Error('未取得回稿处理结果，请刷新')
+ return result
+}
+function openHandoff(round:string){
+ handoffModal.value={ids:[],round}
+}
+async function openLinkedHandoff(){
+ const round=route.query.handoff
+ if(!state.value)return
+ try{
+  await refreshHandoffs()
+  if(typeof round==='string'&&route.query.handoff===round&&handoffRounds.value.some(item=>item.id===round))openHandoff(round)
+ }catch{/* list and workbench remain usable while the handoff endpoint is unreachable */}
+}
+watch(()=>[state.value?.doc.id,route.query.handoff],()=>{void openLinkedHandoff()})
 const isFinalized=computed(()=>state.value?.doc.status==='finalized')
 const isFinalizedReadOnly=computed(()=>isFinalized.value&&!hasLocalUnsaved.value)
 watch(
@@ -584,7 +624,7 @@ watch(()=>state.value?[(state.value.canonicalBase??state.value.doc.base_content_
  diffTimer=setTimeout(()=>computeDiffs(base,md),120)
 },{immediate:true})
 const cardCount=computed(()=>diffs.value.length+(state.value?.doc.annotations.length||0))
-const suspended=computed(()=>annotationDialog.value||history.value||downloadOpen.value||mobileRevisions.value||mobileMoreOpen.value||mobileInfoOpen.value||switcher.value||confirmBaseline.value||!!deleteAnnotation.value||reloadConfirm.value||loadLatestConfirm.value||!!pendingFinalize.value)
+const suspended=computed(()=>annotationDialog.value||history.value||downloadOpen.value||mobileRevisions.value||mobileMoreOpen.value||mobileInfoOpen.value||switcher.value||confirmBaseline.value||!!deleteAnnotation.value||reloadConfirm.value||loadLatestConfirm.value||!!pendingFinalize.value||!!handoffModal.value)
 const unreadProposalList=ref<string[]>([])
 const unreadProposalSet=computed(()=>new Set(unreadProposalList.value))
 const syncState=ref<'synced'|'checking'|'reconnecting'>('synced')
@@ -734,7 +774,11 @@ const poller=createLivePoller({
   if(!session||loading.value)return
   let sync
   try{
-   sync=await getDocSync(session.state.doc.id,session.state.doc.content_revision,session.state.doc.sync_version,signal)
+   const [snapshot]=await Promise.all([
+    getDocSync(session.state.doc.id,session.state.doc.content_revision,session.state.doc.sync_version,signal),
+    refreshHandoffs(signal).catch(()=>{}),
+   ])
+   sync=snapshot
   }catch(err){
    if(manual&&!signal.aborted)manualPollError=true
    throw err
@@ -922,6 +966,7 @@ onMounted(()=>{
  document.addEventListener('visibilitychange',onVisibilityChange)
 })
 onBeforeUnmount(()=>{
+ handoffQueryVersion++
  stopAfterEach()
  clearTimeout(cleanCopyTimer)
  clearTimeout(diffTimer)
@@ -1432,7 +1477,7 @@ function showHistory(){closePopover(false);flush();history.value=true}
      <CoEditor ref="editor" :md="state.md" :base-md="state.doc.base_content_md" :json="state.json" :source="source" :annotations="state.doc.annotations" :mark-semantics="effectiveMarkSemantics" :disabled="state.busy||state.conflict||state.reloading||navigating" :readonly="isFinalizedReadOnly" :mobile-revisions-count="cardCount" :suspend="suspended" @change="edit" @pending-change="controller.setPendingInput($event)" @annotate="annotate" @insert="insert" @locate="locateCard" @selection-change="hasSelection=$event" @message="showNotice($event,'warning')" @open-revisions="mobileRevisions=true"/>
     </main>
     <aside class="co-desktop-revisions">
-     <CoRevisionPane ref="pane" :model-catalog="modelCatalog" :doc="state.doc" :diffs="diffs" :busy="state.busy" :streaming="state.streaming" :conflict="state.conflict" :readonly="isFinalizedReadOnly" :active="active" :has-selection="hasSelection" :locate-blocked="hasLocalUnsaved||syncState==='reconnecting'" :unread-ids="unreadProposalSet" :skipped-hunks-map="sharedSkippedHunks" :unselected-hunks-map="sharedUnselectedHunks" :full-doc-plans-cache="sharedFullDocPlans" @locate="locate" @locate-range="locateRange" @locate-diff="locateDiff" @undo="undo" @baseline="confirmBaseline=true" @save="annotationPatch" @revise="revise" @polish="polish" @remove="deleteAnnotation=$event" @accept="decide($event,'accept')" @partial-accept="partialAccept" @reject="decide($event,'reject')" @batch="batch" @reanchor="reanchor" @copy="copy" @handwrite="handwrite" @annotate="annotate()" @mark-read="markProposalRead" @resume-revising="resumeRevising"/>
+     <CoRevisionPane ref="pane" :model-catalog="modelCatalog" :doc="state.doc" :diffs="diffs" :busy="state.busy" :streaming="state.streaming" :conflict="state.conflict" :readonly="isFinalizedReadOnly" :active="active" :has-selection="hasSelection" :locate-blocked="hasLocalUnsaved||syncState==='reconnecting'" :unread-ids="unreadProposalSet" :skipped-hunks-map="sharedSkippedHunks" :unselected-hunks-map="sharedUnselectedHunks" :full-doc-plans-cache="sharedFullDocPlans" @locate="locate" @locate-range="locateRange" @locate-diff="locateDiff" @undo="undo" @baseline="confirmBaseline=true" @save="annotationPatch" @revise="revise" @polish="polish" @remove="deleteAnnotation=$event" @accept="decide($event,'accept')" @partial-accept="partialAccept" @reject="decide($event,'reject')" @batch="batch" @reanchor="reanchor" @copy="copy" @handwrite="handwrite" @annotate="annotate()" @mark-read="markProposalRead" @resume-revising="resumeRevising" :handoffs="handoffRounds" :handoff-blocked="handoffBlocked" @handoff="handoffModal={ids:$event}" @open-handoff="openHandoff"/>
     </aside>
    </div>
    <CoModal v-if="mobileMoreOpen" title="更多操作" drawer dialog-class="co-wb-sheet-dialog" @close="mobileMoreOpen=false">
@@ -1475,8 +1520,11 @@ function showHistory(){closePopover(false);flush();history.value=true}
     </div>
    </CoModal>
    <CoModal v-if="mobileRevisions" title="修订记录" drawer revision @close="mobileRevisions=false">
-    <CoRevisionPane ref="mobilePane" compact :model-catalog="modelCatalog" :doc="state.doc" :diffs="diffs" :busy="state.busy" :streaming="state.streaming" :conflict="state.conflict" :readonly="isFinalizedReadOnly" :active="active" :has-selection="hasSelection" :locate-blocked="hasLocalUnsaved||syncState==='reconnecting'" :unread-ids="unreadProposalSet" :skipped-hunks-map="sharedSkippedHunks" :unselected-hunks-map="sharedUnselectedHunks" :full-doc-plans-cache="sharedFullDocPlans" @locate="locate" @locate-range="locateRange" @locate-diff="locateDiff" @undo="undo" @baseline="confirmBaseline=true" @save="annotationPatch" @revise="revise" @polish="polish" @remove="deleteAnnotation=$event" @accept="decide($event,'accept')" @partial-accept="partialAccept" @reject="decide($event,'reject')" @batch="batch" @reanchor="reanchor" @copy="copy" @handwrite="handwrite" @annotate="annotate()" @mark-read="markProposalRead" @resume-revising="resumeRevising"/>
+    <CoRevisionPane ref="mobilePane" compact :model-catalog="modelCatalog" :doc="state.doc" :diffs="diffs" :busy="state.busy" :streaming="state.streaming" :conflict="state.conflict" :readonly="isFinalizedReadOnly" :active="active" :has-selection="hasSelection" :locate-blocked="hasLocalUnsaved||syncState==='reconnecting'" :unread-ids="unreadProposalSet" :skipped-hunks-map="sharedSkippedHunks" :unselected-hunks-map="sharedUnselectedHunks" :full-doc-plans-cache="sharedFullDocPlans" @locate="locate" @locate-range="locateRange" @locate-diff="locateDiff" @undo="undo" @baseline="confirmBaseline=true" @save="annotationPatch" @revise="revise" @polish="polish" @remove="deleteAnnotation=$event" @accept="decide($event,'accept')" @partial-accept="partialAccept" @reject="decide($event,'reject')" @batch="batch" @reanchor="reanchor" @copy="copy" @handwrite="handwrite" @annotate="annotate()" @mark-read="markProposalRead" @resume-revising="resumeRevising" :handoffs="handoffRounds" :handoff-blocked="handoffBlocked" @handoff="handoffModal={ids:$event}" @open-handoff="openHandoff"/>
    </CoModal>
+   <CoHandoff v-if="handoffModal" :doc="state.doc" :rounds="handoffRounds" :initial-ids="handoffModal.ids"
+    :initial-round="handoffModal.round" :blocked="handoffBlocked" :decide="reviewHandoff"
+    @updated="updateHandoff" @close="handoffModal=null" @locate="locate"/>
    <CoHistory v-if="history" :controller="controller" :finalize-busy="finalizeBusy" @close="history=false" @restored="lastUndo=null"/>
    <CoModal v-if="sourceDrawer" title="来源清单" drawer @close="sourceDrawer=false">
     <p v-if="sourceError" class="co-alert" role="alert">{{sourceError}}</p>

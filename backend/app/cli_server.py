@@ -71,7 +71,8 @@ def main(argv: list[str] | None = None) -> int:
 
     import uvicorn
 
-    uvicorn.run("app.main:app", host=cfg.host, port=cfg.port)
+    options = {"proxy_headers": False} if cfg.isolated_runners else {}
+    uvicorn.run("app.main:app", host=cfg.host, port=cfg.port, **options)
     return 0
 
 

@@ -535,7 +535,7 @@ def test_item27_and_28_sse_revise_contract_and_strict_parsing(make_client) -> No
 
 def test_item33_and_36_version_parity_and_compose_config(make_client) -> None:
     repo_root = Path(__file__).resolve().parents[2]
-    target = "1.4.0"
+    target = "1.5.0"
     assert __version__ == target
     client = make_client(cowrite_auth_mode="password")
     assert client.get("/api/healthz").json()["version"] == target
@@ -544,8 +544,8 @@ def test_item33_and_36_version_parity_and_compose_config(make_client) -> None:
     assert re.search(version_line, (repo_root / "backend/pyproject.toml").read_text(), re.M)
     assert re.search(version_line, (repo_root / "pyproject.toml").read_text(), re.M)
     assert json.loads((repo_root / "frontend/package.json").read_text())["version"] == target
-    assert 'VERSION = "1.4.0"' in (repo_root / "cli/cowrite.py").read_text()
-    assert 'VERSION = "1.4.0"' in (repo_root / "backend/app/cli_assets/cowrite.py").read_text()
+    assert 'VERSION = "1.5.0"' in (repo_root / "cli/cowrite.py").read_text()
+    assert 'VERSION = "1.5.0"' in (repo_root / "backend/app/cli_assets/cowrite.py").read_text()
 
     compose = (repo_root / "docker-compose.yml").read_text()
     assert f"image: cowrite:{target}" in compose

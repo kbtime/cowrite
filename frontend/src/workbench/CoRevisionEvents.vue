@@ -41,6 +41,9 @@ interface EventItem {
     note?: string
     remaining?: boolean
     proposal_match_verified?: boolean
+    handoff_assistant?: string
+    handoff_submitted_at?: string | null
+    handoff_declared_model?: string | null
   }
 }
 interface EventPage {
@@ -85,9 +88,10 @@ const labels: Record<string, string> = {
   accept: '已采纳', batch_accept: '批量采纳', partial_accept: '部分采纳', reject: '未采纳', batch_reject: '批量驳回',
   save: '已保存', manual_edit: '已手改', finalize: '已定稿', status: '状态更新', restore: '已恢复',
   undo: '已撤销', reopen: '重新待处理', snapshot: '保存快照', baseline: '确认新基准',
+  handoff_decide: '交接验收',
 }
 const types: Record<string, string> = {
-  manual: 'manual_edit', ai: 'propose,accept,batch_accept,partial_accept,reject,batch_reject',
+  manual: 'manual_edit', ai: 'propose,accept,batch_accept,partial_accept,reject,batch_reject,handoff_decide',
   comment: 'comment,comment_edit,comment_delete',
 }
 function historyPath() { return docPath(props.doc.id) + '/revision-events' }
@@ -240,8 +244,8 @@ function canLocate(row: EventRow, item: EventItem, change: Change) {
       <button type="button" class="co-card-toggle co-card-toggle-stacked" :aria-expanded="!!expanded[row.id]" @click="open(row)">
         <span class="co-card-head-row">
           <span class="co-status-pill" :class="{'co-status-accepted':row.action.includes('accept')}">{{labels[row.action] || row.action}}</span>
-          <strong>{{actor(row.actor_label,row.actor_kind)}}</strong>
-          <time :datetime="row.created_at">{{time(row.created_at)}}</time>
+          <strong><template v-if="row.action==='handoff_decide'">验收人 · </template>{{actor(row.actor_label,row.actor_kind)}}</strong>
+          <time :datetime="row.created_at" :aria-label="row.action==='handoff_decide'?'验收时间 '+day(row.created_at)+' '+time(row.created_at):undefined">{{time(row.created_at)}}</time>
           <SourceIcon :name="expanded[row.id]?'docs-down':'docs-right'" class="co-card-chevron"/>
         </span>
         <span class="co-card-summary">
@@ -260,6 +264,12 @@ function canLocate(row: EventRow, item: EventItem, change: Change) {
           <p v-if="item.proposed_at" class="co-muted">
             {{day(item.proposed_at)}} {{time(item.proposed_at)}} · {{actor(item.proposer_label,item.proposer_kind)}}
             {{item.proposer_kind==='agent_token'?'代交':'提交提案'}}
+          </p>
+          <p v-else-if="row.action==='handoff_decide'" class="co-muted">
+            回稿人 · {{item.detail.handoff_assistant||'未记录'}} ·
+            <time v-if="item.detail.handoff_submitted_at" :datetime="item.detail.handoff_submitted_at">{{day(item.detail.handoff_submitted_at)}} {{time(item.detail.handoff_submitted_at)}}</time>
+            <span v-else>回稿时间未记录</span>
+            <span v-if="item.detail.handoff_declared_model"> · 声明模型 {{item.detail.handoff_declared_model}}</span>
           </p>
           <p v-else-if="['accept','reject','partial_accept'].includes(item.action)" class="co-muted">提案提交人未记录</p>
           <p v-if="item.proposal_model && item.detail.proposal_match_verified!==false" class="co-muted">

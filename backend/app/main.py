@@ -13,7 +13,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import __version__
-from app.api import auth, docs, tokens
+from app.api import auth, docs, handoffs, tokens
 from app.api import settings as settings_api
 from app.api.auth import ensure_headless_admin
 from app.clock import Clock
@@ -97,6 +97,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = cfg
     app.state.clock = clock
 
+    @app.middleware("http")
+    async def handoff_no_store(request: Request, call_next):
+        response = await call_next(request)
+        if "handoffs" in request.url.path.split("/"):
+            response.headers["Cache-Control"] = "no-store"
+        return response
+
     if cfg.cowrite_auth_mode == "local":
 
         @app.middleware("http")
@@ -137,7 +144,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         app.include_router(sub_health)
 
-    for sub_router in (auth.router, settings_api.router, tokens.router, docs.router):
+    for sub_router in (auth.router, settings_api.router, tokens.router, handoffs.router, docs.router):
         app.include_router(sub_router, prefix=bp)
 
     dist_dir = cfg.resolved_frontend_dist

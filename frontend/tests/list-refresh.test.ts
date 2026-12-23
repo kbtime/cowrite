@@ -70,6 +70,7 @@ describe('Docs.vue inline list refresh button states', () => {
       routes: [
         { path: '/', component: Docs },
         { path: '/settings', component: { template: '<div />' } },
+        { path: '/doc/:docId', component: { template: '<div />' } },
       ],
     })
     await router.push('/')
@@ -83,6 +84,43 @@ describe('Docs.vue inline list refresh button states', () => {
     await wrapper.find('[data-list-manual-refresh]').trigger('click')
     await flushPromises()
   }
+
+  it('opens the exact returned handoff for one of two equally named documents', async () => {
+    const { wrapper, router } = await mountDocs((url) => {
+      if (url.endsWith('/api/handoffs/summary')) {
+        return json({ items: { doc_1: { id: 'handoff_1', state: 'returned', delivered_at: null } } })
+      }
+      return json(makeListing(['同名文档', '同名文档']))
+    })
+    const rows = wrapper.findAll('.co-document-row')
+    expect(rows).toHaveLength(2)
+    expect(rows[1]?.find('.co-handoff-list-link').exists()).toBe(false)
+    expect(rows[0]?.get('.co-handoff-list-link').text()).toBe('有回稿')
+    await rows[0]!.get('.co-handoff-list-link').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value).toMatchObject({ path: '/doc/doc_1', query: { handoff: 'handoff_1' } })
+  })
+
+  it('does not restore old handoff badges when a poll completes after a newer route load', async () => {
+    let oldSummary: ((response: Response) => void) | undefined
+    let calls = 0
+    const { wrapper, router } = await mountDocs((url) => {
+      if (url.endsWith('/api/handoffs/summary')) {
+        calls++
+        if (calls === 2) return new Promise<Response>(resolve => { oldSummary = resolve })
+        return json({items:{}})
+      }
+      if (url.endsWith('/api/sync')) return json(makeSync())
+      return json(makeListing(['同名文档']))
+    })
+    await clickRefresh(wrapper)
+    expect(oldSummary).toBeDefined()
+    await router.replace('/?q=同名')
+    await flushPromises()
+    oldSummary!(json({items:{doc_1:{id:'handoff_old',state:'returned',delivered_at:null}}}))
+    await flushPromises()
+    expect(wrapper.find('.co-handoff-list-link').exists()).toBe(false)
+  })
 
   const advance = async (ms: number) => {
     await vi.advanceTimersByTimeAsync(ms)

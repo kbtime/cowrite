@@ -258,9 +258,12 @@ def list_events(db, doc_id, before, limit, action, actor, since, until, query, a
             "(instr(lower(coalesce(e.actor_label,'')), lower(?))>0 OR EXISTS"
             " (SELECT 1 FROM doc_revision_items i JOIN doc_revision_items p ON p.id=i.proposal_item_id"
             " JOIN doc_revision_events origin ON origin.id=p.event_id AND origin.doc_id=e.doc_id"
-            " WHERE i.event_id=e.id AND instr(lower(coalesce(origin.actor_label,'')), lower(?))>0))"
+            " WHERE i.event_id=e.id AND instr(lower(coalesce(origin.actor_label,'')), lower(?))>0)"
+            " OR (e.action='handoff_decide' AND EXISTS (SELECT 1 FROM doc_revision_items i"
+            " WHERE i.event_id=e.id AND instr(lower(coalesce(json_extract(i.detail_json,'$.handoff_assistant'),'')),"
+            " lower(?))>0)))"
         )
-        params.extend([actor, actor])
+        params.extend([actor, actor, actor])
     if query:
         clauses.append(
             "EXISTS (SELECT 1 FROM doc_revision_items i WHERE i.event_id=e.id"

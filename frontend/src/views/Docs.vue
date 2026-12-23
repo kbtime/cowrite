@@ -15,6 +15,7 @@ import type {ReadingState} from '../workbench/references'
 import {createFolder,deleteFolder,docsPath,getDocs,getListSync,updateFolder} from '../workbench/api'
 import {listQuery,listState,pageNumbers,validateUpload,type ListState} from '../workbench/list'
 import {createLivePoller} from '../workbench/liveSync'
+import {getHandoffSummary,handoffStatus} from '../workbench/handoffs'
 import {docRoutePath,publicBaseUrl} from '../runtimeConfig'
 import {dateLabel,resolveDocSourceLabel,sourceIcons,statusLabel,type Doc,type Folder,type Listing,type ListSync,type Model,type Summary} from '../workbench/types'
 const reviewUrl=(doc:Summary)=>/^https?:\/\//.test(doc.review_url||'')?doc.review_url:`${publicBaseUrl()}${docRoutePath(doc.id)}`
@@ -22,6 +23,13 @@ import '../workbench/cowrite.css'
 const route=useRoute(),router=useRouter()
 const state=computed(()=>listState(route.query)),query=ref(state.value.q)
 const data=ref<Listing|null>(null),loading=ref(false),busy=ref(false),error=ref(''),notice=ref(''),manualLink=ref('')
+const handoffSummary=ref<Awaited<ReturnType<typeof getHandoffSummary>>['items']>({})
+let handoffSummaryVersion=0
+async function loadHandoffSummary(signal:AbortSignal){
+ const version=++handoffSummaryVersion
+ const summary=await getHandoffSummary(signal)
+ if(!signal.aborted&&version===handoffSummaryVersion)handoffSummary.value=summary.items
+}
 const create=ref<'manual'|'ai'|null>(null),remove=ref<Summary|null>(null),fileInput=ref<HTMLInputElement|null>(null),modalFileInput=ref<HTMLInputElement|null>(null),results=ref<HTMLElement|null>(null)
 const pagination=ref<HTMLElement|null>(null)
 const title=ref(''),content=ref(''),instruction=ref(''),style=ref(''),words=ref(''),model=ref<Model>('fast'),dragging=ref(false)
@@ -95,7 +103,10 @@ async function load() {
  controller?.abort();controller=new AbortController();const signal=controller.signal
  loading.value=true;error.value=''
  try {
-  const listing=await getDocs(listQuery(state.value),signal)
+  const [listing]=await Promise.all([
+   getDocs(listQuery(state.value),signal),
+   loadHandoffSummary(signal).catch(()=>{}),
+  ])
   if(signal.aborted)return
   data.value=listing
   if(listing.sync)lastSyncFingerprint=syncFingerprint(listing.sync)
@@ -126,6 +137,9 @@ function toggleTag(name:string) {
 }
 function search() {clearTimeout(searchTimer);searchTimer=setTimeout(()=>void change({q:query.value}),300)}
 function open(doc:Summary){return router.push({path:docRoutePath(doc.id),query:listQuery(state.value)})}
+function openHandoff(doc:Summary){
+ return router.push({path:docRoutePath(doc.id),query:{...listQuery(state.value),handoff:handoffSummary.value[doc.id]?.id}})
+}
 async function enter(doc:Doc){await router.push({
  path:docRoutePath(doc.id),query:{page:'1',page_size:String(state.value.page_size)},
  state:doc.organization_error?{organizationSuggestionFailed:true}:undefined,
@@ -290,7 +304,8 @@ const poller=createLivePoller({
   const isStale=()=>unmounted||seq!==loadSeq||loading.value||hasOpenModal.value||JSON.stringify(listQuery(state.value))!==querySnapshot
   let sync
   try{
-   sync=await getListSync(signal)
+   const [snapshot]=await Promise.all([getListSync(signal),loadHandoffSummary(signal).catch(()=>{})])
+   sync=snapshot
   }catch(err){
    if(manual&&!signal.aborted&&!isAbortError(err)&&!isStale())manualPollOutcome='error'
    throw err
@@ -346,7 +361,7 @@ async function manualRefreshList() {
  }
 }
 onMounted(()=>{poller.start()})
-onBeforeUnmount(()=>{unmounted=true;clearRefreshFeedback();poller.stop();controller?.abort();clearTimeout(searchTimer)})
+onBeforeUnmount(()=>{unmounted=true;handoffSummaryVersion++;clearRefreshFeedback();poller.stop();controller?.abort();clearTimeout(searchTimer)})
 </script>
 <template>
  <Shell>
@@ -417,6 +432,7 @@ onBeforeUnmount(()=>{unmounted=true;clearRefreshFeedback();poller.stop();control
        <div class="co-list-columns" aria-hidden="true"><span>标题</span><span>状态</span><span>来源</span><span>待处理</span><span>更新时间</span><span>操作</span></div>
        <article v-for="doc in data.items" :key="doc.id" class="co-document-row">
         <div class="co-document-title"><button class="co-title-link" @click="open(doc)"><SourceIcon name="docs-document"/><strong>{{doc.title}}</strong></button>
+         <button v-if="handoffSummary[doc.id]" type="button" class="co-text-button co-handoff-list-link" @click="openHandoff(doc)"><SourceIcon name="docs-comment"/>{{handoffStatus(handoffSummary[doc.id]!)}}</button>
          <div v-if="doc.folder_path||doc.tags?.length" class="co-doc-org-row" data-doc-org-row>
           <span v-if="doc.folder_path" class="co-doc-folder-badge"><SourceIcon name="docs-folder"/>{{doc.folder_path}}</span>
           <span v-for="tagName in doc.tags||[]" :key="tagName" class="co-doc-tag-badge">{{tagName}}</span>
