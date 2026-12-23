@@ -1,4 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import type { Editor } from '@tiptap/core'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { sessionState } from '../src/auth'
@@ -7,8 +8,10 @@ import { docShareUrl, downloadFinalSnapshotUrl, downloadLatestFinalUrl } from '.
 import CoHistory from '../src/workbench/CoHistory.vue'
 import CoRevisionPane from '../src/workbench/CoRevisionPane.vue'
 import CoTagInput from '../src/workbench/CoTagInput.vue'
+import CoEditor from '../src/workbench/CoEditor.vue'
 import { documentSession } from '../src/workbench/session'
 import type { Annotation, Doc, Snapshot } from '../src/workbench/types'
+import type { HandoffRound } from '../src/workbench/handoffs'
 
 function makeAnnotation(overrides: Partial<Annotation> = {}): Annotation {
   return {
@@ -117,6 +120,127 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks()
   document.body.innerHTML = ''
+})
+
+describe('adopting handoff decisions with Markdown paragraph gaps', () => {
+  it('preserves a semantic mark on the correct repeated paragraph, raw offsets and edit undo', async () => {
+    const md='echo\n\n\n\necho'
+    const json={type:'doc',content:[
+      {type:'paragraph',content:[{type:'text',text:'echo'}]},
+      {type:'paragraph',content:[{type:'text',text:'echo',marks:[{type:'highlight',attrs:{color:'#ffe0db'}}]}]},
+    ]}
+    const wrapper=mount(CoEditor,{props:{md,baseMd:md,json,annotations:[],source:false}})
+    try{
+      await flushPromises()
+      const editor=(wrapper.get('.tiptap').element as HTMLElement & {editor:Editor}).editor
+      expect(wrapper.findAll('.tiptap p').map(p=>p.find('mark').exists())).toEqual([false,false,true])
+      expect(wrapper.emitted('change')).toBeUndefined()
+      expect(editor.can().undo()).toBe(false)
+      expect(wrapper.vm.locate(8,12)).toBe(true)
+      expect(wrapper.vm.range()).toEqual({start:8,end:12,quote_text:'echo'})
+      editor.commands.insertContent('last')
+      expect(wrapper.emitted('change')?.at(-1)?.[0]).toMatchObject({md:'echo\n\n\n\nlast'})
+      editor.commands.undo()
+      expect(wrapper.emitted('change')?.at(-1)?.[0]).toMatchObject({md})
+    }finally{wrapper.unmount()}
+  })
+
+  it('keeps buffered source input while a new server tree is received', async () => {
+    const md='one\n\n\n\nfive'
+    const wrapper=mount(CoEditor,{props:{md,baseMd:md,json:null,annotations:[],source:true}})
+    try{
+      const local='local\n\n\n\nfive'
+      await wrapper.get('textarea').setValue(local)
+      await wrapper.setProps({md:'server\n\n\n\nfive',json:{type:'doc',content:[
+        {type:'paragraph',content:[{type:'text',text:'server'}]},
+        {type:'paragraph',content:[{type:'text',text:'five'}]},
+      ]}})
+      expect((wrapper.get('textarea').element as HTMLTextAreaElement).value).toBe(local)
+      expect(wrapper.vm.hasPendingSource()).toBe(true)
+      wrapper.vm.flush()
+      expect(wrapper.emitted('change')?.at(-1)?.[0]).toMatchObject({md:local})
+    }finally{wrapper.unmount()}
+  })
+
+  it.each([[4, 'single', false], [4, 'batch', false], [2, 'batch', false], [2, 'single', true]] as const)(
+    'keeps the question actionable after %i newlines and %s acceptance (retired anchor: %s)', async (newlines, mode, retiredAnchor) => {
+      vi.useFakeTimers()
+      const gap = '\n'.repeat(newlines)
+      const anchors = ['one', 'three', 'five'].map((quote, i) => {
+        const start = ['one', 'three', 'five'].slice(0, i).join(gap).length + (i ? gap.length : 0)
+        return makeAnnotation({ id: `ann_${i}`, start, end: start + quote.length, quote_text: quote })
+      })
+      let serverDoc = makeDoc({ content_md: ['one', 'three', 'five'].join(gap), annotations: anchors })
+      let guard = 1
+      let round = {
+        id: 'handoff_1', doc_id: serverDoc.id, state: 'returned', stale: false, submitted_at: '2026-12-22T08:00:00Z',
+        target: {assistant:'Synthetic',device:'local',session:'fixed'},
+        packet: {items: anchors.map(a=>({annotation_id:a.id,quote:a.quote_text,instruction:a.instruction}))},
+        anchors: anchors.map(a=>({annotation_id:a.id,quote:a.quote_text,version:a.version})),
+        items: anchors.map((a,i)=>({
+          id:`result_${i}`,annotation_id:a.id,kind:i===2?'question':'suggestion',
+          text:i===2?'How many?':a.quote_text.toUpperCase(),decision:null,
+        })),
+      } as HandoffRound
+      const patches: Array<Pick<Doc,'content_md'|'doc_json'>> = []
+      const reply = vi.fn()
+      vi.spyOn(globalThis,'fetch').mockImplementation(async (input,init)=>{
+        const url = String(input)
+        const method = init?.method || 'GET'
+        if(url.endsWith('/decide')){
+          const accepted = new Set<string>(JSON.parse(String(init?.body)).items.map((item:{id:string})=>item.id))
+          const paragraphs = anchors.map((a,i)=>accepted.has(`result_${i}`)?a.quote_text.toUpperCase():a.quote_text)
+          // The backend Markdown parse omits the extra empty paragraph that the editor represents.
+          const doc_json = {type:'doc',content:paragraphs.map((text,i)=>({type:'paragraph',content:[{
+            type:'text',text,...(i===0&&retiredAnchor?{marks:[{type:'reviewAnchor',attrs:{annotationId:anchors[0]!.id}}]}:{}),
+          }]}))}
+          const content_md = paragraphs.join(gap)
+          serverDoc = {...serverDoc,content_md,doc_json,revision:2,content_revision:2,sync_version:2,
+            annotations:anchors.map((anchor,i)=>accepted.has(`result_${i}`)?{...anchor,status:'accepted'}:anchor)}
+          guard = 2
+          round = {...round,items:round.items.map(item=>accepted.has(item.id)?{...item,decision:'accept'}:item)}
+          return jsonResponse(round)
+        }
+        if(url.endsWith('/reply')){
+          reply(JSON.parse(String(init?.body)))
+          return guard===serverDoc.content_revision?jsonResponse({...round,id:'followup_1',state:'waiting'},201)
+            :jsonResponse({error:'handoff_question_stale'},409)
+        }
+        if(url.endsWith('/handoffs'))return jsonResponse({items:[{...round,stale:guard!==serverDoc.content_revision}]})
+        if(url.includes('/sync'))return jsonResponse({changed:false})
+        if(url.endsWith('/api/docs/doc_1')){
+          if(method==='PATCH'){
+            const {content_md,doc_json}=JSON.parse(String(init?.body))
+            patches.push({content_md,doc_json})
+            serverDoc={...serverDoc,content_md,doc_json,revision:3,content_revision:3,sync_version:3}
+          }
+          return jsonResponse(serverDoc)
+        }
+        return jsonResponse({items:[]})
+      })
+      const {wrapper} = await mountWorkbench('doc_1?handoff=handoff_1')
+      const findButton = (label:string)=>Array.from(document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'))
+        .find(button=>button.textContent?.trim()===label)!
+      try{
+        findButton(mode==='single'?'采纳':'仅采纳本轮 2 条建议').click()
+        await flushPromises()
+        await vi.advanceTimersByTimeAsync(1900)
+        expect(patches).toEqual([])
+        expect(serverDoc.content_md).toBe(['ONE',mode==='single'?'three':'THREE','five'].join(gap))
+        expect(serverDoc.content_revision).toBe(2)
+        expect(findButton('回复追问').disabled).toBe(false)
+        findButton('回复追问').click()
+        await flushPromises()
+        const input = document.querySelector<HTMLTextAreaElement>('[role="dialog"] textarea')!
+        input.value = '42'
+        input.dispatchEvent(new Event('input',{bubbles:true}))
+        await flushPromises()
+        findButton('发送回复').click()
+        await flushPromises()
+        expect(reply).toHaveBeenCalledWith({annotation_id:'ann_2',text:'42'})
+      }finally{wrapper.unmount();vi.useRealTimers()}
+    },
+  )
 })
 
 describe('docShareUrl and download URL helpers (BASE_PATH aware)', () => {

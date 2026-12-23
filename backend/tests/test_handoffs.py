@@ -150,6 +150,90 @@ def test_selected_round_trip(make_client, auth_mode):
     assert client.get(f"/api/docs/{docs[1]['id']}").json() == docs[1]
 
 
+@pytest.mark.parametrize("edit", ["none", "editor_shape", "mark", "body", "annotation"])
+def test_question_after_accepting_in_document_with_four_newlines(make_client, edit):
+    client = make_client(cowrite_auth_mode="local")
+    content = "one\n\n\n\nfive"
+    doc = post(client, "/api/docs", {"title": "Synthetic", "content_md": content}, status=201)
+    path = f"/api/docs/{doc['id']}"
+    ids = [
+        post(
+            client,
+            path + "/annotations",
+            {
+                "revision": doc["revision"],
+                "start": content.index(text),
+                "end": content.index(text) + len(text),
+                "quote_text": text,
+                "instruction": "Synthetic",
+            },
+            status=201,
+        )["id"]
+        for text in ("one", "five")
+    ]
+    target, bridge = pair(client)
+    task = API + "/" + preview_round(client, path, ids, target)["id"]
+    post(client, task + "/confirm", {})
+    lease = claim_round(client, task, bridge)
+    post(
+        client,
+        task + "/result",
+        {
+            "doc_id": doc["id"],
+            "submission_id": "result",
+            "items": [
+                {"annotation_id": ids[0], "kind": "suggestion", "text": "ONE"},
+                {"annotation_id": ids[1], "kind": "question", "text": "How many?"},
+            ],
+        },
+        lease,
+    )
+    round_items = client.get(path + "/handoffs").json()["items"][0]["items"]
+    post(client, task + "/decide", {"items": [{"id": round_items[0]["id"], "action": "accept"}]})
+    accepted = client.get(path).json()
+    assert accepted["content_md"] == "ONE\n\n\n\nfive"
+    assert accepted["content_revision"] == 2
+    assert [node["type"] for node in accepted["doc_json"]["content"]] == ["paragraph", "paragraph"]
+    body = {"revision": 2, "content_revision": 2}
+    if edit == "editor_shape":
+        tree = accepted["doc_json"]
+        tree["content"].insert(1, {"type": "paragraph"})
+        assert (
+            client.patch(
+                path, json={**body, "content_md": accepted["content_md"], "doc_json": tree}, headers=WEB
+            ).json()["content_revision"]
+            == 3
+        )
+        event = client.get(path + "/revision-events").json()["items"][0]
+        evidence = client.get(path + f"/revision-events/{event['id']}").json()["items"][0]["detail"]
+        assert evidence == {"changes": [], "editor_state_changed": True}
+    elif edit == "mark":
+        tree = accepted["doc_json"]
+        tree["content"][1]["content"][0]["marks"] = [{"type": "highlight", "attrs": {"color": "#ffe0db"}}]
+        assert (
+            client.patch(
+                path, json={**body, "content_md": accepted["content_md"], "doc_json": tree}, headers=WEB
+            ).json()["content_revision"]
+            == 3
+        )
+        assert client.get(path).json()["semantic_marks"]
+    elif edit == "body":
+        assert (
+            client.patch(path, json={**body, "content_md": accepted["content_md"] + "!"}, headers=WEB).json()[
+                "content_revision"
+            ]
+            == 3
+        )
+    elif edit == "annotation":
+        changed = client.patch(path + "/annotations/" + ids[1], json={**body, "instruction": "Changed"}, headers=WEB)
+        assert changed.status_code == 200 and changed.json()["content_revision"] == 2
+    reply = post(
+        client, task + "/reply", {"annotation_id": ids[1], "text": "42"}, status=201 if edit == "none" else 409
+    )
+    if edit != "none":
+        assert reply["error"] == "handoff_question_stale"
+
+
 def test_isolation_scope_and_claim_race(make_client):
     client = make_client(cowrite_auth_mode="local")
     docs, path, ids = samples(client)
