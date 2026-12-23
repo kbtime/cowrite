@@ -199,7 +199,7 @@ class NativeOrca:
         )
         return request_id, (chat["epoch"], chat["fence"])
 
-    def wait_read(self, session, receipt, prompts, earlier=()):
+    def wait_read(self, session, receipt, prompts, earlier=(), *, allow_tools=True):
         request_id, _ = receipt
         result = self.invoke("agent", "wait", request_id, "--timeout", "100", timeout=110)
         require(
@@ -233,18 +233,18 @@ class NativeOrca:
             and isinstance(result.get("entries"), list),
             "Orca 回执对话不可核实",
         )
-        segments = transcript(result["entries"], prompts)
+        segments = transcript(result["entries"], prompts, allow_tools=allow_tools)
         require(segments[:-1] == list(earlier), "Orca 先前接单回执有变")
         return segments[-1], segments
 
 
-def transcript(entries, prompts):
+def transcript(entries, prompts, *, allow_tools=True):
     segments = []
     user = []
     last_kind = None
     for entry in entries:
         kind = entry.get("kind")
-        if kind == "tool" and len(segments) == 2:
+        if allow_tools and kind == "tool" and len(segments) == 2:
             last_kind = "tool"
             continue
         require(kind == "message" and isinstance(entry.get("text"), str), "Orca 对话记录不可核实")

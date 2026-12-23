@@ -4,6 +4,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, StringConstraints, model_validator
 
+from app.config import IsolatedRunner
 from app.docs.schemas import Input
 
 Identifier = Annotated[str, StringConstraints(min_length=1, max_length=128, pattern=r"^[\w-]+$")]
@@ -16,14 +17,22 @@ class Target(Input):
     session: Identifier | None = None
     channel: Literal["manual", "orca"] = "manual"
     consent: Literal[True] | None = None
+    runner: IsolatedRunner | None = None
 
     @model_validator(mode="after")
     def validate_channel(self):
         if self.channel == "orca" and (self.session is not None or self.consent is not True):
             raise ValueError("Orca 本机测试要求同意每单新建对话并将所选材料交由模型处理")
-        if self.channel == "manual" and (self.session is None or self.consent is not None):
+        if self.channel == "manual" and (self.session is None or self.consent is not None or self.runner is not None):
             raise ValueError("手动通道要求指定会话")
         return self
+
+
+class IsolatedPair(Input):
+    device: Label
+    assistant: Label
+    runner: IsolatedRunner
+    model: Label
 
 
 class Preview(Input):
@@ -40,7 +49,15 @@ class BridgeIssue(Input):
     issue: Literal["connection", "return_unknown"]
 
 
+class IsolatedConsent(Input):
+    target_id: Identifier
+    runner: IsolatedRunner
+    model: Label
+    consent: Literal[True]
+
+
 class Confirm(Input):
+    isolated: IsolatedConsent | None = None
     replaces: Identifier | None = None
 
 
@@ -67,5 +84,6 @@ class Decide(Input):
 
 
 class Reply(Input):
+    isolated: IsolatedConsent | None = None
     annotation_id: Identifier
     text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]

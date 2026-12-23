@@ -61,7 +61,7 @@ describe('handoff workbench',()=>{
    button('配对本地连接程序').click()
    await flushPromises()
    const dialog=document.querySelector('[role="dialog"]')!
-   const radio=dialog.querySelector<HTMLInputElement>('input[value="orca"]')!
+   const radio=dialog.querySelector<HTMLInputElement>('input[value="synthetic"]')!
    radio.checked=true
    radio.dispatchEvent(new Event('change',{bubbles:true}))
    await flushPromises()
@@ -81,6 +81,52 @@ describe('handoff workbench',()=>{
    await flushPromises()
    expect(pair).toHaveBeenCalledWith({device:'Synthetic local',assistant:'Synthetic assistant',channel:'orca',consent:true})
    expect(fetcher).toHaveBeenCalled()
+  }finally{wrapper.unmount()}
+ })
+
+ it('requires cloud consent for a pinned direct Codex round and hides disabled runners',async()=>{
+  const direct:HandoffTarget={...target,channel:'orca',session:null,runner:'codex',model:'gpt-6.2-sol'}
+  const draft={...round,target:direct}
+  const confirm=vi.fn()
+  vi.spyOn(globalThis,'fetch').mockImplementation(async(input,init)=>{
+   const url=String(input)
+   if(url.endsWith('/preview'))return json(draft,201)
+   if(url.endsWith('/confirm')){
+    confirm(JSON.parse(String(init?.body)))
+    return json({...draft,state:'waiting'})
+   }
+   return json({items:[direct],isolated_runners:{codex:'gpt-6.2-sol'}})
+  })
+  const wrapper=mount(CoHandoff,{attachTo:document.body,props:{
+   doc,rounds:[],initialIds:selected.map(ann=>ann.id),blocked:false,decide:vi.fn(),
+  }})
+  try{
+   await flushPromises()
+   button('配对本地连接程序').click()
+   await flushPromises()
+   const dialog=document.querySelector('[role="dialog"]')!
+   expect(dialog.querySelector('input[value="codex"]')).toBeTruthy()
+   expect(dialog.querySelector('input[value="orca"],input[value="agy"],input[value="synthetic"]')).toBeNull()
+   const select=dialog.querySelector('select')!
+   select.value=direct.id
+   select.dispatchEvent(new Event('change',{bubbles:true}))
+   await flushPromises()
+   button('核对发送范围').click()
+   await flushPromises()
+   expect(dialog.textContent).toContain('连接程序直接领取')
+   expect(dialog.textContent).toContain('gpt-6.2-sol')
+   expect(dialog.textContent).toContain('已公开稿件')
+   expect(button('确认发送 3 条').disabled).toBe(true)
+   expect(confirm).not.toHaveBeenCalled()
+   const consent=dialog.querySelector<HTMLInputElement>('input[type=checkbox]')!
+   consent.checked=true
+   consent.dispatchEvent(new Event('change',{bubbles:true}))
+   await flushPromises()
+   button('确认发送 3 条').click()
+   await flushPromises()
+   expect(confirm).toHaveBeenCalledWith({
+    replaces:null,isolated:{target_id:direct.id,runner:'codex',model:'gpt-6.2-sol',consent:true},
+   })
   }finally{wrapper.unmount()}
  })
 

@@ -5,7 +5,8 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Header, Request
 
 from app.clock import Clock
-from app.config import Settings, is_loopback_host, parse_loopback_host_header
+from app.config import ISOLATED_MODELS, Settings, is_loopback_host, parse_loopback_host_header
+from app.core.security import sha256_hex
 from app.deps import CurrentUser, get_clock, get_db, get_settings, require_admin_web
 from app.docs import handoff_schemas as s
 from app.docs import handoffs as h
@@ -17,10 +18,9 @@ Time = Annotated[Clock, Depends(get_clock)]
 Config = Annotated[Settings, Depends(get_settings)]
 
 
-def _orca_allowed(request: Request, config: Config) -> bool:
+def _local_channel_allowed(request: Request, config: Config) -> bool:
     return bool(
-        config.cowrite_orca_test_enabled
-        and config.cowrite_auth_mode == "password"
+        config.cowrite_auth_mode == "password"
         and is_loopback_host(config.host)
         and not config.public_base_url
         and request.client is not None
@@ -31,14 +31,26 @@ def _orca_allowed(request: Request, config: Config) -> bool:
     )
 
 
+LocalAllowed = Annotated[bool, Depends(_local_channel_allowed)]
+
+
+def _orca_allowed(config: Config, local_allowed: LocalAllowed) -> bool:
+    return local_allowed and config.cowrite_orca_test_enabled
+
+
+def _isolated_runners(config: Config, local_allowed: LocalAllowed) -> frozenset[str]:
+    return config.isolated_runners if local_allowed else frozenset()
+
+
+IsolatedRunners = Annotated[frozenset[str], Depends(_isolated_runners)]
 OrcaAllowed = Annotated[bool, Depends(_orca_allowed)]
 
 
-def _credential(header, manual_prefix, orca_prefix, orca_allowed):
+def _credential(header, manual_prefix, orca_prefix, isolated_prefix, orca_allowed):
     scheme, _, value = (header or "").partition(" ")
     if (
         scheme.lower() != "bearer"
-        or not value.startswith((manual_prefix, orca_prefix))
+        or not value.startswith((manual_prefix, orca_prefix, isolated_prefix))
         or len(value) > 80
         or not value.isascii()
     ):
@@ -48,12 +60,40 @@ def _credential(header, manual_prefix, orca_prefix, orca_allowed):
     return value
 
 
-def _bridge(orca_allowed: OrcaAllowed, authorization: Annotated[str | None, Header()] = None):
-    return _credential(authorization, "hbt_", "hbo_", orca_allowed)
+def _bridge(
+    orca_allowed: OrcaAllowed,
+    isolated_runners: IsolatedRunners,
+    config: Config,
+    db=Depends(get_db),
+    authorization: Annotated[str | None, Header()] = None,
+):
+    value = _credential(authorization, "hbt_", "hbo_", "hbi_", orca_allowed)
+    if value.startswith("hbi_"):
+        if not isolated_runners:
+            h.require_runner(None, isolated_runners)
+        recipient = h.bridge_target(db, value, config.cowrite_auth_mode)
+        h.require_runner(recipient["runner"], isolated_runners)
+    return value
 
 
-def _lease(orca_allowed: OrcaAllowed, authorization: Annotated[str | None, Header()] = None):
-    return _credential(authorization, "hls_", "hlo_", orca_allowed)
+def _lease(
+    orca_allowed: OrcaAllowed,
+    isolated_runners: IsolatedRunners,
+    db=Depends(get_db),
+    authorization: Annotated[str | None, Header()] = None,
+):
+    value = _credential(authorization, "hls_", "hlo_", "hli_", orca_allowed)
+    if value.startswith("hli_"):
+        if not isolated_runners:
+            h.require_runner(None, isolated_runners)
+        recipient = db.execute(
+            "SELECT t.runner FROM handoffs h JOIN handoff_targets t ON t.id=h.target_id WHERE h.lease_hash=?",
+            (sha256_hex(value),),
+        ).fetchone()
+        if recipient is None:
+            raise ApiError(401, "invalid_handoff_credential", "交接凭据无效")
+        h.require_runner(recipient["runner"], isolated_runners)
+    return value
 
 
 Bridge = Annotated[str, Depends(_bridge)]
@@ -61,16 +101,20 @@ Lease = Annotated[str, Depends(_lease)]
 
 
 @router.get("/handoffs/targets")
-def list_targets(user: Admin, orca_allowed: OrcaAllowed, db=Depends(get_db)):
-    response = {"items": h.targets(db, user, orca_allowed=orca_allowed)}
+def list_targets(user: Admin, orca_allowed: OrcaAllowed, isolated_runners: IsolatedRunners, db=Depends(get_db)):
+    response = {"items": h.targets(db, user, orca_allowed=orca_allowed, isolated_runners=isolated_runners)}
+    if isolated_runners:
+        response["isolated_runners"] = {
+            runner: model for runner, model in ISOLATED_MODELS.items() if runner in isolated_runners
+        }
     if orca_allowed:
         response["orca_test_enabled"] = True
     return response
 
 
 @router.post("/handoffs/targets", status_code=201)
-def pair(body: s.Target, user: Admin, orca_allowed: OrcaAllowed, db=Depends(get_db)):
-    return h.pair(db, user, body, orca_allowed=orca_allowed)
+def pair(body: s.Target, user: Admin, orca_allowed: OrcaAllowed, isolated_runners: IsolatedRunners, db=Depends(get_db)):
+    return h.pair(db, user, body, orca_allowed=orca_allowed, isolated_runners=isolated_runners)
 
 
 @router.delete("/handoffs/targets/{target_id}", status_code=204)
@@ -88,11 +132,22 @@ def inbox(credential: Bridge, clock: Time, config: Config, db=Depends(get_db)):
     return h.inbox(db, clock, credential, config.cowrite_auth_mode)
 
 
+@router.post("/handoffs/inbox")
+def isolated_pair(body: s.IsolatedPair, credential: Bridge, clock: Time, config: Config, db=Depends(get_db)):
+    return h.inbox(db, clock, credential, config.cowrite_auth_mode, pairing=body)
+
+
 @router.post("/docs/{doc_id}/handoffs/preview", status_code=201)
 def preview(
-    doc_id: s.Identifier, body: s.Preview, user: Admin, clock: Time, orca_allowed: OrcaAllowed, db=Depends(get_db)
+    doc_id: s.Identifier,
+    body: s.Preview,
+    user: Admin,
+    clock: Time,
+    orca_allowed: OrcaAllowed,
+    isolated_runners: IsolatedRunners,
+    db=Depends(get_db),
 ):
-    return h.preview(db, clock, user, doc_id, body, orca_allowed=orca_allowed)
+    return h.preview(db, clock, user, doc_id, body, orca_allowed=orca_allowed, isolated_runners=isolated_runners)
 
 
 @router.get("/docs/{doc_id}/handoffs")
@@ -102,9 +157,24 @@ def list_rounds(doc_id: s.Identifier, user: Admin, clock: Time, db=Depends(get_d
 
 @router.post("/handoffs/{handoff_id}/confirm")
 def confirm(
-    handoff_id: s.Identifier, body: s.Confirm, user: Admin, clock: Time, orca_allowed: OrcaAllowed, db=Depends(get_db)
+    handoff_id: s.Identifier,
+    body: s.Confirm,
+    user: Admin,
+    clock: Time,
+    orca_allowed: OrcaAllowed,
+    isolated_runners: IsolatedRunners,
+    db=Depends(get_db),
 ):
-    return h.confirm(db, clock, user, handoff_id, body.replaces, orca_allowed=orca_allowed)
+    return h.confirm(
+        db,
+        clock,
+        user,
+        handoff_id,
+        body.replaces,
+        consent=body.isolated,
+        orca_allowed=orca_allowed,
+        isolated_runners=isolated_runners,
+    )
 
 
 @router.post("/handoffs/{handoff_id}/cancel")
@@ -148,6 +218,12 @@ def decide(handoff_id: s.Identifier, body: s.Decide, user: Admin, clock: Time, d
 
 @router.post("/handoffs/{handoff_id}/reply", status_code=201)
 def reply(
-    handoff_id: s.Identifier, body: s.Reply, user: Admin, clock: Time, orca_allowed: OrcaAllowed, db=Depends(get_db)
+    handoff_id: s.Identifier,
+    body: s.Reply,
+    user: Admin,
+    clock: Time,
+    orca_allowed: OrcaAllowed,
+    isolated_runners: IsolatedRunners,
+    db=Depends(get_db),
 ):
-    return h.reply(db, clock, user, handoff_id, body, orca_allowed=orca_allowed)
+    return h.reply(db, clock, user, handoff_id, body, orca_allowed=orca_allowed, isolated_runners=isolated_runners)

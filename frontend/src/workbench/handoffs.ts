@@ -2,6 +2,14 @@ import { request } from '../api'
 import { docPath } from './api'
 import type { Annotation } from './types'
 
+export const isolatedProcessors = {
+  orca: "Codex CLI",
+  codex: "Codex CLI",
+  agy: "Antigravity CLI",
+  dsh: "DeepSeek Harness",
+} as const
+export type IsolatedRunner = keyof typeof isolatedProcessors
+
 export interface HandoffTarget {
   id: string
   device: string
@@ -9,6 +17,8 @@ export interface HandoffTarget {
   session: string | null
   paired_at: string | null
   channel: 'manual' | 'orca'
+  runner?: IsolatedRunner
+  model?: string
 }
 
 export type HandoffState = 'preview' | 'waiting' | 'claimed' | 'returned' | 'stale' | 'cancelled' | 'expired'
@@ -58,6 +68,14 @@ export interface HandoffRound {
   items: HandoffResult[]
 }
 
+type IsolatedConsent = { target_id: string; runner: IsolatedRunner; model: string; consent: true }
+
+export function isolatedConsent(target: HandoffTarget): IsolatedConsent | undefined {
+  if (target.runner && target.model) {
+    return { target_id: target.id, runner: target.runner, model: target.model, consent: true }
+  }
+}
+
 type HandoffSummary = Record<string, {
   id: string; state: HandoffState; delivered_at: string | null; bridge_issue?: HandoffIssue
 }>
@@ -66,9 +84,9 @@ const path = '/api/handoffs'
 const roundPath = (id: string) => `${path}/${encodeURIComponent(id)}`
 const post = <T>(url: string, body: unknown) => request<T>(url, { method: 'POST', body, localErrors: true })
 
-export const getHandoffTargets = () => request<{ items: HandoffTarget[]; orca_test_enabled?: boolean }>(path + '/targets')
+export const getHandoffTargets = () => request<{ items: HandoffTarget[]; orca_test_enabled?: boolean; isolated_runners?: Partial<Record<IsolatedRunner, string>> }>(path + '/targets')
 export const pairHandoffTarget = (body: Pick<HandoffTarget, 'device' | 'assistant'> & (
-  { session: string } | { channel: 'orca'; consent: true }
+  { session: string } | { channel: 'orca'; consent: true; runner?: IsolatedRunner }
 )) =>
   post<{ id: string; credential: string }>(path + '/targets', body)
 export const revokeHandoffTarget = (id: string) =>
@@ -79,12 +97,13 @@ export const getHandoffSummary = (signal?: AbortSignal) =>
   request<{ items: HandoffSummary }>(path + '/summary', { signal })
 export const previewHandoff = (docId: string, targetId: string, ids: string[], instruction: string) =>
   post<HandoffRound>(docPath(docId) + '/handoffs/preview', { target_id: targetId, annotation_ids: ids, instruction })
-export const confirmHandoff = (id: string, replaces: string | null) => post<HandoffRound>(roundPath(id) + '/confirm', { replaces })
+export const confirmHandoff = (id: string, replaces: string | null, isolated?: IsolatedConsent) =>
+  post<HandoffRound>(roundPath(id) + '/confirm', { replaces, isolated })
 export const cancelHandoff = (id: string) => post<HandoffRound>(roundPath(id) + '/cancel', {})
 export const decideHandoff = (id: string, items: Array<{ id: string; action: HandoffAction }>) =>
   post<HandoffRound>(roundPath(id) + '/decide', { items })
-export const replyToHandoff = (id: string, annotationId: string, text: string) =>
-  post<HandoffRound>(roundPath(id) + '/reply', { annotation_id: annotationId, text })
+export const replyToHandoff = (id: string, annotationId: string, text: string, isolated?: IsolatedConsent) =>
+  post<HandoffRound>(roundPath(id) + '/reply', { annotation_id: annotationId, text, isolated })
 
 export function handoffEligible(annotation: Annotation): boolean {
   return annotation.status === 'open' && annotation.kind !== 'full_doc' && annotation.anchor_valid

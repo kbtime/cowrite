@@ -227,7 +227,7 @@ class Listener:
         config = read_json(root / "connection.json")
         self.site = site_url(config["site"])
         self.credential = config["credential"]
-        if not self.credential.startswith("hbo_" if channel == "orca" else "hbt_"):
+        if not self.credential.startswith({"orca": "hbo_", "isolated": "hbi_", "manual": "hbt_"}[channel]):
             raise BridgeError("此配对仅限其原通道")
         self.queue = root / "queue"
         binding = root / "listener.json"
@@ -255,7 +255,7 @@ class Listener:
     def stop(self, task, phase):
         save_json(self.path(task), {"phase": phase})
 
-    def tick(self, *, recipient=None):
+    def tick(self, *, recipient=None, before_submit=None):
         try:
             inbox = request(self.site, "inbox", self.credential)
         except Rejected as exc:
@@ -283,7 +283,11 @@ class Listener:
                 if phase == "waiting" and not row["ack"] and recipient is None:
                     self.delivered(task, row)
                 elif phase == "queued":
+                    if before_submit is not None:
+                        before_submit(task, row)
                     receipt = request(self.site, f"{task}/result", row["lease"], row["payload"])
+                    if receipt.get("id") != task or receipt.get("state") not in {"returned", "stale"}:
+                        raise BridgeError("站点回稿回执不匹配")
                     self.stop(task, receipt["state"])
                     print(task, receipt["state"], flush=True)
             except Rejected as exc:
@@ -298,7 +302,9 @@ class Listener:
                 print(task, "需核对", file=sys.stderr, flush=True)
 
     def delivered(self, task, row):
-        request(self.site, f"{task}/delivered", self.credential, {})
+        receipt = request(self.site, f"{task}/delivered", self.credential, {})
+        if self.credential.startswith("hbi_") and receipt.get("id") != task:
+            raise BridgeError("站点送达回执不匹配")
         save_json(self.path(task), row | {"ack": True})
 
     def task(self, task, generation, phase):
@@ -348,7 +354,7 @@ class Listener:
         )
         return {"id": task, "packet": packet}
 
-    def result(self, task, generation, result):
+    def result(self, task, generation, result, *, proof=None):
         row = self.task(task, generation, "processing")
         if not isinstance(result, dict) or not result.keys() <= {"id", "items", "model"} or result.get("id") != task:
             raise BridgeError("回稿须带本轮任务编号与结果")
@@ -363,6 +369,8 @@ class Listener:
         payload = {key: result[key] for key in ("items", "model") if key in result}
         payload.update(doc_id=row["doc_id"], submission_id=uuid.uuid4().hex)
         queued = {"phase": "queued", "deadline": row["deadline"], "lease": row["lease"], "payload": payload}
+        if proof is not None:
+            queued["proof"] = proof
         if len(json.dumps(queued, ensure_ascii=False).encode()) > MAX_IO:
             raise BridgeError("回稿过大")
         save_json(self.path(task), queued)
@@ -395,6 +403,14 @@ def main():
     orca_pair.add_argument("--device", required=True)
     orca_pair.add_argument("--assistant", required=True)
     commands.add_parser("orca-listen", help="前台运行 Orca 合成测试通道").add_argument("--once", action="store_true")
+    isolated_pair = commands.add_parser("isolated-pair", help="配对已启用的本机隔离处理端")
+    isolated_pair.add_argument("site")
+    isolated_pair.add_argument("--runner", choices=("orca", "codex", "dsh"), required=True)
+    isolated_pair.add_argument("--device", required=True)
+    isolated_pair.add_argument("--assistant", required=True)
+    isolated_pair.add_argument("--worktree")
+    isolated_pair.add_argument("--workspace", type=Path)
+    commands.add_parser("isolated-listen", help="前台运行本机隔离通道").add_argument("--once", action="store_true")
     commands.add_parser("inbox")
     commands.add_parser("watch")
     commands.add_parser("listen", help="显式持续收件，退出终端即停止").add_argument("--once", action="store_true")
@@ -407,9 +423,14 @@ def main():
         commands.add_parser(command).add_argument("handoff_id")
     args = parser.parse_args()
     try:
-        if args.command in {"pair", "orca-pair"}:
+        if args.command in {"pair", "orca-pair", "isolated-pair"}:
             args.state.mkdir(mode=0o700, exist_ok=True)
         require_private(args.state, directory=True)
+        if args.command in {"isolated-pair", "isolated-listen"}:
+            import cowrite_handoff_isolated
+
+            cowrite_handoff_isolated.run(sys.modules[__name__], args)
+            return 0
         if args.command in {"orca-pair", "orca-listen"}:
             import cowrite_handoff_orca
 
