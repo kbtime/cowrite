@@ -4,6 +4,8 @@
 
 面向人机协同审阅与修订 Markdown 文档的轻量级开源工作台 —— 划词标色批注、Agent 推送提案、红绿 Diff 逐段采纳与撤销、一键导出纯净 Markdown。
 
+[项目文档](docs/README.md) · 安装部署、Agent 接入、开发与测试、发行记录和产品提案。
+
 ![双写（CoWrite）人机协同工作台与红绿 Diff 逐段采纳](docs/assets/workbench-diff.png)
 
 ## 核心特性
