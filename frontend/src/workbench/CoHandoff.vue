@@ -33,6 +33,8 @@ const error=ref('')
 const busy=ref(false)
 const pairing=ref(false)
 const pairDevice=ref(''),pairAssistant=ref(''),pairSession=ref('')
+const orcaTestEnabled=ref(false)
+const pairChannel=ref<HandoffTarget['channel']>('manual'),orcaConsent=ref(false)
 const pairCredential=ref('')
 const question=ref<HandoffResult|null>(null)
 const replyText=ref('')
@@ -73,12 +75,15 @@ async function run(fn:()=>Promise<void>){
  catch(e){
   error.value=errorMessage(e)
   if(e instanceof ApiError&&e.status===409&&e.code==='handoff_preview_stale')draft.value=null
-  if(e instanceof ApiError&&e.status===404&&mode.value==='confirm')await loadTargets().catch(()=>{})
+  if(e instanceof ApiError&&(e.status===404||e.code==='orca_test_disabled')&&mode.value==='confirm')await loadTargets().catch(()=>{})
  }
  finally{busy.value=false}
 }
 async function loadTargets(){
- targets.value=(await getHandoffTargets()).items
+ const state=await getHandoffTargets()
+ targets.value=state.items
+ orcaTestEnabled.value=state.orca_test_enabled===true
+ if(!orcaTestEnabled.value)pairChannel.value='manual'
  targetsLoaded.value=true
 }
 onMounted(()=>{if(mode.value==='choose')void run(loadTargets)})
@@ -126,8 +131,12 @@ function sendReply(){
  void run(async()=>openRound(await replyToHandoff(activeId.value,id,replyText.value)))
 }
 function pair(){
+ if(pairChannel.value==='orca'&&(!orcaTestEnabled.value||!orcaConsent.value))return
  void run(async()=>{
-  const value=await pairHandoffTarget({device:pairDevice.value,assistant:pairAssistant.value,session:pairSession.value})
+  const labels={device:pairDevice.value,assistant:pairAssistant.value}
+  const value=await pairHandoffTarget(pairChannel.value==='orca'
+   ? {...labels,channel:'orca',consent:true}
+   : {...labels,session:pairSession.value})
   pairCredential.value=value.credential
   targetId.value=value.id
   await loadTargets()
@@ -153,7 +162,7 @@ function close(){
      <select v-model="targetId" class="co-input" :disabled="busy">
       <option value="">请选择已配对目标</option>
       <option v-for="item in targets" :key="item.id" :value="item.id" :disabled="!item.paired_at">
-       {{item.assistant}} · {{item.device}} · {{item.session}}{{item.paired_at?'':'（待配对）'}}
+       {{item.assistant}} · {{item.device}} · {{item.channel==='orca'?'Orca 自动接单':item.session}}{{item.paired_at?'':'（待配对）'}}
       </option>
      </select>
     </label>
@@ -161,8 +170,11 @@ function close(){
     <div v-if="target" class="co-handoff-target">
      <strong>{{target.assistant}}</strong>
      <p>设备 · {{target.device}}</p>
-     <p>固定会话 · {{target.session}}</p>
-     <p class="co-muted">本地手动连接 · 当前账号</p>
+     <p v-if="target.channel==='orca'" class="co-muted">Orca 本机测试 · 每单新对话</p>
+     <template v-else>
+      <p>固定会话 · {{target.session}}</p>
+      <p class="co-muted">本地手动连接 · 当前账号</p>
+     </template>
     </div>
     <div class="co-handoff-actions">
      <button class="co-button" type="button" :disabled="busy" @click="run(loadTargets)">刷新配对</button>
@@ -170,15 +182,26 @@ function close(){
     </div>
     <form v-if="pairing" class="co-handoff-target" @submit.prevent="pair">
      <template v-if="!pairCredential">
+      <fieldset v-if="orcaTestEnabled" class="co-handoff-target">
+       <legend>配对方式</legend>
+       <label class="co-handoff-option"><input v-model="pairChannel" type="radio" value="manual">手动接单</label>
+       <label class="co-handoff-option"><input v-model="pairChannel" type="radio" value="orca">Orca 自动接单</label>
+      </fieldset>
       <label class="co-handoff-field">设备名称<input v-model.trim="pairDevice" class="co-input" required maxlength="120"></label>
       <label class="co-handoff-field">助手名称<input v-model.trim="pairAssistant" class="co-input" required maxlength="120"></label>
-      <label class="co-handoff-field">固定会话编号<input v-model.trim="pairSession" class="co-input" required maxlength="128" pattern="[A-Za-z0-9_\-]+"></label>
-      <p class="co-muted">本地手动连接由你在指定设备和会话接单。</p>
-      <button class="co-button" type="submit" :disabled="busy">生成配对凭据</button>
+      <template v-if="pairChannel==='orca'">
+       <p class="co-muted">本机测试 · 仅限合成稿。Orca 每单新建对话。</p>
+       <label class="co-handoff-option"><input v-model="orcaConsent" type="checkbox" required>同意以 Orca 本机测试方式交接，将所选材料交由模型处理。</label>
+      </template>
+      <template v-else>
+       <label class="co-handoff-field">固定会话编号<input v-model.trim="pairSession" class="co-input" required maxlength="128" pattern="[A-Za-z0-9_\-]+"></label>
+       <p class="co-muted">本地手动连接由你在指定设备和会话接单。</p>
+      </template>
+      <button class="co-button" type="submit" :disabled="busy||(pairChannel==='orca'&&!orcaConsent)">生成配对凭据</button>
      </template>
      <template v-else>
       <label class="co-handoff-field">一次性显示的配对凭据<input class="co-input" :value="pairCredential" readonly autocomplete="off" spellcheck="false"></label>
-      <p class="co-muted">在配对设备运行连接程序的 pair 命令，在提示处输入凭据，再点「刷新配对」。</p>
+      <p class="co-muted">在配对设备运行连接程序的 {{pairChannel==='orca'?'orca-pair':'pair'}} 命令，在提示处输入凭据，再点「刷新配对」。</p>
       <button class="co-button" type="button" @click="pairCredential='';pairing=false">隐藏凭据</button>
      </template>
      <button v-if="target" class="co-button" type="button" :disabled="busy" @click="revoke">撤销此目标配对</button>
@@ -199,9 +222,13 @@ function close(){
       <h3>收件助手</h3>
       <strong>{{draft.target.assistant}}</strong>
       <p>设备 · {{draft.target.device}}</p>
-      <p>固定会话 · {{draft.target.session}}</p>
-      <p class="co-muted">本地手动连接 · {{draft.author_label}}</p>
-      <p v-if="invalidTarget" class="co-alert" role="alert">固定目标已失效，请更换目标后再发送。</p>
+      <p v-if="draft.target.channel==='orca'" class="co-muted">Orca 本机测试 · 每单新对话</p>
+      <template v-else>
+       <p>固定会话 · {{draft.target.session}}</p>
+       <p class="co-muted">本地手动连接 · {{draft.author_label}}</p>
+      </template>
+      <p v-if="invalidTarget" class="co-alert" role="alert">无法核对连接，已暂停发送。</p>
+      <button v-if="invalidTarget" class="co-button" type="button" :disabled="busy" @click="run(loadTargets)">重新核对连接</button>
      </div>
      <div class="co-handoff-target">
       <h3>本次只交接 {{draft.packet.items.length}} 条</h3>
@@ -214,22 +241,28 @@ function close(){
      </div>
      <p v-if="stalePreview" class="co-alert" role="alert">原文或批注已更新，请重新核对。</p>
      <p class="co-handoff-note">确认后只向上方固定目标发送任务通知。对方接单后才能读取这 {{draft.packet.items.length}} 条已确认材料。</p>
+     <p v-if="draft.target.channel==='orca'" class="co-handoff-note">仅限合成稿。接单后，仅将本次选中的批注和确认材料交由模型处理。</p>
      <p v-if="replaces" class="co-handoff-note">改派会关闭原交接。原任务的外部调用仍可能计费。</p>
     </template>
    </template>
    <template v-else-if="mode==='details'&&round">
     <div class="co-handoff-target" aria-live="polite">
      <h3>{{handoffStatus(round)}}</h3>
-     <p v-if="round.delivered_at">已通知 · {{fixedTime(round.delivered_at)}}</p>
+     <p v-if="round.delivered_at">
+      {{round.target.channel==='orca'&&round.state==='waiting'?'已通知助手，接单后才发送材料':'已通知'}} · {{fixedTime(round.delivered_at)}}
+     </p>
      <p v-if="round.claimed_at">接单 · {{fixedTime(round.claimed_at)}}</p>
      <p v-if="round.submitted_at">回稿 · {{fixedTime(round.submitted_at)}}</p>
      <strong>{{round.target.assistant}}</strong>
      <p>设备 · {{round.target.device}}</p>
-     <p>固定会话 · {{round.target.session}}</p>
+     <p v-if="round.target.channel==='orca'">Orca 本机测试 · 每单新对话</p>
+     <p v-else>固定会话 · {{round.target.session}}</p>
      <p v-if="round.model" class="co-muted">声明模型 · {{round.model}}</p>
      <p v-if="round.claimed_at" class="co-muted">费用未知</p>
     </div>
     <p v-if="round.stale" class="co-alert" role="status">原文或批注已更新。旧回稿仅供对照，请按新版重新选择批注。</p>
+    <p v-if="active&&round.bridge_issue==='connection'" class="co-alert" role="status">无法核对本机与助手的连接。材料尚未发送，交接已暂停。</p>
+    <p v-if="active&&round.bridge_issue==='return_unknown'" class="co-alert" role="status">回稿状态待核对，可能已交付材料。请核对本轮结果。</p>
     <template v-if="active">
      <div class="co-handoff-target">
       <h3>本轮交接 · 已回 0 / {{round.packet.items.length}} 条</h3>
@@ -272,7 +305,8 @@ function close(){
    <template v-else-if="mode==='reply'&&round&&question">
     <div class="co-handoff-target"><strong>{{round.target.assistant}}</strong><p class="co-handoff-text">{{question.text}}</p></div>
     <label class="co-handoff-field">你的回复<textarea v-model="replyText" class="co-input" rows="4" maxlength="4000"/></label>
-    <p class="co-handoff-note">只向 {{round.target.device}} 的固定会话 {{round.target.session}} 发出此追问和回复。</p>
+    <p v-if="round.target.channel==='orca'" class="co-handoff-note">在 {{round.target.device}} 新建 Orca 对话，仅将此追问和回复交由模型处理。</p>
+    <p v-else class="co-handoff-note">只向 {{round.target.device}} 的固定会话 {{round.target.session}} 发出此追问和回复。</p>
    </template>
    <p v-else class="co-muted" role="status">正在读取交接。</p>
   </div>

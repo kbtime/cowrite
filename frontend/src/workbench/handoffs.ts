@@ -6,13 +6,14 @@ export interface HandoffTarget {
   id: string
   device: string
   assistant: string
-  session: string
+  session: string | null
   paired_at: string | null
-  channel: 'manual'
+  channel: 'manual' | 'orca'
 }
 
 export type HandoffState = 'preview' | 'waiting' | 'claimed' | 'returned' | 'stale' | 'cancelled' | 'expired'
 export type HandoffAction = 'accept' | 'reject'
+export type HandoffIssue = 'connection' | 'return_unknown'
 
 export interface HandoffResult {
   id: string
@@ -39,6 +40,7 @@ export interface HandoffRound {
   claimed_at: string | null
   submitted_at: string | null
   model: string | null
+  bridge_issue?: HandoffIssue | null
   anchors: Array<{ annotation_id: string; version: number; quote: string }>
   packet: {
     instruction?: string
@@ -56,14 +58,18 @@ export interface HandoffRound {
   items: HandoffResult[]
 }
 
-type HandoffSummary = Record<string, { id: string; state: HandoffState; delivered_at: string | null }>
+type HandoffSummary = Record<string, {
+  id: string; state: HandoffState; delivered_at: string | null; bridge_issue?: HandoffIssue
+}>
 
 const path = '/api/handoffs'
 const roundPath = (id: string) => `${path}/${encodeURIComponent(id)}`
 const post = <T>(url: string, body: unknown) => request<T>(url, { method: 'POST', body, localErrors: true })
 
-export const getHandoffTargets = () => request<{ items: HandoffTarget[] }>(path + '/targets')
-export const pairHandoffTarget = (body: Pick<HandoffTarget, 'device' | 'assistant' | 'session'>) =>
+export const getHandoffTargets = () => request<{ items: HandoffTarget[]; orca_test_enabled?: boolean }>(path + '/targets')
+export const pairHandoffTarget = (body: Pick<HandoffTarget, 'device' | 'assistant'> & (
+  { session: string } | { channel: 'orca'; consent: true }
+)) =>
   post<{ id: string; credential: string }>(path + '/targets', body)
 export const revokeHandoffTarget = (id: string) =>
   request<void>(path + '/targets/' + encodeURIComponent(id), { method: 'DELETE', localErrors: true })
@@ -84,8 +90,12 @@ export function handoffEligible(annotation: Annotation): boolean {
   return annotation.status === 'open' && annotation.kind !== 'full_doc' && annotation.anchor_valid
 }
 
-export function handoffStatus(round: Pick<HandoffRound, 'state' | 'delivered_at'> & { stale?: boolean }): string {
+export function handoffStatus(round: Pick<HandoffRound, 'state' | 'delivered_at' | 'bridge_issue'> & { stale?: boolean }): string {
   if (round.stale || round.state === 'stale') return '已过期'
+  if (round.state === 'waiting' || round.state === 'claimed') {
+    if (round.bridge_issue === 'return_unknown') return '回稿状态待核对'
+    if (round.bridge_issue === 'connection') return '已暂停发送'
+  }
   switch (round.state) {
     case 'preview': return '待确认'
     case 'waiting': return round.delivered_at ? '等待接单' : '等待通知'

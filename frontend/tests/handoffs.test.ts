@@ -44,6 +44,64 @@ afterEach(()=>{
 })
 
 describe('handoff workbench',()=>{
+ it('offers Orca pairing only with the test gate and sends consent without a session id',async()=>{
+  const pair=vi.fn()
+  const fetcher=vi.spyOn(globalThis,'fetch').mockImplementation(async (_,init)=>{
+   if(init?.method==='POST'){
+    pair(JSON.parse(String(init.body)))
+    return json({id:'orca_target',credential:'synthetic-pairing-value'},201)
+   }
+   return json({items:[target],orca_test_enabled:true})
+  })
+  const wrapper=mount(CoHandoff,{attachTo:document.body,props:{
+   doc,rounds:[],initialIds:['a1'],blocked:false,decide:vi.fn(),
+  }})
+  try{
+   await flushPromises()
+   button('配对本地连接程序').click()
+   await flushPromises()
+   const dialog=document.querySelector('[role="dialog"]')!
+   const radio=dialog.querySelector<HTMLInputElement>('input[value="orca"]')!
+   radio.checked=true
+   radio.dispatchEvent(new Event('change',{bubbles:true}))
+   await flushPromises()
+   expect(dialog.textContent).toContain('每单新建对话')
+   expect(dialog.textContent).not.toContain('固定会话编号')
+   expect(button('生成配对凭据').disabled).toBe(true)
+   const fields=dialog.querySelectorAll<HTMLInputElement>('form input[type=text], form input:not([type])')
+   for(const [index,value] of ['Synthetic local','Synthetic assistant'].entries()){
+    fields[index]!.value=value
+    fields[index]!.dispatchEvent(new Event('input',{bubbles:true}))
+   }
+   const consent=dialog.querySelector<HTMLInputElement>('form input[type=checkbox]')!
+   consent.checked=true
+   consent.dispatchEvent(new Event('change',{bubbles:true}))
+   await flushPromises()
+   dialog.querySelector('form')!.dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}))
+   await flushPromises()
+   expect(pair).toHaveBeenCalledWith({device:'Synthetic local',assistant:'Synthetic assistant',channel:'orca',consent:true})
+   expect(fetcher).toHaveBeenCalled()
+  }finally{wrapper.unmount()}
+ })
+
+ it('separates Orca notification from material and reports uncertain returns',async()=>{
+  const waiting:HandoffRound={
+   ...round,target:{...target,channel:'orca',session:null},state:'waiting',delivered_at:now,
+  }
+  const wrapper=mount(CoHandoff,{attachTo:document.body,props:{
+   doc,rounds:[waiting],initialIds:[],initialRound:waiting.id,blocked:false,decide:vi.fn(),
+  }})
+  try{
+   await flushPromises()
+   const dialog=document.querySelector('[role="dialog"]')!
+   expect(dialog.textContent).toContain('已通知助手，接单后才发送材料')
+   expect(dialog.textContent).not.toContain('固定会话')
+   await wrapper.setProps({rounds:[{...waiting,state:'claimed',bridge_issue:'return_unknown'}]})
+   expect(dialog.textContent).toContain('回稿状态待核对')
+   expect(dialog.textContent).not.toContain('材料尚未发送')
+  }finally{wrapper.unmount()}
+ })
+
  it('archives empty stale rounds while preserving original pending annotations',async()=>{
   vi.spyOn(globalThis,'fetch').mockImplementation(async()=>json({items:[],record_count:0,item_count:0}))
   const handoffs:HandoffRound[]=[
