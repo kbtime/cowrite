@@ -49,7 +49,13 @@ def targets(db, user):
 def pair(db, user, body):
     target_id = service.uid("target_")
     credential = "hbt_" + secrets.token_urlsafe(32)
-    with db:
+    with write(db):
+        if db.execute(
+            "SELECT 1 FROM handoff_targets WHERE owner_id=? AND device=? AND assistant=? AND session=?"
+            " AND revoked_at IS NULL",
+            (user.id, body.device, body.assistant, body.session),
+        ).fetchone():
+            raise conflict("handoff_target_already_exists")
         db.execute(
             "INSERT INTO handoff_targets(id,owner_id,device,assistant,session,credential_hash) VALUES(?,?,?,?,?,?)",
             (target_id, user.id, body.device, body.assistant, body.session, sha256_hex(credential)),
@@ -91,28 +97,39 @@ def owner_round(db, handoff_id, user):
     return row
 
 
-def bridge_target(db, credential):
+def require_target_account(db, row, auth_mode):
+    if row is not None:
+        owner = row["owner_id"]
+        if (auth_mode == "local" and owner == 0) or (
+            auth_mode == "password"
+            and db.execute("SELECT 1 FROM users WHERE id=? AND role='admin' AND is_active=1", (owner,)).fetchone()
+        ):
+            return row
+    raise ApiError(401, "invalid_handoff_credential", "交接凭据无效")
+
+
+def bridge_target(db, credential, auth_mode):
     row = db.execute(
         "SELECT * FROM handoff_targets WHERE credential_hash=? AND revoked_at IS NULL", (sha256_hex(credential),)
     ).fetchone()
-    if row is None:
-        raise ApiError(401, "invalid_handoff_credential", "交接凭据无效")
-    return row
+    return require_target_account(db, row, auth_mode)
 
 
-def bridge_round(db, handoff_id, credential):
-    recipient = bridge_target(db, credential)
+def bridge_round(db, handoff_id, credential, auth_mode):
+    recipient = bridge_target(db, credential, auth_mode)
     row = round_row(db, handoff_id)
     if row["target_id"] != recipient["id"] or row["author_id"] != recipient["owner_id"]:
         raise not_found("交接不存在")
     return row
 
 
-def lease_round(db, handoff_id, credential):
-    row = round_row(db, handoff_id)
-    if not row["lease_hash"] or not hmac.compare_digest(row["lease_hash"], sha256_hex(credential)):
+def lease_round(db, handoff_id, credential, auth_mode):
+    row = db.execute(
+        "SELECT * FROM handoffs WHERE id=? AND lease_hash=?", (handoff_id, sha256_hex(credential))
+    ).fetchone()
+    if row is None:
         raise ApiError(401, "invalid_handoff_credential", "交接凭据无效")
-    target(db, row["target_id"], row["author_id"])
+    require_target_account(db, target(db, row["target_id"], row["author_id"]), auth_mode)
     return row
 
 
@@ -303,21 +320,23 @@ def cancel(db, clock, user, handoff_id):
         return public(db, clock, round_row(db, handoff_id))
 
 
-def inbox(db, clock, credential):
+def inbox(db, clock, credential, auth_mode):
     with write(db):
-        recipient = bridge_target(db, credential)
+        recipient = bridge_target(db, credential, auth_mode)
         if not recipient["paired_at"]:
             db.execute("UPDATE handoff_targets SET paired_at=? WHERE id=?", (clock.now_iso(), recipient["id"]))
-        return {
-            "ids": [
-                row[0]
-                for row in db.execute(
-                    "SELECT id FROM handoffs WHERE target_id=? AND state='waiting' AND delivered_at IS NULL"
-                    " AND expires_at>? ORDER BY created_at,id LIMIT 25",
-                    (recipient["id"], clock.now_iso()),
-                )
-            ]
-        }
+        pending = db.execute(
+            "SELECT * FROM handoffs WHERE target_id=? AND state='waiting' AND delivered_at IS NULL"
+            " AND expires_at>? ORDER BY created_at,id LIMIT 25",
+            (recipient["id"], clock.now_iso()),
+        ).fetchall()
+        ids = []
+        for row in pending:
+            if is_current(db, row):
+                ids.append(row["id"])
+            else:
+                db.execute("UPDATE handoffs SET state='stale' WHERE id=?", (row["id"],))
+        return {"ids": ids}
 
 
 def ensure_active(clock, row):
@@ -325,9 +344,9 @@ def ensure_active(clock, row):
         raise conflict()
 
 
-def delivered(db, clock, handoff_id, credential):
+def delivered(db, clock, handoff_id, credential, auth_mode):
     with write(db):
-        row = bridge_round(db, handoff_id, credential)
+        row = bridge_round(db, handoff_id, credential, auth_mode)
         ensure_active(clock, row)
         db.execute(
             "UPDATE handoffs SET delivered_at=coalesce(delivered_at,?) WHERE id=?", (clock.now_iso(), handoff_id)
@@ -335,9 +354,9 @@ def delivered(db, clock, handoff_id, credential):
         return {"id": handoff_id}
 
 
-def claim(db, clock, handoff_id, credential, claim_id):
+def claim(db, clock, handoff_id, credential, claim_id, auth_mode):
     with write(db):
-        row = bridge_round(db, handoff_id, credential)
+        row = bridge_round(db, handoff_id, credential, auth_mode)
         ensure_active(clock, row)
         if not is_current(db, row):
             raise conflict("handoff_preview_stale")
@@ -353,9 +372,9 @@ def claim(db, clock, handoff_id, credential, claim_id):
         return {"id": handoff_id, "packet": json.loads(row["packet_json"]), "credential": lease}
 
 
-def submit(db, clock, handoff_id, credential, body):
+def submit(db, clock, handoff_id, credential, body, auth_mode):
     with write(db):
-        row = lease_round(db, handoff_id, credential)
+        row = lease_round(db, handoff_id, credential, auth_mode)
         fingerprint = sha256_hex(encoded(body.model_dump()))
         if row["expires_at"] <= clock.now_iso() or row["cancelled_at"]:
             raise conflict()
@@ -373,11 +392,11 @@ def submit(db, clock, handoff_id, credential, body):
             or set(ids) != {a["annotation_id"] for a in anchors}
         ):
             raise ApiError(422, "handoff_result_scope", "回稿须与交接所选批注逐项对应")
-        kinds = {item["annotation_id"]: item["kind"] for item in anchors}
+        anchors_by_id = {item["annotation_id"]: item for item in anchors}
         for item in body.items:
             if item.kind == "suggestion":
-                kind = kinds[item.annotation_id]
-                if (kind == "delete") != (item.text == ""):
+                anchor = anchors_by_id[item.annotation_id]
+                if (anchor["kind"] == "delete") != (item.text == "") or item.text == anchor["quote"]:
                     raise ApiError(422, "handoff_result_text", "请按批注类型提交建议")
             elif not item.text.strip():
                 raise ApiError(422, "handoff_result_text", "请补充理由或问题")
@@ -432,6 +451,7 @@ def public(db, clock, row):
         "stale": stale,
         "target": target_public(recipient),
         "packet": json.loads(row["packet_json"]),
+        "anchors": json.loads(row["anchors_json"]),
         "items": items,
         "model": row["model"],
         "model_source": "declared" if row["model"] else None,
@@ -523,9 +543,16 @@ def decide(db, clock, user, handoff_id, body):
             event.snapshot_id = service.snapshot(db, doc, "before_batch_accept", clock)
         anchors = {item["annotation_id"]: item for item in json.loads(row["anchors_json"])}
         now = clock.now_iso()
+        recipient = db.execute("SELECT assistant FROM handoff_targets WHERE id=?", (row["target_id"],)).fetchone()
         for item, action in pending:
             ann_id = item["annotation_id"]
-            evidence = {"handoff_id": handoff_id, "handoff_result_id": item["id"]}
+            evidence = {
+                "handoff_id": handoff_id,
+                "handoff_result_id": item["id"],
+                "handoff_assistant": recipient["assistant"],
+                "handoff_submitted_at": row["submitted_at"],
+                "handoff_declared_model": row["model"],
+            }
             if action == "accept":
                 fresh = service.get(db, row["doc_id"])
                 if current_anchor(db, fresh, anchors[ann_id]) is None:
@@ -539,8 +566,24 @@ def decide(db, clock, user, handoff_id, body):
                 ann = service.get_annotation(db, row["doc_id"], ann_id)
                 decision_item = service.apply_annotation(db, row["doc_id"], ann, action, clock)
                 decision_item.detail.update(evidence)
+                # Keep the returned text in handoff_results. General snapshot undo
+                # must never reopen a handoff result as an ordinary proposal.
+                db.execute(
+                    "UPDATE doc_annotations SET proposal_text=NULL,proposal_model=NULL,proposal_revision=NULL,"
+                    "proposal_event_item_id=NULL WHERE id=? AND doc_id=?",
+                    (ann_id, row["doc_id"]),
+                )
             else:
+                ann = current_anchor(db, doc, anchors[ann_id])
+                if ann is not None:
+                    evidence.update(history.proposal_range(ann))
                 decision_item = history.Item("reject", evidence, ann_id)
+                if item["kind"] == "question":
+                    db.execute(
+                        "UPDATE handoffs SET state='cancelled',cancelled_at=?,cancelled_by=?"
+                        " WHERE parent_id=? AND reply_to=? AND state IN ('waiting','claimed')",
+                        (now, user.id, handoff_id, item["id"]),
+                    )
             event.items.append(decision_item)
             db.execute(
                 "UPDATE handoff_results SET decision=?,decided_at=?,decided_by=?,decider_label=? WHERE id=?",

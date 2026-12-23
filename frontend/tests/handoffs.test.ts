@@ -1,0 +1,137 @@
+import {flushPromises,mount} from '@vue/test-utils'
+import {afterEach,describe,expect,it,vi} from 'vitest'
+import CoHandoff from '../src/workbench/CoHandoff.vue'
+import CoRevisionPane from '../src/workbench/CoRevisionPane.vue'
+import type {HandoffRound,HandoffTarget} from '../src/workbench/handoffs'
+import type {Annotation,Doc} from '../src/workbench/types'
+
+const now='2026-12-23T03:00:00Z'
+const annotation=(id:string,instruction:string):Annotation=>({
+ id,doc_id:'doc_a',kind:'modify',anchor_id:id,quote_text:`原文 ${id}`,context_before:'',context_after:'',
+ start:0,end:4,anchor_valid:true,instruction,status:'open',proposal_text:null,proposal_note:null,proposal_model:null,
+ version:1,created_at:now,updated_at:now,
+})
+const annotations=[
+ annotation('a1','批注一'),annotation('a2','私密哨兵二'),annotation('a3','批注三'),
+ annotation('a4','私密哨兵四'),annotation('a5','批注五'),
+]
+const doc={
+ id:'doc_a',title:'同名',annotations,status:'revising',content_revision:1,sync_version:1,
+ processed_count:0,
+} as Doc
+const target:HandoffTarget={
+ id:'target_a',assistant:'合成助手',device:'工作设备',session:'fixed-synthetic',paired_at:now,channel:'manual',
+}
+const selected=[annotations[0]!,annotations[2]!,annotations[4]!]
+const packet={instruction:'保留口语感',items:selected.map(ann=>({
+ annotation_id:ann.id,kind:ann.kind,quote:ann.quote_text,instruction:ann.instruction,version:ann.version,
+}))}
+const round:HandoffRound={
+ id:'handoff_a',doc_id:doc.id,parent_id:null,reply_to:null,state:'preview',stale:false,target,
+ author_label:'管理员',content_revision:1,confirmed_at:null,delivered_at:null,claimed_at:null,submitted_at:null,
+ model:null,anchors:packet.items,packet,items:[],
+}
+const json=(body:unknown,status=200)=>new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json'}})
+const button=(label:string)=>Array.from(document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'))
+ .find(el=>el.textContent?.trim()===label)!
+
+afterEach(()=>{
+ vi.restoreAllMocks()
+ document.body.innerHTML=''
+ document.body.style.overflow=''
+ delete document.documentElement.dataset.outlineInput
+})
+
+describe('handoff workbench',()=>{
+ it('keeps checked scope across filters and leaves the built-in revision set separate',async()=>{
+  const wrapper=mount(CoRevisionPane,{props:{doc,diffs:[],busy:false,streaming:false,conflict:false,active:''}})
+  try{
+   const boxes=wrapper.findAll<HTMLInputElement>('input[type=checkbox]')
+   expect(boxes).toHaveLength(5)
+   for(const index of [0,2,4])await boxes[index]!.setValue(true)
+   await wrapper.get('.co-rev-filter-toggle').trigger('click')
+   await wrapper.get('input[aria-label="搜索修订记录"]').setValue('批注三')
+   expect(wrapper.findAll('[data-annotation-card]')).toHaveLength(1)
+   await wrapper.findAll('button').find(el=>el.text()==='交给 Agent')!.trigger('click')
+   expect(wrapper.emitted('handoff')).toEqual([[['a1','a3','a5']]])
+   await wrapper.get('.co-rev-ai-btn').trigger('click')
+   expect(wrapper.emitted('revise')?.[0]?.[0]).toEqual(['a3'])
+  }finally{wrapper.unmount()}
+ })
+
+ it('shows the fixed target and exact selected material before sending after confirmation',async()=>{
+  const fetcher=vi.spyOn(globalThis,'fetch').mockImplementation(async (input,init)=>{
+   const path=String(input)
+   if(path.endsWith('/targets'))return json({items:[target]})
+   if(path.endsWith('/preview')){
+    expect(JSON.parse(String(init?.body))).toEqual({target_id:target.id,annotation_ids:['a1','a3','a5'],instruction:'保留口语感'})
+    return json(round,201)
+   }
+   if(path.endsWith('/confirm'))return json({...round,state:'waiting',confirmed_at:now})
+   throw new Error('unexpected endpoint')
+  })
+  const wrapper=mount(CoHandoff,{attachTo:document.body,props:{
+   doc,rounds:[],initialIds:['a1','a3','a5'],blocked:false,decide:vi.fn(),
+  }})
+  try{
+   await flushPromises()
+   document.querySelector<HTMLSelectElement>('[role="dialog"] select')!.value=target.id
+   document.querySelector('[role="dialog"] select')!.dispatchEvent(new Event('change',{bubbles:true}))
+   const textarea=document.querySelector<HTMLTextAreaElement>('[role="dialog"] textarea')!
+   textarea.value='保留口语感';textarea.dispatchEvent(new Event('input',{bubbles:true}))
+   await flushPromises()
+   button('核对发送范围').click()
+   await flushPromises()
+   const text=document.querySelector('[role="dialog"]')!.textContent
+   expect(text).toContain('fixed-synthetic')
+   expect(text).toContain('工作设备')
+   expect(text).toContain('对方接单后才能读取')
+   expect(text).toContain('批注五')
+   expect(text).not.toContain('私密哨兵')
+   expect(fetcher.mock.calls.some(([url])=>String(url).endsWith('/confirm'))).toBe(false)
+   button('确认发送 3 条').click()
+   await flushPromises()
+   expect(wrapper.emitted('updated')?.[0]?.[0]).toMatchObject({state:'waiting'})
+  }finally{wrapper.unmount()}
+ })
+
+ it('only batches suggestions and disables stale single or batch acceptance',async()=>{
+  const items:HandoffRound['items']=[
+   {id:'p1',annotation_id:'a1',kind:'suggestion',text:'建议一',decision:null,decided_at:null,decider_label:null},
+   {id:'p2',annotation_id:'a3',kind:'suggestion',text:'建议三',decision:null,decided_at:null,decider_label:null},
+   {id:'p3',annotation_id:'a5',kind:'question',text:'缺几个？',decision:null,decided_at:null,decider_label:null},
+  ]
+  const returned:HandoffRound={...round,items,state:'returned',submitted_at:now}
+  const decide=vi.fn().mockResolvedValue(returned)
+  const wrapper=mount(CoHandoff,{attachTo:document.body,props:{
+   doc,rounds:[returned],initialIds:[],initialRound:returned.id,blocked:false,decide,
+  }})
+  try{
+   button('仅采纳本轮 2 条建议').click()
+   await flushPromises()
+   expect(decide).toHaveBeenCalledWith(returned.id,[{id:'p1',action:'accept'},{id:'p2',action:'accept'}])
+   await wrapper.setProps({rounds:[{...returned,stale:true}]})
+   expect(button('采纳').disabled).toBe(true)
+   expect(button('仅采纳本轮 2 条建议')).toBeUndefined()
+   expect(button('回复追问').disabled).toBe(true)
+  }finally{wrapper.unmount()}
+ })
+
+ it.each(['keyboard','pointer'])('respects %s focus when the confirmation dialog opens',async modality=>{
+  document.documentElement.dataset.outlineInput=modality
+  const trigger=document.createElement('button')
+  document.body.append(trigger)
+  trigger.focus()
+  const wrapper=mount(CoHandoff,{attachTo:document.body,props:{
+   doc,rounds:[{...round,state:'waiting'}],initialIds:[],initialRound:round.id,blocked:false,decide:vi.fn(),
+  }})
+  try{
+   await flushPromises()
+   if(modality==='keyboard')expect(document.activeElement?.getAttribute('aria-label')).toBe('关闭')
+   else expect(document.activeElement).toBe(trigger)
+   document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))
+   expect(wrapper.emitted('close')).toHaveLength(1)
+  }finally{wrapper.unmount()}
+  expect(document.activeElement).toBe(trigger)
+ })
+})

@@ -821,3 +821,29 @@ html:not([data-outline-input='pointer']) .co-tag-picker-search.co-tag-picker-sea
  .co-modal-backdrop:has(.co-reference-draft-dialog){padding:0;align-items:flex-end}
  .co-dialog.co-reference-draft-dialog{height:94dvh;max-height:94dvh;border-radius:16px 16px 0 0}
 }
+
+.co-handoff-selection{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;min-width:0;flex:none;padding:10px 12px;background:#fff;border:1px solid var(--co-line);border-radius:10px;overflow-wrap:anywhere}
+.co-handoff-flow{display:grid;gap:12px;min-width:0;overflow-wrap:anywhere}
+.co-handoff-flow h3,.co-handoff-flow p{margin:0}
+.co-handoff-target,.co-handoff-field{display:grid;gap:8px;min-width:0}
+.co-handoff-target{margin:0;padding:12px;border:1px solid var(--co-line);border-radius:10px;background:#fff}
+.co-handoff-field .co-input{width:100%;min-width:0}
+.co-handoff-field textarea{min-height:76px;resize:vertical}
+.co-handoff-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0}
+.co-handoff-row{display:grid;gap:6px;border-top:1px solid var(--co-line);padding-top:10px;white-space:pre-wrap}
+.co-handoff-option{display:flex;box-sizing:border-box;align-items:center;gap:8px;min-height:36px;padding:4px 10px;cursor:pointer;overflow-wrap:anywhere}
+.co-handoff-option input{width:18px;height:18px;flex:none;accent-color:var(--co-brand);margin:0}
+.co-handoff-option input:focus-visible{outline:2px solid var(--co-brand);outline-offset:3px}
+.co-handoff-option:has(input:checked){background:#fff7ed;color:#78350f}
+.co-handoff-option:has(input:disabled){cursor:default}
+.co-handoff-note{background:#fff7e6;padding:10px 12px;border-radius:8px;color:#78350f;line-height:1.6}
+.co-handoff-text{white-space:pre-wrap}
+.co-handoff-list-link.co-text-button,.co-handoff-annotation-link.co-text-button{align-self:flex-start;color:#92400e}
+.co-handoff-annotation-link.co-text-button{margin-left:8px}
+.co-handoff-dialog{width:min(100%, 520px)}
+@media(max-width:799px){
+ .co-handoff-actions .co-button,.co-handoff-selection .co-button,.co-handoff-selection .co-text-button,
+ .co-handoff-flow .co-button,.co-handoff-option,.co-handoff-list-link.co-text-button,.co-handoff-dialog .co-dialog-head .co-icon{min-width:44px;min-height:44px}
+ .co-handoff-dialog .co-dialog-foot{flex-wrap:wrap}
+ .co-handoff-dialog .co-dialog-foot>.co-button{min-height:44px}
+}

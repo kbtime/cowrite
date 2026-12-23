@@ -41,6 +41,8 @@ interface EventItem {
     note?: string
     remaining?: boolean
     proposal_match_verified?: boolean
+    handoff_assistant?: string
+    handoff_declared_model?: string | null
   }
 }
 interface EventPage {
@@ -85,9 +87,10 @@ const labels: Record<string, string> = {
   accept: '已采纳', batch_accept: '批量采纳', partial_accept: '部分采纳', reject: '未采纳', batch_reject: '批量驳回',
   save: '已保存', manual_edit: '已手改', finalize: '已定稿', status: '状态更新', restore: '已恢复',
   undo: '已撤销', reopen: '重新待处理', snapshot: '保存快照', baseline: '确认新基准',
+  handoff_decide: '交接验收',
 }
 const types: Record<string, string> = {
-  manual: 'manual_edit', ai: 'propose,accept,batch_accept,partial_accept,reject,batch_reject',
+  manual: 'manual_edit', ai: 'propose,accept,batch_accept,partial_accept,reject,batch_reject,handoff_decide',
   comment: 'comment,comment_edit,comment_delete',
 }
 function historyPath() { return docPath(props.doc.id) + '/revision-events' }
@@ -260,6 +263,9 @@ function canLocate(row: EventRow, item: EventItem, change: Change) {
           <p v-if="item.proposed_at" class="co-muted">
             {{day(item.proposed_at)}} {{time(item.proposed_at)}} · {{actor(item.proposer_label,item.proposer_kind)}}
             {{item.proposer_kind==='agent_token'?'代交':'提交提案'}}
+          </p>
+          <p v-else-if="item.detail.handoff_assistant" class="co-muted">
+            {{item.detail.handoff_assistant}} · 交接回稿<span v-if="item.detail.handoff_declared_model"> · 声明模型 {{item.detail.handoff_declared_model}}</span>
           </p>
           <p v-else-if="['accept','reject','partial_accept'].includes(item.action)" class="co-muted">提案提交人未记录</p>
           <p v-if="item.proposal_model && item.detail.proposal_match_verified!==false" class="co-muted">

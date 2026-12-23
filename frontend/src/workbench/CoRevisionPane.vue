@@ -9,9 +9,10 @@ import {buildPartialAccept,diffParagraphHunks,type DiffHunk,type DiffSegment} fr
 import type {Annotation,Doc,Model} from './types'
 import type {LocalDiff} from './diff'
 import {findModel,routeFields,type ModelCatalog,type ModelChoice} from './models'
+import {handoffEligible,handoffStatus,type HandoffRound} from './handoffs'
 
 export type FullDocPlan={segments:DiffSegment[];hunks:DiffHunk[]}
-const props=defineProps<{doc:Doc;modelCatalog?:ModelCatalog|null;diffs:LocalDiff[];busy:boolean;streaming:boolean;conflict:boolean;readonly?:boolean;locateBlocked?:boolean;active:string;compact?:boolean;hasSelection?:boolean;unreadIds?:ReadonlySet<string>;skippedHunksMap?:Record<string,Record<string,boolean>>;unselectedHunksMap?:Record<string,Record<string,boolean>>;fullDocPlansCache?:Map<string,FullDocPlan>}>()
+const props=defineProps<{doc:Doc;modelCatalog?:ModelCatalog|null;diffs:LocalDiff[];busy:boolean;streaming:boolean;conflict:boolean;readonly?:boolean;locateBlocked?:boolean;active:string;compact?:boolean;hasSelection?:boolean;unreadIds?:ReadonlySet<string>;skippedHunksMap?:Record<string,Record<string,boolean>>;unselectedHunksMap?:Record<string,Record<string,boolean>>;fullDocPlansCache?:Map<string,FullDocPlan>;handoffs?:HandoffRound[];handoffBlocked?:boolean}>()
 const emit=defineEmits<{
  locate:[annotation:Annotation];
  locateRange:[start:number,end:number];
@@ -32,6 +33,8 @@ const emit=defineEmits<{
  annotate:[];
  markRead:[annotationId:string];
  resumeRevising:[];
+ handoff:[ids:string[]];
+ openHandoff:[id:string];
 }>()
 
 const tab=ref<'pending'|'processed'>('pending'),model=ref<Model>('fast')
@@ -109,10 +112,27 @@ const open=computed(()=>filteredAnnotations.value.filter(item=>item.kind!=='full
 const proposedAny=computed(()=>filteredAnnotations.value.filter(item=>item.status==='proposed'))
 const proposed=computed(()=>proposedAny.value.filter(item=>item.anchor_valid))
 const annotations=computed(()=>filteredAnnotations.value)
+const handoffSelection=ref<string[]>([])
+const handoffAvailable=computed(()=>pending.value.filter(handoffEligible))
+const handoffSelected=computed(()=>handoffSelection.value.filter(id=>handoffAvailable.value.some(item=>item.id===id)))
+watch(()=>props.doc.id,()=>{handoffSelection.value=[]})
+watch(handoffAvailable,()=>{handoffSelection.value=handoffSelected.value})
 const locked=computed(()=>props.busy||props.streaming||props.conflict)
 const editLocked=computed(()=>locked.value||!!props.readonly)
 const locateBlocked=computed(()=>locked.value||!!props.locateBlocked)
 const filtersActive=computed(()=>Object.values(filters).some(Boolean))
+const shownHandoffs=computed(()=>{
+ const visible=new Set(annotations.value.map(item=>item.id))
+ return (props.handoffs||[]).filter(round=>
+  (!filtersActive.value||round.packet.items.some(item=>visible.has(item.annotation_id)))&&
+  (tab.value==='pending'
+   ? round.state!=='cancelled'&&(!round.items.length||round.items.some(item=>!item.decision))
+   : round.state==='cancelled'||round.items.some(item=>!!item.decision))
+ )
+})
+function handoffFor(id:string){
+ return shownHandoffs.value.find(round=>round.items.some(item=>item.annotation_id===id&&!item.decision))
+}
 const historicalAnnotations=computed(()=>props.doc.annotations.filter(a=>a.status==='accepted'||a.status==='rejected'))
 const shownDiffs=computed(()=>tab.value==='processed'&&!section.value&&
  (filters.type===''||filters.type==='manual')&&!filters.person&&!filters.date
@@ -408,6 +428,17 @@ defineExpose({scroll})
      <button type="button" class="co-text-button" @click="Object.assign(filters,{type:'',person:'',date:'',query:''})">清除筛选</button>
     </div>
    </div>
+   <div v-if="!section&&tab==='pending'&&handoffAvailable.length&&!readonly" class="co-handoff-selection">
+    <span>已选 {{handoffSelected.length}} / {{handoffAvailable.length}} 条批注</span>
+    <div class="co-handoff-actions">
+     <button v-if="handoffSelected.length" type="button" class="co-text-button" @click="handoffSelection=[]">清空</button>
+     <button type="button" class="co-button" :disabled="editLocked||handoffBlocked||!handoffSelected.length" @click="emit('handoff',handoffSelected)"><SourceIcon name="docs-comment"/>交给 Agent</button>
+    </div>
+   </div>
+   <article v-for="round in section?[]:shownHandoffs" :key="round.id" class="co-handoff-selection">
+    <div><strong>{{handoffStatus(round)}}</strong><br><span class="co-muted">{{round.target.assistant}} · {{round.packet.items.length}} 条批注</span></div>
+    <button class="co-button" type="button" @click="emit('openHandoff',round.id)">{{round.submitted_at?'查看本轮回稿':'交接详情'}}</button>
+   </article>
    <CoRevisionEvents v-show="!section&&tab==='processed'" :doc="doc" :active="!section&&tab==='processed'" :annotation="null" :filters="filters" :safe-locate="!locateBlocked" @paragraph="showSection" @locate="emit('locate',$event)" @locate-range="(start,end)=>emit('locateRange',start,end)"/>
    <CoRevisionEvents v-if="section" :doc="doc" active :annotation="section" :filters="filters" :safe-locate="!locateBlocked" @back="closeSection" @locate="emit('locate',$event)" @locate-range="(start,end)=>emit('locateRange',start,end)"/>
    <template v-if="tab==='processed'&&!section">
@@ -433,7 +464,12 @@ defineExpose({scroll})
     <div class="co-rev-history-line"><span class="co-muted">{{annotations.length}} 条待处理记录</span><button type="button" class="co-text-button" :disabled="!visibleKeys.length" @click="toggleAll">{{allExpanded?'全部收起':'全部展开'}}</button></div>
     <template v-for="(annotation,index) in annotations" :key="annotation.id">
     <h3 v-if="index===0||day(actionTime(annotation))!==day(actionTime(annotations[index-1]!))" class="co-rev-day-label">{{day(actionTime(annotation))}}</h3>
-    <article :data-annotation-card="annotation.id" class="co-review-card" :class="{'co-selected-card':active===annotation.id,'co-insert-card':annotation.kind==='insert','co-stale':!annotation.anchor_valid,'co-card-expanded':!!expanded[annKey(annotation.id)],'co-card-unread':isUnread(annotation.id)}">
+    <article :data-annotation-card="annotation.id" class="co-review-card" :class="{'co-selected-card':active===annotation.id||handoffSelected.includes(annotation.id),'co-insert-card':annotation.kind==='insert','co-stale':!annotation.anchor_valid,'co-card-expanded':!!expanded[annKey(annotation.id)],'co-card-unread':isUnread(annotation.id)}">
+     <label v-if="handoffEligible(annotation)&&!readonly" class="co-handoff-option">
+      <input v-model="handoffSelection" type="checkbox" :value="annotation.id" :disabled="editLocked" :aria-label="'选择交接 '+annotationSummary(annotation)">
+      <span>选择交接</span>
+     </label>
+     <button v-if="handoffFor(annotation.id)" class="co-text-button co-handoff-annotation-link" type="button" @click="emit('openHandoff',handoffFor(annotation.id)!.id)">查看此批注的回稿</button>
      <button type="button" class="co-card-toggle co-card-toggle-stacked" :aria-expanded="!!expanded[annKey(annotation.id)]" @click="toggleCard(annKey(annotation.id),annotation.id)">
       <span class="co-card-head-row">
        <span class="co-tag" :class="{'co-tag-insert':annotation.kind==='insert'}"><SourceIcon :name="annotation.kind==='insert'?'docs-insert':'docs-comment'"/>{{kindLabels[annotation.kind]}}</span>

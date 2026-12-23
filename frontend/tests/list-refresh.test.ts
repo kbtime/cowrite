@@ -70,6 +70,7 @@ describe('Docs.vue inline list refresh button states', () => {
       routes: [
         { path: '/', component: Docs },
         { path: '/settings', component: { template: '<div />' } },
+        { path: '/doc/:docId', component: { template: '<div />' } },
       ],
     })
     await router.push('/')
@@ -83,6 +84,22 @@ describe('Docs.vue inline list refresh button states', () => {
     await wrapper.find('[data-list-manual-refresh]').trigger('click')
     await flushPromises()
   }
+
+  it('opens the exact returned handoff for one of two equally named documents', async () => {
+    const { wrapper, router } = await mountDocs((url) => {
+      if (url.endsWith('/api/handoffs/summary')) {
+        return json({ items: { doc_1: { id: 'handoff_1', state: 'returned', delivered_at: null } } })
+      }
+      return json(makeListing(['同名文档', '同名文档']))
+    })
+    const rows = wrapper.findAll('.co-document-row')
+    expect(rows).toHaveLength(2)
+    expect(rows[1]?.find('.co-handoff-list-link').exists()).toBe(false)
+    expect(rows[0]?.get('.co-handoff-list-link').text()).toBe('有回稿')
+    await rows[0]!.get('.co-handoff-list-link').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value).toMatchObject({ path: '/doc/doc_1', query: { handoff: 'handoff_1' } })
+  })
 
   const advance = async (ms: number) => {
     await vi.advanceTimersByTimeAsync(ms)

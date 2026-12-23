@@ -15,6 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import warnings
 from pathlib import Path
 
 ID = re.compile(r"handoff_[a-f0-9]{32}")
@@ -27,6 +28,12 @@ class BridgeError(Exception):
 
 class Offline(BridgeError):
     pass
+
+
+class Rejected(BridgeError):
+    def __init__(self, status):
+        self.status = status
+        super().__init__(f"站点拒绝操作（HTTP {status}）")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -68,7 +75,7 @@ def request(site, path, credential, data=None):
         with opener.open(req, timeout=15) as res:
             raw = res.read(MAX_IO + 1)
     except urllib.error.HTTPError as exc:
-        raise BridgeError(f"站点拒绝操作（HTTP {exc.code}）") from None
+        raise Rejected(exc.code) from None
     except (OSError, urllib.error.URLError):
         raise Offline("站点连接失败，可重试同一任务") from None
     if len(raw) > MAX_IO:
@@ -127,7 +134,12 @@ def pair(root, site):
         raise BridgeError("请在本机终端交互输入配对凭据")
     if (root / "connection.json").exists():
         raise BridgeError("该目录已有固定配对，请为新目标另选目录")
-    credential = getpass.getpass("交接配对凭据：")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            credential = getpass.getpass("交接配对凭据：")
+        except getpass.GetPassWarning:
+            raise BridgeError("终端无法隐藏凭据输入") from None
     if not re.fullmatch(r"hbt_[A-Za-z0-9_-]{43}", credential):
         raise BridgeError("配对凭据格式无效")
     request(site, "inbox", credential)
@@ -138,7 +150,11 @@ def notify(site, credential):
     for value in request(site, "inbox", credential)["ids"]:
         handoff_id = valid_id(value)
         print(handoff_id, flush=True)
-        request(site, handoff_id + "/delivered", credential, {})
+        try:
+            request(site, handoff_id + "/delivered", credential, {})
+        except Rejected as exc:
+            if exc.status not in {404, 409}:
+                raise
 
 
 def take(root, site, credential, handoff_id):
@@ -157,6 +173,10 @@ def take(root, site, credential, handoff_id):
 def submit(root, site, handoff_id):
     task_dir = root / handoff_id
     require_private(task_dir, directory=True)
+    receipt_path = task_dir / "receipt.json"
+    if receipt_path.exists():
+        print(read_json(receipt_path)["state"])
+        return
     packet = read_json(task_dir / "material.json")
     lease = read_json(task_dir / "lease.json")
     raw = sys.stdin.buffer.read(MAX_IO + 1)
@@ -168,7 +188,7 @@ def submit(root, site, handoff_id):
     payload = {**result, "doc_id": packet["doc_id"]}
     submission_id = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
     receipt = request(site, handoff_id + "/result", lease, {**payload, "submission_id": submission_id})
-    save_json(task_dir / "receipt.json", receipt)
+    save_json(receipt_path, receipt)
     (task_dir / "lease.json").unlink(missing_ok=True)
     print(receipt["state"])
 

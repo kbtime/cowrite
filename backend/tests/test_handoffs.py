@@ -133,6 +133,9 @@ def test_selected_round_trip(make_client, auth_mode):
     restored = client.get(path + "/handoffs").json()["items"][0]
     assert restored["state"] == "returned"
     assert restored["items"][-1]["kind"] == "question"
+    assert client.get(API + "/summary").json()["items"] == {
+        docs[0]["id"]: {"id": preview["id"], "state": "returned", "delivered_at": restored["delivered_at"]}
+    }
     assert client.patch(path + "/meta", json={"tags": ["tag-only"]}, headers=WEB).status_code == 200
     decisions = [{"id": item["id"], "action": "accept"} for item in restored["items"][:2]]
     post(client, task + "/decide", {"items": decisions})
@@ -151,6 +154,28 @@ def test_isolation_scope_and_claim_race(make_client):
     client = make_client(cowrite_auth_mode="local")
     docs, path, ids = samples(client)
     first, bridge = pair(client)
+    post(
+        client,
+        API + "/targets",
+        {
+            "device": "device-one",
+            "assistant": "assistant-one",
+            "session": "fixed-one",
+        },
+        status=409,
+    )
+    for channel in ("orca", "codex", "antigravity", "workbuddy"):
+        post(
+            client,
+            API + "/targets",
+            {
+                "device": "device-one",
+                "assistant": "assistant-one",
+                "session": "fixed-one",
+                "channel": channel,
+            },
+            status=422,
+        )
     _, other = pair(client, "other")
     draft = preview_round(client, path, ids[::2], first)
     task = API + "/" + draft["id"]
@@ -221,20 +246,82 @@ def test_cancel_replace_expire_and_revoke(make_client):
     assert client.get(API + "/inbox", headers=next_bridge).status_code == 401
 
 
+def test_local_pair_does_not_survive_auth_mode_change(make_client):
+    local = make_client(cowrite_auth_mode="local")
+    docs, path, ids = samples(local)
+    recipient, bridge = pair(local)
+    task = API + "/" + preview_round(local, path, [ids[0]], recipient)["id"]
+    post(local, task + "/confirm", {})
+    lease = claim_round(local, task, bridge)
+    protected = make_client(cowrite_auth_mode="password")
+    assert protected.get(API + "/inbox", headers=bridge).status_code == 401
+    post(
+        protected,
+        task + "/result",
+        {
+            "doc_id": docs[0]["id"],
+            "submission_id": "answer",
+            "items": [{"annotation_id": ids[0], "kind": "suggestion", "text": "ONE"}],
+        },
+        lease,
+        status=401,
+    )
+
+
+def test_snapshot_restore_cannot_reopen_handoff_as_ordinary_proposal(make_client):
+    client = make_client(cowrite_auth_mode="local")
+    docs, path, ids = samples(client)
+    recipient, bridge = pair(client)
+    task = API + "/" + preview_round(client, path, ids[:1], recipient)["id"]
+    post(client, task + "/confirm", {})
+    lease = claim_round(client, task, bridge)
+    post(
+        client,
+        task + "/result",
+        {
+            "doc_id": docs[0]["id"],
+            "submission_id": "answer",
+            "items": [{"annotation_id": ids[0], "kind": "suggestion", "text": "ONE"}],
+        },
+        lease,
+    )
+    result = client.get(path + "/handoffs").json()["items"][0]["items"][0]
+    post(client, task + "/decide", {"items": [{"id": result["id"], "action": "accept"}]})
+    snapshot = next(
+        item for item in client.get(path + "/snapshots").json()["items"] if item["trigger"] == "before_batch_accept"
+    )
+    current = client.get(path).json()
+    restored = post(
+        client,
+        path + "/snapshots/" + snapshot["id"] + "/restore",
+        {
+            "revision": current["revision"],
+            "reopen_annotation_ids": [ids[0]],
+        },
+    )
+    assert restored["content_md"] == docs[0]["content_md"]
+    annotation = next(item for item in restored["annotations"] if item["id"] == ids[0])
+    assert annotation["status"] != "proposed"
+    assert annotation["proposal_text"] is None
+
+
 @pytest.mark.parametrize("changed", ["content", "annotation"])
 @pytest.mark.parametrize("when", ["before_confirm", "before_submit", "before_accept"])
 def test_stale_cannot_be_accepted(make_client, changed, when):
     client = make_client(cowrite_auth_mode="local")
     docs, path, ids = samples(client)
     recipient, bridge = pair(client)
-    task = API + "/" + preview_round(client, path, ids[:1], recipient)["id"]
+    task = API + "/" + preview_round(client, path, ids[::2][:2], recipient)["id"]
     if when != "before_confirm":
         post(client, task + "/confirm", {})
         lease = claim_round(client, task, bridge)
     payload = {
         "doc_id": docs[0]["id"],
         "submission_id": "answer",
-        "items": [{"annotation_id": ids[0], "kind": "suggestion", "text": "ONE"}],
+        "items": [
+            {"annotation_id": ids[0], "kind": "suggestion", "text": "ONE"},
+            {"annotation_id": ids[2], "kind": "suggestion", "text": "THREE"},
+        ],
     }
     if when == "before_accept":
         post(client, task + "/result", payload, lease)
@@ -262,6 +349,12 @@ def test_stale_cannot_be_accepted(make_client, changed, when):
     assert restored["stale"]
     decision = {"id": restored["items"][0]["id"], "action": "accept"}
     post(client, task + "/decide", {"items": [decision]}, status=409)
+    post(
+        client,
+        task + "/decide",
+        {"items": [{"id": item["id"], "action": "accept"} for item in restored["items"]]},
+        status=409,
+    )
     post(client, task + "/decide", {"items": [decision, decision]}, status=422)
     current = client.get(path).json()
     normal = client.patch(
@@ -294,11 +387,20 @@ def test_migration_from_6_preserves_data(tmp_data_dir, monkeypatch):
     assert sqlite.init(path)[-1] == 6
     db = sqlite.connect(path)
     try:
+        with db:
+            db.execute(
+                "INSERT INTO docs(id,title,content_md,base_content_md,status,source_type,revision,content_revision,"
+                "sync_version,created_at,updated_at) VALUES('doc_legacy','旧稿','旧正文','旧正文','revising','manual',3,3,5,?,?)",
+                ("2025-01-01T00:00:00+00:00", "2025-01-01T00:00:00+00:00"),
+            )
         before = db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
         monkeypatch.setattr(sqlite, "list_migrations", original)
         assert sqlite.init(path) == [7]
         assert sqlite.init(path) == []
         assert db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0] == before + 3
+        assert tuple(
+            db.execute("SELECT content_md, content_revision, sync_version FROM docs WHERE id='doc_legacy'").fetchone()
+        ) == ("旧正文", 3, 5)
     finally:
         db.close()
 

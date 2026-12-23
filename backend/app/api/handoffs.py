@@ -5,7 +5,8 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Header
 
 from app.clock import Clock
-from app.deps import CurrentUser, get_clock, get_db, require_admin_web
+from app.config import Settings
+from app.deps import CurrentUser, get_clock, get_db, get_settings, require_admin_web
 from app.docs import handoff_schemas as s
 from app.docs import handoffs as h
 from app.errors import ApiError
@@ -13,6 +14,7 @@ from app.errors import ApiError
 router = APIRouter(prefix="/api", tags=["handoffs"])
 Admin = Annotated[CurrentUser, Depends(require_admin_web)]
 Time = Annotated[Clock, Depends(get_clock)]
+Config = Annotated[Settings, Depends(get_settings)]
 
 
 def _credential(header, prefix):
@@ -55,8 +57,8 @@ def summary(user: Admin, clock: Time, db=Depends(get_db)):
 
 
 @router.get("/handoffs/inbox")
-def inbox(credential: Bridge, clock: Time, db=Depends(get_db)):
-    return h.inbox(db, clock, credential)
+def inbox(credential: Bridge, clock: Time, config: Config, db=Depends(get_db)):
+    return h.inbox(db, clock, credential, config.cowrite_auth_mode)
 
 
 @router.post("/docs/{doc_id}/handoffs/preview", status_code=201)
@@ -80,18 +82,20 @@ def cancel(handoff_id: s.Identifier, user: Admin, clock: Time, db=Depends(get_db
 
 
 @router.post("/handoffs/{handoff_id}/delivered")
-def delivered(handoff_id: s.Identifier, credential: Bridge, clock: Time, db=Depends(get_db)):
-    return h.delivered(db, clock, handoff_id, credential)
+def delivered(handoff_id: s.Identifier, credential: Bridge, clock: Time, config: Config, db=Depends(get_db)):
+    return h.delivered(db, clock, handoff_id, credential, config.cowrite_auth_mode)
 
 
 @router.post("/handoffs/{handoff_id}/claim")
-def claim(handoff_id: s.Identifier, body: s.Claim, credential: Bridge, clock: Time, db=Depends(get_db)):
-    return h.claim(db, clock, handoff_id, credential, body.claim_id)
+def claim(handoff_id: s.Identifier, body: s.Claim, credential: Bridge, clock: Time, config: Config, db=Depends(get_db)):
+    return h.claim(db, clock, handoff_id, credential, body.claim_id, config.cowrite_auth_mode)
 
 
 @router.post("/handoffs/{handoff_id}/result")
-def submit(handoff_id: s.Identifier, body: s.Result, credential: Lease, clock: Time, db=Depends(get_db)):
-    return h.submit(db, clock, handoff_id, credential, body)
+def submit(
+    handoff_id: s.Identifier, body: s.Result, credential: Lease, clock: Time, config: Config, db=Depends(get_db)
+):
+    return h.submit(db, clock, handoff_id, credential, body, config.cowrite_auth_mode)
 
 
 @router.post("/handoffs/{handoff_id}/decide")
